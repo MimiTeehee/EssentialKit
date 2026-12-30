@@ -9,6 +9,7 @@ use crate::core::module::Module;
 pub const fn symbol_for(module: Module) -> SfSymbol {
     match module {
         Module::Dashboard => SfSymbol::RectangleGrid2x2,
+        Module::FlpScanner => SfSymbol::MagnifyingGlass,
         Module::Kit => SfSymbol::RectangleSplit3x1,
         Module::Library => SfSymbol::MusicNote,
         Module::BulkRenamer => SfSymbol::TextDocument,

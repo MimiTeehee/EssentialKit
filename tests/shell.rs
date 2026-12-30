@@ -70,6 +70,7 @@ fn shortcuts_open_modules_and_collapse_the_sidebar() {
     harness.run_steps(3);
     let keys = [
         Key::Num1,
+        Key::L,
         Key::K,
         Key::Num2,
         Key::Num3,

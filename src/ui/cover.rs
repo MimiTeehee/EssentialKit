@@ -69,6 +69,10 @@ pub fn block(
                         actions.push(action);
                     }
                 }
+                ui.separator();
+                if ui.button("Backups & Restore…").clicked() {
+                    actions.push(Action::OpenBackups);
+                }
             });
             let line = ui.available_rect_before_wrap().x_range().shrink(14.0);
             ui.painter().hline(line, ui.cursor().top(), Stroke::new(1.0, palette.line));

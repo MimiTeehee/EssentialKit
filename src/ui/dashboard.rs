@@ -47,9 +47,12 @@ pub fn show(ui: &mut Ui, cx: &mut PageContext<'_>) {
                         RichText::new("Create a project, or drop a folder or ZIP of samples here.")
                             .color(palette.muted),
                     );
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if primary_button(ui, palette, "New project…").clicked() {
                             cx.actions.push(Action::NewProject);
+                        }
+                        if ui.button("Scan FLP projects").clicked() {
+                            cx.actions.push(Action::Navigate(Module::FlpScanner));
                         }
                         if ui
                             .button("Edit a drumkit…")
@@ -60,6 +63,9 @@ pub fn show(ui: &mut Ui, cx: &mut PageContext<'_>) {
                         }
                         if ui.button("Open project…").clicked() {
                             cx.actions.push(Action::ChooseProject);
+                        }
+                        if ui.button("Backups…").clicked() {
+                            cx.actions.push(Action::OpenBackups);
                         }
                     });
                 });
@@ -77,6 +83,9 @@ fn current_project(ui: &mut Ui, cx: &mut PageContext<'_>, library: &Library) {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 import_menu(ui, cx);
                 project_menu(ui, cx, library);
+                if ui.button("Backups…").clicked() {
+                    cx.actions.push(Action::OpenBackups);
+                }
                 if ui.button("Rename samples").clicked() {
                     cx.actions.push(Action::Navigate(Module::BulkRenamer));
                 }

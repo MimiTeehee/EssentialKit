@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 pub enum Module {
     #[default]
     Dashboard,
+    FlpScanner,
     Kit,
     Library,
     BulkRenamer,
@@ -20,8 +21,9 @@ pub enum Module {
 }
 
 impl Module {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Dashboard,
+        Self::FlpScanner,
         Self::Kit,
         Self::Library,
         Self::BulkRenamer,
@@ -37,6 +39,7 @@ impl Module {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Dashboard => "Dashboard",
+            Self::FlpScanner => "FLP Scanner",
             Self::Kit => "Kit Studio",
             Self::Library => "Library",
             Self::BulkRenamer => "Bulk Renamer",
@@ -53,6 +56,7 @@ impl Module {
     pub const fn summary(self) -> &'static str {
         match self {
             Self::Dashboard => "Where a session starts",
+            Self::FlpScanner => "Scan FL Studio projects and rank your most-used samples",
             Self::Kit => "Style folders and see them as in FL Studio",
             Self::Library => "Import samples and sort them into categories",
             Self::BulkRenamer => "Rename whole batches with rules you control",

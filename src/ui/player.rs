@@ -246,14 +246,83 @@ pub fn thumbnail(
     library: &Library,
     sample: &Sample,
 ) {
+    thumbnail_path(ui, palette, audio, &library.path_of(sample), sample.id);
+}
+
+/// Inline waveform thumbnail for any audio file on disk (used by Library & FLP Scanner).
+pub fn thumbnail_path(
+    ui: &mut Ui,
+    palette: Palette,
+    audio: &mut Audio,
+    path: &Path,
+    sample_id: i64,
+) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
-    if let Loaded::Ready(waveform) = audio.waveforms.get(&library.path_of(sample)) {
-        let played = audio.position(sample.id).map(|now| now / waveform.seconds());
+    if let Loaded::Ready(waveform) = audio.waveforms.get(path) {
+        let played = audio.position(sample_id).map(|now| now / waveform.seconds());
         let colors = (palette.muted, palette.accent);
         paint(ui.painter(), rect, &waveform, (0.0, 1.0), played, colors);
+    }
+}
+
+/// Click-to-audition/seek waveform for any audio file on disk (used by FLP Scanner Inspector).
+pub fn waveform_path(
+    ui: &mut Ui,
+    palette: Palette,
+    audio: &mut Audio,
+    path: &Path,
+    sample_id: i64,
+    height: f32,
+) {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width().max(80.0), height), Sense::click());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 8.0, palette.rail);
+    painter.rect_stroke(rect, 8.0, Stroke::new(1.0, palette.line), StrokeKind::Inside);
+
+    match audio.waveforms.get(path) {
+        Loaded::Ready(waveform) => {
+            let played = audio.position(sample_id).map(|now| now / waveform.seconds());
+            let inner = rect.shrink2(vec2(6.0, 4.0));
+            paint(painter, inner, &waveform, (0.0, 1.0), played, (palette.muted, palette.accent));
+            if let Some(pos) = played {
+                let x = inner.left() + inner.width() * (pos.clamp(0.0, 1.0) as f32);
+                painter.line_segment(
+                    [pos2(x, inner.top()), pos2(x, inner.bottom())],
+                    Stroke::new(1.5, palette.accent),
+                );
+            }
+            if response.clicked()
+                && let Some(click) = response.interact_pointer_pos()
+            {
+                let frac = ((click.x - inner.left()) / inner.width().max(1.0)).clamp(0.0, 1.0);
+                audio.player.play(sample_id, path, f64::from(frac) * waveform.seconds());
+            }
+            if response.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+        }
+        Loaded::Pending => {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "Loading waveform…",
+                FontId::proportional(12.0),
+                palette.muted,
+            );
+        }
+        Loaded::Failed(_) => {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "Waveform unavailable",
+                FontId::proportional(12.0),
+                palette.muted,
+            );
+        }
     }
 }
 

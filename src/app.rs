@@ -19,6 +19,9 @@ use crate::{
     core,
     core::{
         audio_engine::{Output, Status},
+        backup::{
+            self, BackupError, BackupEvent, BackupJob, BackupOutcome, BackupTask, RestoreDone,
+        },
         export_engine::{ExportError, ExportEvent, ExportJob, ExportWork},
         folder_engine::FolderTemplate,
         image_engine,
@@ -33,7 +36,7 @@ use crate::{
     },
     database::models::Location,
     ui::{
-        self, Action, ImageUse, PageContext, PageState,
+        self, Action, ImageUse, PageContext, PageState, backups,
         clipboard::{self, Clipboard},
         cover, drop_spots, fonts, glass, kit_edit, liquid_glass_gl, motion,
         picker::{Pick, Picker},
@@ -65,6 +68,8 @@ pub struct RumbleApp {
     import: Option<RunningImport>,
     rename: Option<RunningRename>,
     export: Option<RunningExport>,
+    backup: Option<RunningBackup>,
+    backups_ui: backups::State,
     /// Opens or saves a drumkit folder.
     kit: Option<kit_edit::Job>,
     /// Waits for a yes before the drumkit folder changes.
@@ -137,6 +142,12 @@ struct RunningExport {
     progress: Progress,
 }
 
+struct RunningBackup {
+    job: BackupJob,
+    progress: Progress,
+    label: String,
+}
+
 impl RumbleApp {
     pub fn new(ctx: &Context, paths: AppPaths, loaded: LoadedSettings, output: Output) -> Self {
         let font = fonts::install(ctx, &fonts::places(&paths.fonts_dir));
@@ -178,6 +189,8 @@ impl RumbleApp {
             kit_templates,
             rename: None,
             export: None,
+            backup: None,
+            backups_ui: backups::State::default(),
             kit: None,
             saving: None,
             before: None,
@@ -220,6 +233,22 @@ impl RumbleApp {
 
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    pub fn settings_mut(&mut self) -> &mut Settings {
+        &mut self.settings
+    }
+
+    pub fn flp_scanner_mut(&mut self) -> &mut ui::flp_scanner::State {
+        &mut self.pages.flp_scanner
+    }
+
+    pub fn is_scanning_flps(&self) -> bool {
+        self.pages.flp_scanner.is_scanning()
+    }
+
+    pub fn is_backing_up(&self) -> bool {
+        self.backup.is_some()
     }
 
     pub fn library(&self) -> Option<&Library> {
@@ -557,6 +586,212 @@ impl RumbleApp {
                 self.pick = Some(Pick::DefaultExportFolder(self.default_export_folder()));
             }
             Action::Export(work) => self.start_export(*work, ctx),
+            Action::ChooseFlpFolders => self.pick = Some(Pick::FlpFolders),
+            Action::ChooseFlpSearchFolder => self.pick = Some(Pick::FlpSearchFolder),
+            Action::ImportFlpSamples(paths) => {
+                if !paths.is_empty() {
+                    self.offer_import(paths);
+                }
+            }
+            Action::OpenBackups => self.backups_ui.open(),
+            Action::ChooseBackupFolder => {
+                self.pick = Some(Pick::BackupFolder(self.default_backup_folder()));
+            }
+            Action::BackupProject { include_referenced } => {
+                self.start_project_backup(include_referenced, ctx);
+            }
+            Action::BackupKit(folder) => self.start_kit_backup(folder, ctx),
+            Action::ChooseBackupKitFolder => self.pick = Some(Pick::BackupKitFolder),
+            Action::BackupSettings => self.start_settings_backup(ctx),
+            Action::ChooseRestoreProject => {
+                if self.can_switch_project() {
+                    self.pick = Some(Pick::RestoreProjectBackup(self.default_backup_folder()));
+                }
+            }
+            Action::ChooseRestoreSettings => {
+                self.pick = Some(Pick::RestoreSettingsBackup(self.default_backup_folder()));
+            }
+        }
+    }
+
+    fn default_backup_folder(&self) -> PathBuf {
+        self.settings.backup_folder.clone().unwrap_or_else(|| self.paths.backups_dir.clone())
+    }
+
+    pub fn start_project_backup(&mut self, include_referenced: bool, ctx: &Context) {
+        if self.backup.is_some() {
+            self.report("A backup or restore is already running.");
+            return;
+        }
+        let Some(library) = &self.library else {
+            self.report("Open a project first to back it up.");
+            return;
+        };
+        let dest_dir = self.default_backup_folder();
+        match backup::prepare_project_backup(library, dest_dir, include_referenced) {
+            Ok(work) => self.spawn_backup(BackupTask::Project(work), "Backing up project…", ctx),
+            Err(err) => {
+                tracing::error!(%err, "project backup could not be prepared");
+                self.report(format!("Project backup failed: {err}"));
+            }
+        }
+    }
+
+    pub fn start_kit_backup(&mut self, kit_dir: PathBuf, ctx: &Context) {
+        if self.backup.is_some() {
+            self.report("A backup or restore is already running.");
+            return;
+        }
+        let dest_dir = self.default_backup_folder();
+        self.spawn_backup(BackupTask::KitFolder { kit_dir, dest_dir }, "Backing up drumkit…", ctx);
+    }
+
+    pub fn start_settings_backup(&mut self, ctx: &Context) {
+        if self.backup.is_some() {
+            self.report("A backup or restore is already running.");
+            return;
+        }
+        self.save_now();
+        let dest_dir = self.default_backup_folder();
+        self.spawn_backup(
+            BackupTask::SettingsAndTemplates { paths: self.paths.clone(), dest_dir },
+            "Backing up settings & templates…",
+            ctx,
+        );
+    }
+
+    pub fn start_restore_project(&mut self, archive: PathBuf, ctx: &Context) {
+        if !self.can_switch_project() {
+            return;
+        }
+        let target_parent = self.paths.projects_dir.clone();
+        self.spawn_backup(
+            BackupTask::RestoreProject { archive, target_parent, relink_bundled_references: false },
+            "Restoring project backup…",
+            ctx,
+        );
+    }
+
+    pub fn start_restore_settings(&mut self, archive: PathBuf, ctx: &Context) {
+        if self.backup.is_some() {
+            self.report("A backup or restore is already running.");
+            return;
+        }
+        self.spawn_backup(
+            BackupTask::RestoreSettingsAndTemplates { archive, paths: self.paths.clone() },
+            "Restoring settings & templates…",
+            ctx,
+        );
+    }
+
+    fn spawn_backup(&mut self, task: BackupTask, label: &str, ctx: &Context) {
+        let wake = {
+            let ctx = ctx.clone();
+            move || ctx.request_repaint()
+        };
+        match BackupJob::start(task, wake) {
+            Ok(job) => {
+                self.backup = Some(RunningBackup {
+                    job,
+                    progress: Progress::default(),
+                    label: label.to_owned(),
+                });
+            }
+            Err(err) => {
+                tracing::error!(%err, "backup worker could not start");
+                self.report(format!("Could not start backup: {err}"));
+            }
+        }
+    }
+
+    fn poll_backup(&mut self, ctx: &Context) {
+        let Some(running) = &mut self.backup else {
+            return;
+        };
+        let mut finished = None;
+        loop {
+            match running.job.events.try_recv() {
+                Ok(BackupEvent::Progress { done, total, current }) => {
+                    running.progress.done = done;
+                    running.progress.total = Some(total);
+                    running.progress.current = current;
+                }
+                Ok(BackupEvent::Finished(result)) => {
+                    finished = Some(result);
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    finished =
+                        Some(Err(BackupError::Invalid("backup stopped unexpectedly".to_owned())));
+                    break;
+                }
+            }
+        }
+        if let Some(outcome) = finished {
+            if let Some(mut running) = self.backup.take() {
+                running.job.join();
+            }
+            match outcome {
+                Ok(BackupOutcome::Created(done)) => {
+                    let mut msg = format!(
+                        "{} backup saved to {} ({} files).",
+                        done.kind.label(),
+                        done.archive.display(),
+                        done.files_written
+                    );
+                    if !done.skipped_missing.is_empty() {
+                        msg.push_str(&format!(
+                            " {} missing external file(s) were skipped.",
+                            done.skipped_missing.len()
+                        ));
+                    }
+                    self.report(msg);
+                }
+                Ok(BackupOutcome::Restored(RestoreDone::Project {
+                    project_file,
+                    files_restored,
+                    relinked_samples,
+                    ..
+                })) => {
+                    self.open_project(&project_file, ctx);
+                    let extra = if relinked_samples > 0 {
+                        format!(" Relinked {relinked_samples} bundled sample(s).")
+                    } else {
+                        String::new()
+                    };
+                    self.report(format!(
+                        "Restored project backup ({files_restored} files).{extra}"
+                    ));
+                }
+                Ok(BackupOutcome::Restored(RestoreDone::SettingsAndTemplates {
+                    files_restored,
+                    settings_restored,
+                })) => {
+                    if settings_restored {
+                        let reloaded = Settings::load(&self.paths.settings_file);
+                        self.settings = reloaded.settings;
+                        self.saved = self.settings.clone();
+                        self.audio.set_volume(self.settings.audio.volume);
+                    }
+                    self.report(format!("Restored settings & templates ({files_restored} files)."));
+                }
+                Err(BackupError::Cancelled) => {
+                    self.report("Backup cancelled. No partial file was left behind.");
+                }
+                Err(err) => {
+                    tracing::error!(%err, "backup failed");
+                    self.report(format!("Backup failed: {err}"));
+                }
+            }
+        }
+    }
+
+    fn finish_backup(&mut self, ctx: &Context) {
+        if let Some(running) = &mut self.backup {
+            running.job.cancel();
+            running.job.join();
+            self.poll_backup(ctx);
         }
     }
 
@@ -576,6 +811,10 @@ impl RumbleApp {
         }
         if self.kit.is_some() {
             self.report("A drumkit is being read or saved. Try again when that is done.");
+            return false;
+        }
+        if self.backup.is_some() {
+            self.report("A backup or restore is running. Try again when that is done.");
             return false;
         }
         if self.pages.images.is_importing() {
@@ -1195,6 +1434,18 @@ impl RumbleApp {
     fn poll_audio(&mut self, ctx: &Context) {
         self.audio.poll(ctx, self.library.as_ref());
         let Some(id) = self.audio.player.sample() else { return };
+        if id < 0 {
+            // Negative IDs are FLP Scanner previews of files outside the open project.
+            if let Some(error) = self.audio.player.take_error() {
+                let text = format!("Sample can't be played: {error}.");
+                self.notice = Some(Notice { text, playback: true, paste: false, report: None });
+            } else if self.audio.player.status() == Status::Playing
+                && self.notice.as_ref().is_some_and(|notice| notice.playback)
+            {
+                self.notice = None;
+            }
+            return;
+        }
         let sample = self.library.as_ref().and_then(|library| library.sample(id));
         let Some(sample) = sample else { return self.audio.player.clear() };
         if let Some(error) = self.audio.player.take_error() {
@@ -1215,6 +1466,8 @@ impl RumbleApp {
         self.poll_rename(ctx);
         self.poll_export();
         self.poll_kit(ctx);
+        self.poll_backup(ctx);
+        self.pages.flp_scanner.poll(self.settings.flp_scanner.min_projects);
         if let Some(check) = &self.missing_check {
             match check.try_recv() {
                 Ok(missing) => {
@@ -1259,6 +1512,34 @@ impl RumbleApp {
                         form.error = None;
                     }
                 }
+                (Pick::FlpFolders, _) => {
+                    for dir in paths {
+                        if dir.is_dir()
+                            && !self.settings.flp_scanner.flp_dirs.iter().any(|d| d == &dir)
+                        {
+                            self.settings.flp_scanner.flp_dirs.push(dir);
+                        }
+                    }
+                }
+                (Pick::FlpSearchFolder, Some(folder)) => {
+                    if folder.is_dir()
+                        && !self.settings.flp_scanner.search_dirs.iter().any(|d| d == folder)
+                    {
+                        self.settings.flp_scanner.search_dirs.push(folder.clone());
+                    }
+                }
+                (Pick::BackupFolder(_), Some(folder)) => {
+                    self.settings.backup_folder = Some(folder.clone());
+                }
+                (Pick::BackupKitFolder, Some(folder)) => {
+                    self.start_kit_backup(folder.clone(), ctx);
+                }
+                (Pick::RestoreProjectBackup(_), Some(file)) => {
+                    self.start_restore_project(file.clone(), ctx);
+                }
+                (Pick::RestoreSettingsBackup(_), Some(file)) => {
+                    self.start_restore_settings(file.clone(), ctx);
+                }
             }
         }
     }
@@ -1276,7 +1557,16 @@ impl RumbleApp {
         };
         let spot = drop_spots::pointer(ctx)
             .and_then(|at| spots.iter().find(|(rect, _)| rect.contains(at)).copied());
-        if self.library.is_some() && !spots.is_empty() && only_images(&dropped) {
+        if self.current == Module::FlpScanner
+            && !dropped.is_empty()
+            && dropped.iter().all(|p| p.is_dir())
+        {
+            for dir in dropped {
+                if !self.settings.flp_scanner.flp_dirs.iter().any(|d| d == &dir) {
+                    self.settings.flp_scanner.flp_dirs.push(dir);
+                }
+            }
+        } else if self.library.is_some() && !spots.is_empty() && only_images(&dropped) {
             if let Some((_, folder)) = spot {
                 self.add_images(dropped, ImageUse::Folder(folder), ctx);
             } else {
@@ -1394,6 +1684,38 @@ impl RumbleApp {
         {
             running.job.cancel();
         }
+        if let Some(running) = &self.backup {
+            let mut cancel = false;
+            glass::bar(ui, palette, Panel::top("backup_progress"), |ui| {
+                ui.horizontal(|ui| {
+                    let total = running.progress.total.unwrap_or(0);
+                    let frac =
+                        if total == 0 { 0.0 } else { running.progress.done as f32 / total as f32 };
+                    let text = if running.progress.current.is_empty() {
+                        running.label.clone()
+                    } else {
+                        format!(
+                            "{} ({}/{}) {}",
+                            running.label, running.progress.done, total, running.progress.current
+                        )
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width((ui.available_width() - 90.0).max(120.0))
+                            .text(text),
+                    );
+                    if ui
+                        .add_enabled(!running.job.is_cancelling(), egui::Button::new("Cancel"))
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+            });
+            if cancel {
+                running.job.cancel();
+            }
+        }
     }
 
     /// Lets a running rename finish, so that no file is left half way.
@@ -1465,7 +1787,8 @@ impl RumbleApp {
                     busy: self.import.is_some()
                         || self.rename.is_some()
                         || self.export.is_some()
-                        || self.kit.is_some(),
+                        || self.kit.is_some()
+                        || self.backup.is_some(),
                     templates: &self.templates,
                     folder_templates: &self.folder_templates,
                     nfo_templates: &self.nfo_templates,
@@ -1503,6 +1826,26 @@ impl RumbleApp {
         {
             ctx.request_repaint();
         }
+        let mut backup_actions = Vec::new();
+        backups::show(
+            &mut self.backups_ui,
+            &ctx,
+            backups::BackupView {
+                palette,
+                paths: &self.paths,
+                settings: &self.settings,
+                library: self.library.as_ref(),
+                busy: self.import.is_some()
+                    || self.rename.is_some()
+                    || self.export.is_some()
+                    || self.kit.is_some()
+                    || self.backup.is_some(),
+            },
+            &mut backup_actions,
+        );
+        for action in backup_actions {
+            self.apply_action(action, &ctx);
+        }
         self.show_dialog(&ctx, palette);
         self.ask_save(&ctx, palette);
         self.accept_drops(&ctx, palette);
@@ -1531,6 +1874,8 @@ impl eframe::App for RumbleApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.pages.flp_scanner.stop();
+        self.finish_backup(&Context::default());
         self.finish_import();
         self.finish_export();
         if let Some(job) = &mut self.kit {

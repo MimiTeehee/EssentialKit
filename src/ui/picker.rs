@@ -39,6 +39,18 @@ pub enum Pick {
         name: String,
         text: String,
     },
+    /// Folders containing `.flp` projects to scan.
+    FlpFolders,
+    /// Extra sample/drum search folder for resolving moved `.flp` samples.
+    FlpSearchFolder,
+    /// Default destination folder for backup archives.
+    BackupFolder(PathBuf),
+    /// Any drumkit folder to back up as a `.zip`.
+    BackupKitFolder,
+    /// Project backup `.zip` to restore into a new project folder.
+    RestoreProjectBackup(PathBuf),
+    /// Settings & Templates backup `.zip` to restore.
+    RestoreSettingsBackup(PathBuf),
 }
 
 #[derive(Debug)]
@@ -152,6 +164,35 @@ fn show(dialog: FileDialog, pick: &Pick) -> Vec<PathBuf> {
             .add_filter("FL Studio NFO file", &[nfo_engine::EXTENSION])
             .set_file_name(name)
             .save_file()
+            .into_iter()
+            .collect(),
+        Pick::FlpFolders => dialog
+            .set_title("Add FL Studio project folders (.flp)")
+            .pick_folders()
+            .unwrap_or_default(),
+        Pick::FlpSearchFolder => {
+            dialog.set_title("Add sample search folder").pick_folder().into_iter().collect()
+        }
+        Pick::BackupFolder(start) => starting(dialog, Some(start.as_path()))
+            .set_title("Choose backup folder")
+            .pick_folder()
+            .into_iter()
+            .collect(),
+        Pick::BackupKitFolder => dialog
+            .set_title("Choose a drumkit folder to back up")
+            .pick_folder()
+            .into_iter()
+            .collect(),
+        Pick::RestoreProjectBackup(start) => starting(dialog, Some(start.as_path()))
+            .set_title("Choose a project backup (.zip) to restore")
+            .add_filter("EssentialKit backup", &["zip"])
+            .pick_file()
+            .into_iter()
+            .collect(),
+        Pick::RestoreSettingsBackup(start) => starting(dialog, Some(start.as_path()))
+            .set_title("Choose a settings & templates backup (.zip) to restore")
+            .add_filter("EssentialKit backup", &["zip"])
+            .pick_file()
             .into_iter()
             .collect(),
     }

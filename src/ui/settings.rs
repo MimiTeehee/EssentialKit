@@ -39,6 +39,7 @@ pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
         audio(ui, cx);
         naming(state, ui, cx);
         exporting(ui, cx);
+        backups_section(ui, cx);
         nfo(state, ui, cx);
         images(ui, cx);
         categories(state, ui, cx);
@@ -185,6 +186,30 @@ fn exporting(ui: &mut Ui, cx: &mut PageContext<'_>) {
     });
 }
 
+fn backups_section(ui: &mut Ui, cx: &mut PageContext<'_>) {
+    card(ui, cx.palette, |ui| {
+        section_title(ui, cx.palette, "Backups");
+        ui.label(
+            RichText::new("Where manual project, drumkit, and settings backup .zip files go.")
+                .color(cx.palette.muted),
+        );
+        let folder = cx.settings.backup_folder.as_ref().unwrap_or(&cx.paths.backups_dir).clone();
+        ui.add(Label::new(folder.display().to_string()).wrap());
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Choose backup folder…").clicked() {
+                cx.actions.push(Action::ChooseBackupFolder);
+            }
+            if cx.settings.backup_folder.is_some() && ui.button("Use the standard folder").clicked()
+            {
+                cx.settings.backup_folder = None;
+            }
+            if ui.button("Open Backup & Restore…").clicked() {
+                cx.actions.push(Action::OpenBackups);
+            }
+        });
+    });
+}
+
 fn naming(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     card(ui, cx.palette, |ui| {
         section_title(ui, cx.palette, "Naming");
@@ -317,17 +342,25 @@ fn storage(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
         );
         let paths = cx.paths;
         let settings_dir = paths.settings_file.parent();
-        for (name, shown, folder) in [
-            ("Settings", paths.settings_file.as_path(), settings_dir),
-            ("Templates", paths.templates_dir.as_path(), Some(paths.templates_dir.as_path())),
-            ("Waveforms", paths.waveforms_dir.as_path(), Some(paths.waveforms_dir.as_path())),
-            ("Logs", paths.logs_dir.as_path(), Some(paths.logs_dir.as_path())),
-        ] {
+        let backup_dir =
+            cx.settings.backup_folder.clone().unwrap_or_else(|| paths.backups_dir.clone());
+        let rows = [
+            (
+                "Settings",
+                paths.settings_file.clone(),
+                settings_dir.map(std::path::Path::to_path_buf),
+            ),
+            ("Templates", paths.templates_dir.clone(), Some(paths.templates_dir.clone())),
+            ("Backups", backup_dir.clone(), Some(backup_dir)),
+            ("Waveforms", paths.waveforms_dir.clone(), Some(paths.waveforms_dir.clone())),
+            ("Logs", paths.logs_dir.clone(), Some(paths.logs_dir.clone())),
+        ];
+        for (name, shown, folder) in rows {
             ui.horizontal(|ui| {
                 if let Some(folder) = folder
                     && ui.button(format!("Open {} folder", name.to_lowercase())).clicked()
                 {
-                    open_folder(cx, folder);
+                    open_folder(cx, &folder);
                 }
                 ui.label(
                     RichText::new(shown.display().to_string()).small().color(cx.palette.muted),

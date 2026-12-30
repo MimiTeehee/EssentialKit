@@ -1,7 +1,9 @@
 //! Everything drawn on screen. Pages hold no business logic: they read state
 //! from [`PageContext`] and report what the user asked for through it.
 
+pub mod backups;
 pub mod clipboard;
+pub mod flp_scanner;
 mod folder_builder;
 pub mod fonts;
 pub mod glass;
@@ -123,6 +125,30 @@ pub enum Action {
     Paste,
     /// Show a problem to the user in the notice bar.
     Report(String),
+    /// Add one or more `.flp` project folders to the FLP Scanner.
+    ChooseFlpFolders,
+    /// Add an extra sample search folder to the FLP Scanner.
+    ChooseFlpSearchFolder,
+    /// Import selected resolved samples from the FLP Scanner into the project.
+    ImportFlpSamples(Vec<PathBuf>),
+    /// Open the Backups & Restore dialog.
+    OpenBackups,
+    /// Choose the default backup folder.
+    ChooseBackupFolder,
+    /// Back up the open project as a `.zip` archive.
+    BackupProject {
+        include_referenced: bool,
+    },
+    /// Back up a specific drumkit folder as a `.zip` archive.
+    BackupKit(PathBuf),
+    /// Pick any drumkit folder on disk to back up.
+    ChooseBackupKitFolder,
+    /// Back up settings & templates as a `.zip` archive.
+    BackupSettings,
+    /// Pick a project backup `.zip` to restore into a fresh folder.
+    ChooseRestoreProject,
+    /// Pick a settings & templates backup `.zip` to restore.
+    ChooseRestoreSettings,
 }
 
 /// What a page may read and change while it draws.
@@ -149,6 +175,7 @@ pub struct PageContext<'a> {
 /// UI state that belongs to one page and is not worth saving.
 #[derive(Default)]
 pub struct PageState {
+    pub flp_scanner: flp_scanner::State,
     library: library::State,
     renamer: renamer::State,
     audio_preview: audio_preview::State,
@@ -193,6 +220,7 @@ pub fn show_page(module: Module, state: &mut PageState, ui: &mut Ui, cx: &mut Pa
     }
     match module {
         Module::Dashboard => dashboard::show(ui, cx),
+        Module::FlpScanner => flp_scanner::show(&mut state.flp_scanner, ui, cx),
         Module::Kit => kit_screen::show(state, ui, cx),
         Module::Library => library::show(&mut state.library, ui, cx),
         Module::BulkRenamer => renamer::show(&mut state.renamer, ui, cx),

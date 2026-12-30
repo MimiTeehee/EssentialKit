@@ -6,7 +6,7 @@ mod shortcuts;
 
 pub use paths::AppPaths;
 pub use settings::{
-    AudioSettings, ImageSettings, ImportSettings, LoadedSettings, NfoSettings, PreviewSettings,
-    SavedIcon, Settings, SettingsError, ThemeChoice, WindowSettings,
+    AudioSettings, FlpScannerSettings, ImageSettings, ImportSettings, LoadedSettings, NfoSettings,
+    PreviewSettings, SavedIcon, Settings, SettingsError, ThemeChoice, WindowSettings,
 };
 pub use shortcuts::{Chord, Command, Shortcuts};

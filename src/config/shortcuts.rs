@@ -11,6 +11,7 @@ use crate::core::module::Module;
 #[serde(rename_all = "snake_case")]
 pub enum Command {
     Dashboard,
+    FlpScanner,
     Kit,
     Library,
     BulkRenamer,
@@ -38,8 +39,9 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::Dashboard,
+        Self::FlpScanner,
         Self::Kit,
         Self::Library,
         Self::BulkRenamer,
@@ -70,6 +72,7 @@ impl Command {
     pub const fn page(module: Module) -> Self {
         match module {
             Module::Dashboard => Self::Dashboard,
+            Module::FlpScanner => Self::FlpScanner,
             Module::Kit => Self::Kit,
             Module::Library => Self::Library,
             Module::BulkRenamer => Self::BulkRenamer,
@@ -110,6 +113,7 @@ impl Command {
         const CTRL: Modifiers = Modifiers::COMMAND;
         let (modifiers, key) = match self {
             Self::Dashboard => (CTRL, Key::Num1),
+            Self::FlpScanner => (CTRL, Key::L),
             Self::Kit => (CTRL, Key::K),
             Self::Library => (CTRL, Key::Num2),
             Self::BulkRenamer => (CTRL, Key::Num3),
