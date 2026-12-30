@@ -486,6 +486,19 @@ fn confirm(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, options: &m
                 options.kit_name = Some(name);
                 close = true;
             }
+            let existing_dir = work.target.destination.join(&work.plan.kit_name);
+            if work.target.folder
+                && existing_dir.is_dir()
+                && ui
+                    .button("Back up existing kit first")
+                    .on_hover_text(
+                        "Saves a full .zip backup of the existing kit folder before you replace anything.",
+                    )
+                    .clicked()
+            {
+                cx.actions.push(Action::BackupKit(existing_dir));
+                close = true;
+            }
             let text = if work.replace.is_empty() {
                 "Add to the folder".to_owned()
             } else {

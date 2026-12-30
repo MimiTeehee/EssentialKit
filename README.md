@@ -1,47 +1,66 @@
 # EssentialKit
 
-A fast native Rust desktop app (styled to match OpenExplorer's macOS Tahoe Liquid Glass theme, plus a companion CLI) that scans FL Studio (`.flp`) projects in a directory, splits your most-used **EDM** and **Trap** drums, lets you audition them, and exports a clean numbered drumkit.
+A native Windows FL Studio drumkit studio, `.flp` usage scanner, customizer, and backup manager written in Rust with `egui` and OpenExplorer / OpenSound’s **macOS 26 Tahoe Liquid Glass** UI. Runs 100% locally and offline — no accounts, telemetry, or network access.
 
-## Features
+## Look & Window
 
-- **OpenExplorer / macOS Tahoe Liquid Glass GUI (`essentialkit.exe`)**:
-  - Auto-syncs your active OpenExplorer theme (`macOS Tahoe Dark`), `SF-PRO.TTF` font, and Liquid Glass settings.
-  - Frameless Win11 rounded window with macOS Tahoe traffic lights, floating Liquid Glass sidebar & inspector, SF Symbols icons, and floating bottom corner glass pills.
-  - Pick one or more FLP folders via native dialog (`+` button or multi-folder manager) or **drag & drop** folder(s) straight onto the window (hold `Shift` while dropping to append).
-  - **Min projects threshold slider**: filter your kit by minimum number of FL Studio projects a sound was used in (no arbitrary per-section hard cap).
-  - **Inline & Inspector waveforms**: async monochrome audio waveforms next to every sound (click to audition with a live playback sweep) plus a full-width waveform preview in the Inspector.
-  - **Date range filter**: filter `.flp` projects by modified date (`All Time`, `Last 30d`, `Last 90d`, `Last 6m`, `Last Year`, `This Year`, or custom `YYYY-MM-DD` range) for unorganized FLP folders.
-  - **EDM vs Trap split** (`EDM/` and `Trap/` top-level folders, e.g. `EDM/Kicks`, `Trap/808s`): Vengeance Sound, UK Garage, Xylarion, Snail's House, OMFG, ALL IN RHYX, Lapix HiTECH NINJA, KSHMR, and Cymatics auto-classify as `EDM` (with custom EDM kit keywords + one-click `Move to EDM / Trap` in the Inspector).
-  - **Usage-ranked sequential renaming**: exports as `808 (1).wav`, `Kick (1).wav`, `Snare (1).wav`, `Hi-Hat (1).wav`, `Perc (1).wav`, etc. (`(1)` = most used), with a toggle to keep original filenames.
-  - **Built-in audio audition**: click play (or double-click any row) to preview `.wav` samples before building.
-  - **Smart defaults & in-place updates**: exports by default into your FL Studio Extra Search `Drums` folder and switches to `Update Kit` automatically when updating an existing kit.
-- **Zero-copy binary `.flp` parsing** across FL Studio 12–2026+ (multi-core with Rayon, counts real pattern note hits `ev=224` and playlist clip placements `ev=233`).
-- **Auto-resolves moved drum folders** via FL Studio's Browser Search Paths from the Windows Registry.
-- **Companion CLI (`essentialkit-cli.exe`)** for scripting or batch runs.
+- **macOS 26 Tahoe Liquid Glass** (matching OpenExplorer & OpenSound):
+  - Frameless Win11 rounded window with OS-DPI-locked macOS traffic lights (`Close`, `Minimize`, `Maximize`), native `WM_NCHITTEST` window dragging along empty sidebar regions, and `NyanWM_NativeChrome` integration.
+  - GPU-accelerated GLSL 330 Core Apple Liquid Glass refraction (`src/ui/liquid_glass_gl.rs`) with hardware-mipmapped desktop/behind-window refraction on the floating sidebar and OpenExplorer Dark/Light palettes.
+  - Auto-syncs Dark/Light theme and glass opacity from OpenExplorer (`%APPDATA%\RustPilot\prefs.json`, read-only) — configurable under **Settings → Appearance**.
+  - Crisp Apple SF Symbols (`src/ui/sf_svg.rs`) and system Apple SF Pro / Nexa / Segoe UI typography.
 
-## Build & Run
+## FLP Scanner (Dedicated Sidebar Page)
+
+- Scan one or more folders containing FL Studio `.flp` projects (FL Studio 12–2026+), or drop folders straight onto the page. Everything is strictly **read-only**.
+- Counts real pattern note hits (`ev=224`) and playlist clip placements (`ev=233`), ranks samples by distinct project count, and merges usage across moved sample paths.
+- Auto-discovers FL Studio Factory Data, User Data, and Browser Extra Search Folders from the Windows Registry (read-only), plus custom search folders.
+- Flags **ambiguous** filename matches explicitly in the Inspector (with play buttons and radio selection) instead of silently picking one, and clearly marks missing samples.
+- Filter by `.flp` modified date (`All Time`, `Last 30d`, `Last 90d`, `Last 6m`, `Last Year`, `This Year`, or custom `YYYY-MM-DD`), minimum project count, category, status, and optional **EDM vs. Trap** style tagging (with custom EDM keywords and per-sample override).
+- Audition inline and Inspector waveforms, then click **Import selected…** to pull chosen samples into your project safely (referencing originals by default).
+- See [docs/flp-format.md](docs/flp-format.md) for what the `.flp` parser assumes.
+
+## Drumkit Studio (Integrated RUMBLE Engines)
+
+- **Projects**: SQLite (`project.rumble`) with exclusive open-project lock and automatic schema migrations; existing `.rumble` projects open directly. Importing WAV, MP3, FLAC, OGG, AIFF, and ZIPs never modifies original audio files.
+- **Library & Duplicates**: Search, filter, enhanced drum categorization, and acoustic duplicate detection.
+- **Bulk Renamer**: Rule-based renaming, word/Roman number formatting, sequential numbering (`Kick (1).wav`), full undo history, and crash-safe journaled exclusive renames (`renamore`).
+- **Audio Preview**: Low-latency playback with cached content-fingerprinted waveforms, zoom, and seek.
+- **Folder Builder, Image Manager, NFO Editor & Kit Studio**: Build nested kit layouts, crop/resize cover & folder artwork, edit FL Studio `.nfo` colors/icons/gradients/sort groups, and inspect a live **FL Studio Browser preview** with drag handles. See [docs/nfo-format.md](docs/nfo-format.md).
+- **Edit Existing Drumkits**: Edit any kit folder on disk with a preview of every change, automatic pre-save backups of changed/removed files, and crash-recoverable all-or-nothing transactions.
+- **Export Studio**: Atomic staged export to folder, ZIP, or both with full rollback on error/cancel and a one-click **Back up existing kit first** safeguard before replacing files. *(The legacy destructive `kit_builder.rs` folder wiper has been retired.)*
+
+## Backups & Restore
+
+Open **Backups & Restore** from the Dashboard, the sidebar cover menu, or **Settings → Backups**:
+
+- **Project backup (`.zip`)**: Snapshots the open SQLite database cleanly via `VACUUM INTO` even while exclusively locked, plus `samples/` and `images/`, with an optional **Include referenced external audio files** toggle for self-contained backups.
+- **Project restore**: Validates `backup.toml` and blocks path traversal, always extracts into a fresh unique folder (never overwrites existing projects), and automatically relinks bundled external samples when originals are gone.
+- **Drumkit folder backup (`.zip`)**: Read-only full snapshot of any drumkit folder (plus its sibling `<Kit>.nfo`) into a timestamped `.zip`, plus quick access to automatic `kit_edit` backups in `<project>/backups/`.
+- **Settings & Templates backup / restore**: Backs up and atomically restores `settings.toml` and all saved templates.
+
+## Build & Test
+
+Requires Rust 1.95+ (pinned via `rust-toolchain.toml` to `1.98.1` on this machine) and Windows MSVC build tools:
 
 ```powershell
-cargo build --release
+cargo run
+cargo build --release   # target\release\essentialkit.exe
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 ```
 
-Launch the desktop GUI (or double-click `target\release\essentialkit.exe`):
+## Files It Writes
 
-```powershell
-.\target\release\essentialkit.exe
-```
+| What | Where |
+|---|---|
+| Settings | `%APPDATA%\EssentialKit\config\settings.toml` |
+| Projects | `Documents\EssentialKit Projects`, unless you pick another folder |
+| Exported kits | `Documents\EssentialKit Kits`, unless you pick another folder |
+| Backups | `Documents\EssentialKit Backups`, unless you pick another folder |
+| Templates | `%APPDATA%\EssentialKit\data\templates` |
+| Waveforms (at most 512 MB) | `%LOCALAPPDATA%\EssentialKit\data\waveforms` |
+| Logs (7 days) | `%LOCALAPPDATA%\EssentialKit\data\logs` |
 
-### Optional CLI (`essentialkit-cli.exe`)
-
-```powershell
-# Preview EDM & Trap ranked drums used in 2+ projects with numbered export names
-.\target\release\essentialkit-cli.exe "C:\Path\To\Your\Beats\2026\FLPS" --min-uses 2 --dry-run
-
-# Build a drumkit (split into EDM/ and Trap/ with 808 (1).wav naming by default)
-.\target\release\essentialkit-cli.exe "C:\Path\To\Your\Beats\2026\FLPS" --min-uses 2 -o ".\2026_Drumkit"
-
-# Scan multiple FLP folders with a date filter
-.\target\release\essentialkit-cli.exe "C:\Path\To\2025\FLPS" "C:\Path\To\2026\FLPS" --since 2026-06-01 --dry-run
-
-# Optional flags: --min-uses N, --since YYYY-MM-DD, --until YYYY-MM-DD, --last-days N, --style edm|trap, --no-split-style, --keep-names, --edm-kit "Dylan Brady"
-```
+Set `ESSENTIALKIT_LOG=debug` (or `RUMBLE_LOG=debug`) for verbose logs.

@@ -15,7 +15,7 @@ use super::{
     Action, PageContext, glass, player,
     sf_svg::{SfSymbol, paint_sf},
     theme,
-    widgets::{card, checkbox, empty_state, page_header, primary_button, section_title},
+    widgets::{checkbox, empty_state, page_header, primary_button, section_title},
 };
 use crate::{
     config::FlpScannerSettings,
@@ -236,55 +236,67 @@ pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     page_header(ui, cx.palette, Module::FlpScanner);
     let palette = cx.palette;
 
-    // Top configuration card: FLP folders, date range, min projects, scan button.
-    card(ui, palette, |ui| {
-        ui.spacing_mut().item_spacing.y = 8.0;
-        top_controls(state, ui, cx);
-        if state.show_options {
-            ui.separator();
-            advanced_options(state, ui, cx);
-        }
-        if let Some(error) = &state.error {
-            ui.label(RichText::new(error).color(palette.error));
-        }
-        if state.is_scanning() {
-            ui.horizontal(|ui| {
-                let frac = state
-                    .progress
-                    .map(|(d, t)| if t == 0 { 0.0 } else { d as f32 / t as f32 })
-                    .unwrap_or(0.0);
-                ui.add(
-                    ProgressBar::new(frac)
-                        .desired_width((ui.available_width() - 90.0).max(120.0))
-                        .text(&state.phase),
-                );
-                if ui.button("Cancel").clicked()
-                    && let Some(job) = &state.job
-                {
-                    job.cancel();
+    // Top configuration card in its own Panel::top so the gap below it is always an exact 12px.
+    Panel::top("flp_controls")
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(Frame::new().outer_margin(Margin { bottom: glass::GAP, ..Margin::ZERO }))
+        .show(ui, |ui| {
+            glass::show(ui, palette, glass::SHEET, |ui| {
+                let width = ui.available_width();
+                ui.set_width(width);
+                ui.set_max_width(width);
+                ui.spacing_mut().item_spacing.y = 8.0;
+                top_controls(state, ui, cx);
+                if state.show_options {
+                    ui.separator();
+                    advanced_options(state, ui, cx);
+                }
+                if let Some(error) = &state.error {
+                    ui.label(RichText::new(error).color(palette.error));
+                }
+                if state.is_scanning() {
+                    ui.horizontal(|ui| {
+                        let frac = state
+                            .progress
+                            .map(|(d, t)| if t == 0 { 0.0 } else { d as f32 / t as f32 })
+                            .unwrap_or(0.0);
+                        ui.add(
+                            ProgressBar::new(frac)
+                                .desired_width((ui.available_width() - 90.0).max(120.0))
+                                .text(&state.phase),
+                        );
+                        if ui.button("Cancel").clicked()
+                            && let Some(job) = &state.job
+                        {
+                            job.cancel();
+                        }
+                    });
                 }
             });
-        }
-    });
-
-    ui.add_space(f32::from(glass::GAP));
+        });
 
     if state.result.is_none() {
-        empty_state(
-            ui,
-            palette,
-            "Scan FL Studio projects to build your essentials",
-            "Add one or more folders containing .flp files (or drop folders here), then click \
-             Scan projects. Everything is read-only — your projects and samples are never changed.",
-            |ui| {
-                if primary_button(ui, palette, "Add FLP folders…").clicked() {
-                    cx.actions.push(Action::ChooseFlpFolders);
-                }
-                if !cx.settings.flp_scanner.flp_dirs.is_empty() && ui.button("Scan now").clicked() {
-                    state.start_scan(&cx.settings.flp_scanner, ui.ctx());
-                }
-            },
-        );
+        glass::main_sheet(ui, palette, Margin::ZERO, |ui| {
+            empty_state(
+                ui,
+                palette,
+                "Scan FL Studio projects to build your essentials",
+                "Add one or more folders containing .flp files (or drop folders here), then \
+                 click Scan projects. Everything is read-only — your projects and samples are \
+                 never changed.",
+                |ui| {
+                    if primary_button(ui, palette, "Add FLP folders…").clicked() {
+                        cx.actions.push(Action::ChooseFlpFolders);
+                    }
+                    if !cx.settings.flp_scanner.flp_dirs.is_empty()
+                        && ui.button("Scan now").clicked()
+                    {
+                        state.start_scan(&cx.settings.flp_scanner, ui.ctx());
+                    }
+                },
+            );
+        });
         return;
     }
 
@@ -355,7 +367,7 @@ fn top_controls(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     let palette = cx.palette;
     let scanning = state.is_scanning();
 
-    // Row 1: Action buttons + date preset + min projects.
+    // Row 1: Primary scan actions & options toggle (fits comfortably even in 880px windows).
     ui.horizontal_wrapped(|ui| {
         if ui.add_enabled(!scanning, Button::new("+ Add FLP folders…")).clicked() {
             cx.actions.push(Action::ChooseFlpFolders);
@@ -368,15 +380,20 @@ fn top_controls(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
         {
             state.start_scan(&cx.settings.flp_scanner, ui.ctx());
         }
+        let label = if state.show_options { "Hide options" } else { "Options" };
+        if ui.selectable_label(state.show_options, label).clicked() {
+            state.show_options = !state.show_options;
+        }
+    });
 
-        ui.separator();
-
-        // Date preset combo
+    // Row 2: Date range & minimum project count threshold.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().slider_width = 90.0;
         ui.label(RichText::new("Date:").color(palette.muted));
         let preset = &mut cx.settings.flp_scanner.date_preset;
         ComboBox::from_id_salt("flp_date_preset")
             .selected_text(preset.label())
-            .width(126.0)
+            .width(120.0)
             .show_ui(ui, |ui| {
                 for opt in DatePreset::ALL {
                     ui.selectable_value(preset, opt, opt.label());
@@ -386,19 +403,16 @@ fn top_controls(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             ui.add(
                 TextEdit::singleline(&mut cx.settings.flp_scanner.custom_since)
                     .hint_text("YYYY-MM-DD")
-                    .desired_width(92.0),
+                    .desired_width(88.0),
             );
             ui.label("to");
             ui.add(
                 TextEdit::singleline(&mut cx.settings.flp_scanner.custom_until)
                     .hint_text("YYYY-MM-DD")
-                    .desired_width(92.0),
+                    .desired_width(88.0),
             );
         }
 
-        ui.separator();
-
-        // Min projects threshold
         let max_proj = state
             .result
             .as_ref()
@@ -410,13 +424,6 @@ fn top_controls(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             Slider::new(&mut cx.settings.flp_scanner.min_projects, 1..=max_proj)
                 .clamping(eframe::egui::SliderClamping::Never),
         );
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let label = if state.show_options { "Hide options" } else { "Options" };
-            if ui.selectable_label(state.show_options, label).clicked() {
-                state.show_options = !state.show_options;
-            }
-        });
     });
 
     // Row 2: FLP folder chips.

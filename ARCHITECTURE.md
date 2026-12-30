@@ -9,7 +9,11 @@ integration tests can use the engines and the shell without opening a window.
       logging.rs    rotating local log file
       config/       settings (TOML), shortcuts and file locations
       core/         logic with no GUI dependency
-        module.rs       the modules, their titles and summaries
+        module.rs       the modules, their titles and summaries (including FlpScanner)
+        backup.rs       cancellable ZIP backup & restore for projects, drumkits, and settings
+        flp_parser.rs   hardened read-only binary FL Studio (.flp) parser
+        flp_resolver.rs read-only FL Studio Registry discovery & moved-sample resolver (flags ambiguity)
+        flp_analyzer.rs cancellable multi-folder .flp usage ranking, date filter, and EDM/Trap style
         library.rs      an open project: samples and categories (images in library/)
         importer.rs     finds, checks and copies audio on a worker thread
         audio_file.rs   duration, validity and decoding of one audio file
@@ -43,12 +47,17 @@ integration tests can use the engines and the shell without opening a window.
       database/     SQLite project file (mod.rs), its records (models.rs) and
                     the rename history (rename.rs), folders (folders.rs),
                     folder settings (nfo.rs) and images (images.rs)
-      ui/           one file per page
-        theme.rs    palettes, text sizes, spacing
-        fonts.rs    finds Nexa on this computer, or falls back
-        sidebar.rs  navigation
-        widgets.rs  shared building blocks
-        glass.rs    backdrop, panels, cards and rows
+      ui/           one file per page (macOS 26 Tahoe Liquid Glass matching OpenSound & OpenExplorer)
+        theme.rs        OpenExplorer Dark/Light Tahoe palettes, squircles, traffic lights, prefs sync
+        win_glass.rs    Win32 frameless rounded window, NyanWM_NativeChrome, drag hit zones, backdrop
+        liquid_glass_gl.rs  GPU GLSL 330 Core Apple Liquid Glass refraction shader
+        sf_svg.rs       Apple SF Symbols SVG rasterizer (resvg)
+        fonts.rs        finds Apple SF Pro or Nexa on this computer, or falls back to Segoe UI
+        sidebar.rs      floating Liquid Glass navigation sidebar with traffic lights
+        flp_scanner.rs  dedicated FLP Scanner page with ranked table, waveforms, ambiguity resolver
+        backups.rs      Backups & Restore dialog for projects, drumkits, settings & templates
+        widgets.rs      shared building blocks
+        glass.rs        Tahoe backdrop, Liquid Glass panels, cards and rows
         motion.rs   animations
         icons.rs    vector icons
         icon_font.rs    finds FL Studio's icon font, and draws an `IconIndex`
@@ -78,6 +87,8 @@ integration tests can use the engines and the shell without opening a window.
         drop_spots.rs   where an image file can be dropped on a folder
         picker.rs   system file windows, on their own thread
       utils/        filesystem helpers, number formats, filename checks
+    tests/backup.rs     backs up and restores projects & settings in the real shell
+    tests/flp_scanner.rs scans synthetic .flp projects and imports selected drums in the real shell
     tests/shell.rs  drives the real shell: clicks, shortcuts, persistence
     tests/import.rs imports real audio into real projects
     tests/rename.rs renames real files, with clashes, undo and crashes
