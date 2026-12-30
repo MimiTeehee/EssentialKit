@@ -4,6 +4,7 @@
 pub mod arrange;
 pub mod audio_engine;
 pub mod audio_file;
+pub mod backup;
 pub mod browser;
 pub mod bulk_edit;
 pub mod categorizer;
