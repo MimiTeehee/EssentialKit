@@ -1,0 +1,7 @@
+/target/
+EssentialKit_*/
+*_Drumkit/
+*.old.*
+*.pdb
+.DS_Store
+Thumbs.db
