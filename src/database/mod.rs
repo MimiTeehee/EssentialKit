@@ -255,6 +255,15 @@ impl Store {
         Ok(())
     }
 
+    /// Writes a consistent, standalone SQLite copy of this open project database to `dest`.
+    /// Uses SQLite's `VACUUM INTO` so it succeeds even while this connection holds an
+    /// exclusive lock. `dest` must not already exist.
+    pub fn snapshot_to(&self, dest: &Path) -> Result<()> {
+        let path = dest.to_str().ok_or_else(|| StoreError::BadValue(dest.display().to_string()))?;
+        self.db.execute("VACUUM INTO ?1", [path])?;
+        Ok(())
+    }
+
     fn lock(&self) -> Result<()> {
         self.db.busy_timeout(std::time::Duration::from_millis(250))?;
         self.db.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
@@ -463,5 +472,22 @@ mod tests {
             assert!(store.images().unwrap().is_empty());
             assert!(store.folder_images().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn snapshot_to_works_while_exclusively_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("project.rumble");
+        let store =
+            Store::create(&path, &[("Kicks".to_owned(), Some(CategoryKind::Kicks))]).unwrap();
+        store.set_setting("marker", "ok").unwrap();
+
+        let copy = dir.path().join("snapshot.rumble");
+        store.snapshot_to(&copy).unwrap();
+
+        // While the original is still open and exclusively locked, the snapshot can be opened.
+        let reopened = Store::open(&copy).unwrap();
+        assert_eq!(reopened.setting("marker").unwrap().as_deref(), Some("ok"));
+        assert_eq!(reopened.categories().unwrap().len(), 1);
     }
 }

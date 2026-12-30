@@ -240,6 +240,13 @@ impl Library {
         self.folder.join(PROJECT_FILE)
     }
 
+    /// Writes a consistent SQLite snapshot of the currently open project file to `dest`.
+    /// Used by the backup engine while the exclusive database lock is held.
+    pub fn snapshot_db(&self, dest: &Path) -> Result<()> {
+        self.store.snapshot_to(dest)?;
+        Ok(())
+    }
+
     pub fn samples_dir(&self) -> PathBuf {
         self.folder.join(SAMPLES_DIR)
     }

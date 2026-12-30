@@ -6,11 +6,56 @@ use crate::database::models::{Category, CategoryKind};
 /// Checked in order, so the more telling word wins: a "hat loop" is a loop, and
 /// an "808 clap" is a clap from an 808 kit, not a bass.
 const KEYWORDS: &[(CategoryKind, &[&str])] = &[
-    (CategoryKind::Loops, &["loop", "loops", "breakbeat"]),
-    (CategoryKind::Vocals, &["vocal", "vocals", "vox", "voice", "chant", "adlib", "acapella"]),
-    (CategoryKind::Claps, &["clap", "claps", "clp"]),
-    (CategoryKind::Snares, &["snare", "snares", "snr", "sd"]),
-    (CategoryKind::HiHats, &["hat", "hats", "hihat", "hihats", "hh", "openhat", "closedhat"]),
+    (CategoryKind::Loops, &["loop", "loops", "breakbeat", "breakbeats", "stem", "stems"]),
+    (
+        CategoryKind::Vocals,
+        &[
+            "vocal", "vocals", "vox", "voice", "chant", "chants", "adlib", "adlibs", "acapella",
+            "breath", "breaths", "aye", "hey", "scream", "screams", "choir", "choirs", "laugh",
+            "laughs",
+        ],
+    ),
+    (
+        CategoryKind::Fx,
+        &[
+            "riser",
+            "risers",
+            "transition",
+            "transitions",
+            "sweep",
+            "sweeps",
+            "downlifter",
+            "downlifters",
+            "uplifter",
+            "uplifters",
+            "whoosh",
+            "whooshes",
+            "impact",
+            "impacts",
+            "subdrop",
+            "subdrops",
+        ],
+    ),
+    (CategoryKind::Claps, &["clap", "claps", "klap", "klaps", "clp", "handclap", "handclaps"]),
+    (CategoryKind::Snares, &["snare", "snares", "snaredrum", "snr", "sd"]),
+    (
+        CategoryKind::HiHats,
+        &[
+            "hat",
+            "hats",
+            "hihat",
+            "hihats",
+            "openhat",
+            "openhats",
+            "closedhat",
+            "closedhats",
+            "pedalhat",
+            "hh",
+            "ohh",
+            "chh",
+            "oh",
+        ],
+    ),
     (
         CategoryKind::Percussion,
         &[
@@ -18,42 +63,106 @@ const KEYWORDS: &[(CategoryKind, &[&str])] = &[
             "percs",
             "percussion",
             "rim",
+            "rims",
             "rimshot",
+            "rimshots",
+            "sidestick",
+            "sidesticks",
             "tom",
             "toms",
             "conga",
+            "congas",
             "bongo",
+            "bongos",
             "shaker",
+            "shakers",
             "tamb",
             "tambourine",
+            "tambourines",
             "cowbell",
+            "cowbells",
             "clave",
+            "claves",
             "snap",
             "snaps",
+            "fingersnap",
             "crash",
+            "crashes",
             "ride",
+            "rides",
             "cymbal",
+            "cymbals",
+            "cym",
+            "splash",
+            "splashes",
+            "china",
+            "gong",
+            "gongs",
             "triangle",
+            "triangles",
             "timbale",
+            "timbales",
             "woodblock",
+            "woodblocks",
+            "chime",
+            "chimes",
+            "bell",
+            "bells",
+            "maraca",
+            "maracas",
+            "cabasa",
+            "cabasas",
+            "guiro",
+            "guiros",
+            "agogo",
+            "agogos",
+            "cajon",
+            "cajons",
+            "tabla",
+            "tablas",
+            "djembe",
+            "djembes",
+            "click",
+            "clicks",
+            "block",
+            "blocks",
+            "stab",
+            "stabs",
         ],
     ),
-    (CategoryKind::Bass808, &["808", "808s"]),
-    (CategoryKind::Kicks, &["kick", "kicks", "kik", "bd", "bassdrum"]),
+    (CategoryKind::Bass808, &["808", "808s", "reese", "subbass", "spinz", "zay", "sub", "subs"]),
+    (CategoryKind::Kicks, &["kick", "kicks", "kik", "kck", "bd", "bassdrum", "stomp", "stomps"]),
     (
         CategoryKind::Fx,
         &[
             "fx",
             "sfx",
-            "riser",
-            "impact",
-            "sweep",
-            "transition",
-            "whoosh",
-            "downlifter",
-            "uplifter",
             "effect",
             "effects",
+            "reverse",
+            "laser",
+            "lasers",
+            "zap",
+            "zaps",
+            "siren",
+            "sirens",
+            "scratch",
+            "scratches",
+            "glitch",
+            "glitches",
+            "texture",
+            "textures",
+            "sizzle",
+            "sizzles",
+            "drop",
+            "drops",
+            "boom",
+            "booms",
+            "vinyl",
+            "foley",
+            "ambience",
+            "noise",
+            "noises",
         ],
     ),
 ];
@@ -102,15 +211,26 @@ pub fn singular(word: &str) -> &str {
     word.strip_suffix('s').filter(|rest| !rest.is_empty()).unwrap_or(word)
 }
 
-/// Lowercase words. "Hi-Hat" is joined, because "hi" and "hat" belong together.
+/// Lowercase words. Common two-word drum names are joined so they match their
+/// single-token forms too.
 fn words(text: &str) -> Vec<String> {
     let mut words: Vec<String> =
         super::words::split(text).into_iter().map(|word| word.text.to_lowercase()).collect();
     let mut index = 0;
     while index + 1 < words.len() {
-        if words[index] == "hi" && matches!(words[index + 1].as_str(), "hat" | "hats") {
-            let hat = words.remove(index + 1);
-            words[index].push_str(&hat);
+        let pair = (words[index].as_str(), words[index + 1].as_str());
+        let join = matches!(
+            pair,
+            ("hi" | "open" | "closed" | "pedal", "hat" | "hats")
+                | ("sub", "bass" | "drop" | "drops")
+                | ("bass" | "snare", "drum" | "drums")
+                | ("rim", "shot" | "shots")
+                | ("side", "stick" | "sticks")
+                | ("finger", "snap" | "snaps")
+        );
+        if join {
+            let next = words.remove(index + 1);
+            words[index].push_str(&next);
         }
         index += 1;
     }
@@ -145,14 +265,23 @@ mod tests {
         for (name, expected) in [
             ("Clap 1.wav", Some(Claps)),
             ("Diddy Clap Amazing.wav", Some(Claps)),
+            ("Fav Klap.wav", Some(Claps)),
             ("Hard Snare 03.wav", Some(Snares)),
             ("Deep 808 Bass.wav", Some(Bass808)),
             ("808s_long.wav", Some(Bass808)),
+            ("Dark Reese.wav", Some(Bass808)),
+            ("Spinz Sub Bass.wav", Some(Bass808)),
             ("808 Clap.wav", Some(Claps)),
             ("KICK01.wav", Some(Kicks)),
             ("hardkick.wav", Some(Kicks)),
+            ("Heavy Stomp.wav", Some(Kicks)),
             ("OpenHat_02.wav", Some(HiHats)),
             ("Hi-Hat closed.wav", Some(HiHats)),
+            ("Classic OHH 01.wav", Some(HiHats)),
+            ("Tight Sidestick.wav", Some(Percussion)),
+            ("Dark Bell Stab.wav", Some(Percussion)),
+            ("riser hat transition.wav", Some(Fx)),
+            ("Retro Laser Zap.wav", Some(Fx)),
             ("hat loop 140.wav", Some(Loops)),
             ("That thing.wav", None),
             ("Untitled.wav", None),
