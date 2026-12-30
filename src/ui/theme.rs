@@ -1,38 +1,38 @@
-//! Colours, type and spacing. Pages take colours from [`Palette`] and never
-//! write their own.
+//! OpenExplorer / OpenSound `STYLE.md` macOS 26 Tahoe Design System:
+//! Dark & Light color tokens, Apple HIG continuous squircles, OS-DPI-locked
+//! macOS traffic lights, OpenExplorer live theme sync, and egui visuals.
 
 use eframe::egui::{
-    self, Color32, Context, CornerRadius, FontFamily, FontId, Stroke, TextStyle, Theme, Visuals,
-    vec2,
+    self, Color32, Context, CornerRadius, FontFamily, FontId, Painter, Pos2, Rect, Shape, Stroke,
+    TextStyle, Theme, Vec2, Visuals, vec2,
 };
+use serde::Deserialize;
 
 use crate::config::ThemeChoice;
 
-/// The colours of a night sky over dark waves: blue-black (#0C131A) that turns
-/// into deep indigo (#2A2F47), with periwinkle (#A3ADF7) for what matters. The
-/// other shades are worked out from those, except the green, yellow and red that
-/// say whether something went well.
+/// OpenExplorer / OpenSound macOS 26 Tahoe color palette.
+/// Pages read colors exclusively from `Palette` so Dark & Light stay consistent
+/// and meet WCAG AA contrast across every surface.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
-    dark: bool,
-    /// The backdrop behind the glass: its upper part, the bottom of the waves,
-    /// the light along their crests, and the patches of light over it all.
+    pub dark: bool,
+    /// Canvas backdrop behind glass sheets (`#1E1E1E` dark, `#F5F5F7` light).
     pub background: Color32,
     pub depth: Color32,
     pub crest: Color32,
     pub glows: [Color32; 3],
-    /// Wells that things are typed or drawn in.
+    /// Wells that inputs and waveforms sit inside.
     pub rail: Color32,
-    /// The tint of a sheet of glass.
+    /// Translucent tint of a Liquid Glass panel (`#2C2C2E` dark, `#FFFFFF` light).
     pub surface: Color32,
-    /// The light on the upper part of a sheet, and along its edge.
+    /// Subtle specular sheen along the upper glass edge.
     pub shine: Color32,
     pub edge: Color32,
     /// Buttons and selected rows.
     pub raised: Color32,
-    /// A row under the pointer.
+    /// Hover highlight on a row or control.
     pub hover: Color32,
-    /// Menus, hints and dialogs. Nearly solid, as they cover other text.
+    /// Menus, tooltips and dialogs.
     pub window: Color32,
     pub line: Color32,
     pub text: Color32,
@@ -40,9 +40,9 @@ pub struct Palette {
     pub accent: Color32,
     /// Text placed on top of `accent`.
     pub on_accent: Color32,
-    /// This works, or went well.
+    /// Apple green status color.
     pub live: Color32,
-    /// Tells categories apart on the Dashboard.
+    /// Category pad accents on the Dashboard.
     pub pads: [Color32; 6],
     pub warning: Color32,
     pub error: Color32,
@@ -53,74 +53,77 @@ const fn see_through(r: u8, g: u8, b: u8, alpha: u8) -> Color32 {
 }
 
 impl Palette {
+    /// OpenExplorer / OpenSound `macOS 26 Tahoe Dark` palette (`#1E1E1E` / `#2C2C2E` / Apple Blue).
     pub const DARK: Self = Self {
         dark: true,
-        background: Color32::from_rgb(0x0C, 0x13, 0x1A),
-        depth: Color32::from_rgb(0x2A, 0x2F, 0x47),
-        crest: Color32::from_rgb(0x26, 0x2B, 0x41),
+        background: Color32::from_rgb(0x1E, 0x1E, 0x1E),
+        depth: Color32::from_rgb(0x18, 0x18, 0x1A),
+        crest: Color32::from_rgb(0x24, 0x24, 0x26),
         glows: [
-            see_through(0x6F, 0x7B, 0xE0, 20),
-            see_through(0x04, 0x08, 0x0D, 120),
-            see_through(0x4C, 0x5A, 0xA8, 22),
+            see_through(0x0A, 0x84, 0xFF, 14),
+            see_through(0x10, 0x10, 0x12, 96),
+            see_through(0x3A, 0x3A, 0x3C, 18),
         ],
-        rail: see_through(0x05, 0x09, 0x0F, 125),
-        surface: see_through(0x20, 0x2A, 0x3E, 105),
-        shine: see_through(0xDD, 0xE3, 0xFF, 10),
-        edge: see_through(0xC9, 0xD2, 0xFF, 72),
-        raised: see_through(0xC9, 0xD2, 0xFF, 26),
-        hover: see_through(0xC9, 0xD2, 0xFF, 14),
-        window: see_through(0x16, 0x1C, 0x2B, 248),
-        line: see_through(0xA9, 0xB5, 0xE0, 42),
-        text: Color32::from_rgb(0xF1, 0xF4, 0xFF),
-        muted: Color32::from_rgb(0xB4, 0xBD, 0xD6),
-        accent: Color32::from_rgb(0xA3, 0xAD, 0xF7),
-        on_accent: Color32::from_rgb(0x0C, 0x13, 0x1A),
-        live: Color32::from_rgb(0x8F, 0xD9, 0xB6),
+        rail: see_through(0x14, 0x14, 0x16, 200),
+        surface: see_through(0x2C, 0x2C, 0x2E, 178),
+        shine: see_through(0xFF, 0xFF, 0xFF, 12),
+        edge: see_through(0xFF, 0xFF, 0xFF, 44),
+        raised: see_through(0xFF, 0xFF, 0xFF, 22),
+        hover: see_through(0xFF, 0xFF, 0xFF, 12),
+        window: see_through(0x24, 0x24, 0x26, 248),
+        line: see_through(0xFF, 0xFF, 0xFF, 32),
+        text: Color32::from_rgb(0xF5, 0xF5, 0xF7),
+        muted: Color32::from_rgb(0xA8, 0xA8, 0xAE),
+        // Apple HIG accessible system blue (`#0071E3`) gives crisp white text at >=4.7:1 WCAG AA.
+        accent: Color32::from_rgb(0x00, 0x71, 0xE3),
+        on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        live: Color32::from_rgb(0x32, 0xD7, 0x4B),
         pads: [
-            Color32::from_rgb(0xA3, 0xAD, 0xF7),
-            Color32::from_rgb(0x6E, 0x7F, 0xD6),
-            Color32::from_rgb(0x7F, 0xB4, 0xD8),
-            Color32::from_rgb(0xB9, 0x9A, 0xE8),
-            Color32::from_rgb(0x5F, 0xA3, 0xA8),
-            Color32::from_rgb(0x8C, 0x96, 0xB4),
+            Color32::from_rgb(0x0A, 0x84, 0xFF),
+            Color32::from_rgb(0x5E, 0x5C, 0xE6),
+            Color32::from_rgb(0x30, 0xB0, 0xC7),
+            Color32::from_rgb(0xBF, 0x5A, 0xF2),
+            Color32::from_rgb(0x30, 0xD1, 0x58),
+            Color32::from_rgb(0xFF, 0x9F, 0x0A),
         ],
-        warning: Color32::from_rgb(0xF5, 0xCB, 0x7A),
-        error: Color32::from_rgb(0xFF, 0xA9, 0xAE),
+        warning: Color32::from_rgb(0xFF, 0xB3, 0x40),
+        error: Color32::from_rgb(0xFF, 0x8A, 0x80),
     };
 
+    /// OpenExplorer / OpenSound `macOS 26 Tahoe Light` palette (`#F5F5F7` / `#FFFFFF` / Apple Blue).
     pub const LIGHT: Self = Self {
         dark: false,
-        background: Color32::from_rgb(0xEE, 0xF1, 0xF8),
-        depth: Color32::from_rgb(0xCD, 0xD3, 0xEA),
+        background: Color32::from_rgb(0xF5, 0xF5, 0xF7),
+        depth: Color32::from_rgb(0xE8, 0xE8, 0xED),
         crest: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         glows: [
-            see_through(0x6F, 0x7B, 0xE0, 34),
-            see_through(0xFF, 0xFF, 0xFF, 110),
-            see_through(0x8E, 0x9B, 0xE8, 26),
+            see_through(0x00, 0x7A, 0xFF, 16),
+            see_through(0xFF, 0xFF, 0xFF, 120),
+            see_through(0xD2, 0xD2, 0xD7, 24),
         ],
-        rail: see_through(0xFF, 0xFF, 0xFF, 170),
-        surface: see_through(0xFA, 0xFB, 0xFF, 175),
+        rail: see_through(0xFF, 0xFF, 0xFF, 210),
+        surface: see_through(0xFF, 0xFF, 0xFF, 198),
         shine: see_through(0xFF, 0xFF, 0xFF, 120),
-        edge: see_through(0xFF, 0xFF, 0xFF, 255),
-        raised: see_through(0x2A, 0x2F, 0x47, 30),
-        hover: see_through(0x2A, 0x2F, 0x47, 14),
-        window: see_through(0xFA, 0xFB, 0xFF, 250),
-        line: see_through(0x2A, 0x2F, 0x47, 52),
-        text: Color32::from_rgb(0x0C, 0x13, 0x1A),
-        muted: Color32::from_rgb(0x34, 0x3B, 0x55),
-        accent: Color32::from_rgb(0x44, 0x50, 0xB8),
+        edge: see_through(0xFF, 0xFF, 0xFF, 235),
+        raised: see_through(0x1D, 0x1D, 0x1F, 22),
+        hover: see_through(0x1D, 0x1D, 0x1F, 12),
+        window: see_through(0xFC, 0xFC, 0xFE, 250),
+        line: see_through(0x1D, 0x1D, 0x1F, 34),
+        text: Color32::from_rgb(0x1D, 0x1D, 0x1F),
+        muted: Color32::from_rgb(0x48, 0x48, 0x4D),
+        accent: Color32::from_rgb(0x00, 0x66, 0xCC),
         on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        live: Color32::from_rgb(0x0F, 0x5C, 0x3C),
+        live: Color32::from_rgb(0x14, 0x6C, 0x2E),
         pads: [
-            Color32::from_rgb(0x58, 0x65, 0xD0),
-            Color32::from_rgb(0x87, 0x91, 0xC4),
-            Color32::from_rgb(0x4C, 0x8D, 0xB8),
-            Color32::from_rgb(0x8A, 0x63, 0xC4),
-            Color32::from_rgb(0x3B, 0x82, 0x88),
-            Color32::from_rgb(0x5D, 0x66, 0x84),
+            Color32::from_rgb(0x00, 0x7A, 0xFF),
+            Color32::from_rgb(0x58, 0x56, 0xD6),
+            Color32::from_rgb(0x32, 0xAD, 0xE6),
+            Color32::from_rgb(0xAF, 0x52, 0xDE),
+            Color32::from_rgb(0x28, 0xB8, 0x4C),
+            Color32::from_rgb(0xE0, 0x82, 0x00),
         ],
-        warning: Color32::from_rgb(0x6B, 0x47, 0x00),
-        error: Color32::from_rgb(0x98, 0x20, 0x1A),
+        warning: Color32::from_rgb(0x7A, 0x44, 0x00),
+        error: Color32::from_rgb(0xB3, 0x19, 0x19),
     };
 
     pub const fn of(choice: ThemeChoice) -> Self {
@@ -128,6 +131,86 @@ impl Palette {
             ThemeChoice::Dark => Self::DARK,
             ThemeChoice::Light => Self::LIGHT,
         }
+    }
+
+    /// Subtle ambient wallpaper tint (`5.5%` dark / `4.5%` light) per OpenExplorer `STYLE.md`.
+    pub fn canvas_bg(self, liquid_glass: bool, wp_avg: Option<[f32; 3]>) -> Color32 {
+        if !liquid_glass {
+            return self.background;
+        }
+        let Some([wr, wg, wb]) = wp_avg else {
+            return self.background;
+        };
+        let amt = if self.dark { 0.055 } else { 0.045 };
+        let mix = |c: u8, w: f32| -> u8 {
+            ((f32::from(c)) * (1.0 - amt) + (w * 255.0) * amt).round().clamp(0.0, 255.0) as u8
+        };
+        Color32::from_rgb(
+            mix(self.background.r(), wr),
+            mix(self.background.g(), wg),
+            mix(self.background.b(), wb),
+        )
+    }
+
+    /// `(active_fill, active_fg, hover_fill)` for sidebar pills over Liquid Glass (`STYLE.md`).
+    pub fn sidebar_pill_colors(self) -> (Color32, Color32, Color32) {
+        let a = self.accent;
+        if self.dark {
+            (
+                Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), 224),
+                Color32::WHITE,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+            )
+        } else {
+            (
+                Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), 36),
+                Color32::from_rgb(a.r(), a.g().saturating_sub(10), a.b()),
+                Color32::from_rgba_unmultiplied(0, 0, 0, 14),
+            )
+        }
+    }
+}
+
+/// Read-only snapshot of OpenExplorer (`%APPDATA%\RustPilot\prefs.json`) appearance prefs.
+#[derive(Debug, Clone, Default)]
+pub struct OpenExplorerPrefs {
+    pub theme: Option<ThemeChoice>,
+    pub liquid_glass: Option<bool>,
+    pub glass_opacity: Option<f32>,
+}
+
+#[derive(Deserialize)]
+struct RawRustPilotPrefs {
+    #[serde(default)]
+    theme: Option<String>,
+    #[serde(default)]
+    scheme: Option<String>,
+    #[serde(default)]
+    liquid_glass: Option<bool>,
+    #[serde(default)]
+    glass_opacity: Option<f32>,
+}
+
+impl OpenExplorerPrefs {
+    /// Reads `%APPDATA%\RustPilot\prefs.json` (read-only) if present.
+    pub fn load() -> Option<Self> {
+        let config_dir = directories::BaseDirs::new()?.config_dir().to_path_buf();
+        let path = config_dir.join("RustPilot").join("prefs.json");
+        let text = std::fs::read_to_string(path).ok()?;
+        let raw: RawRustPilotPrefs = serde_json::from_str(&text).ok()?;
+        let name = raw.theme.or(raw.scheme).unwrap_or_default().to_ascii_lowercase();
+        let theme = if name.contains("light") {
+            Some(ThemeChoice::Light)
+        } else if name.contains("dark") || name.contains("tahoe") {
+            Some(ThemeChoice::Dark)
+        } else {
+            None
+        };
+        Some(Self {
+            theme,
+            liquid_glass: raw.liquid_glass,
+            glass_opacity: raw.glass_opacity.map(|v| v.clamp(0.20, 1.00)),
+        })
     }
 }
 
@@ -151,11 +234,11 @@ pub fn apply(ctx: &Context, choice: ThemeChoice, animations: bool) {
     ctx.set_theme(theme);
     ctx.style_mut_of(theme, |style| {
         style.visuals = visuals(&palette);
-        style.animation_time = if animations { 0.12 } else { 0.0 };
+        style.animation_time = if animations { 0.10 } else { 0.0 };
         style.text_styles = [
-            (TextStyle::Heading, strong(24.0)),
+            (TextStyle::Heading, strong(23.0)),
             (TextStyle::Body, FontId::proportional(14.0)),
-            (TextStyle::Button, FontId::proportional(14.0)),
+            (TextStyle::Button, FontId::proportional(13.5)),
             (TextStyle::Small, FontId::proportional(12.0)),
             (TextStyle::Monospace, FontId::monospace(13.0)),
         ]
@@ -170,18 +253,19 @@ pub fn apply(ctx: &Context, choice: ThemeChoice, animations: bool) {
 
 fn visuals(p: &Palette) -> Visuals {
     let mut v = if p.dark { Visuals::dark() } else { Visuals::light() };
-    let radius = CornerRadius::same(10);
+    let radius = CornerRadius::same(9);
 
     v.panel_fill = p.background;
     v.window_fill = p.window;
     v.window_stroke = Stroke::new(1.0, p.line);
     v.window_corner_radius = CornerRadius::same(14);
-    v.menu_corner_radius = CornerRadius::same(14);
+    v.menu_corner_radius = CornerRadius::same(12);
     v.extreme_bg_color = p.rail;
     v.faint_bg_color = p.hover;
     v.weak_text_color = Some(p.muted);
     v.hyperlink_color = p.accent;
     v.warn_fg_color = p.warning;
+    v.error_fg_color = p.error;
     v.slider_trailing_fill = true;
     v.selection.bg_fill = p.accent;
     v.selection.stroke = Stroke::new(1.0, p.on_accent);
@@ -201,10 +285,272 @@ fn visuals(p: &Palette) -> Visuals {
         widget.corner_radius = radius;
         widget.expansion = 0.0;
     }
-    // Checkboxes sit in a dark well, so an empty one is visible on a card.
     w.inactive.bg_fill = p.rail;
     w.inactive.bg_stroke.color = p.line;
     v
+}
+
+/// Apple continuous-curvature squircle polygon (`STYLE.md` Section 4).
+pub fn squircle_points(rect: Rect, radius: f32) -> Vec<Pos2> {
+    if !rect.is_positive() {
+        return Vec::new();
+    }
+    let hw = rect.width() * 0.5;
+    let hh = rect.height() * 0.5;
+    let r = radius.min(hw).min(hh).max(0.0);
+    if r < 0.75 {
+        return vec![rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()];
+    }
+    let rx = (r * 1.24).min(hw);
+    let ry = (r * 1.24).min(hh);
+    const SEG: usize = 10;
+    const INV_N: f32 = 2.0 / 4.6;
+    let mut pts = Vec::with_capacity((SEG + 1) * 4);
+    let push_corner =
+        |pts: &mut Vec<Pos2>, cx: f32, cy: f32, sx: f32, sy: f32, a0: f32, a1: f32| {
+            for i in 0..=SEG {
+                let t = i as f32 / SEG as f32;
+                let theta = a0 + (a1 - a0) * t;
+                let x = cx + sx * rx * theta.cos().abs().powf(INV_N);
+                let y = cy + sy * ry * theta.sin().abs().powf(INV_N);
+                pts.push(Pos2::new(x, y));
+            }
+        };
+    push_corner(
+        &mut pts,
+        rect.right() - rx,
+        rect.top() + ry,
+        1.0,
+        -1.0,
+        std::f32::consts::FRAC_PI_2,
+        0.0,
+    );
+    push_corner(
+        &mut pts,
+        rect.right() - rx,
+        rect.bottom() - ry,
+        1.0,
+        1.0,
+        0.0,
+        std::f32::consts::FRAC_PI_2,
+    );
+    push_corner(
+        &mut pts,
+        rect.left() + rx,
+        rect.bottom() - ry,
+        -1.0,
+        1.0,
+        std::f32::consts::FRAC_PI_2,
+        0.0,
+    );
+    push_corner(
+        &mut pts,
+        rect.left() + rx,
+        rect.top() + ry,
+        -1.0,
+        -1.0,
+        0.0,
+        std::f32::consts::FRAC_PI_2,
+    );
+    pts
+}
+
+pub fn paint_squircle_filled(p: &Painter, rect: Rect, radius: f32, fill: Color32) {
+    if fill == Color32::TRANSPARENT || !rect.is_positive() {
+        return;
+    }
+    let pts = squircle_points(rect, radius);
+    if pts.len() >= 3 {
+        p.add(Shape::convex_polygon(pts, fill, Stroke::NONE));
+    }
+}
+
+pub fn paint_squircle_stroke(p: &Painter, rect: Rect, radius: f32, stroke: Stroke) {
+    if stroke.width <= 0.0 || stroke.color == Color32::TRANSPARENT || !rect.is_positive() {
+        return;
+    }
+    let pts =
+        squircle_points(rect.shrink(stroke.width * 0.5), (radius - stroke.width * 0.5).max(0.0));
+    if pts.len() >= 3 {
+        p.add(Shape::closed_line(pts, stroke));
+    }
+}
+
+/// Output of OS-DPI-locked macOS Tahoe Traffic Lights (`STYLE.md` Section 7).
+#[derive(Debug, Clone, Copy)]
+pub struct TrafficLightsOutput {
+    pub rect: Rect,
+    pub close_clicked: bool,
+}
+
+pub fn draw_macos_traffic_lights(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    is_dark: bool,
+    window_focused: bool,
+    row_height: f32,
+) -> TrafficLightsOutput {
+    let inv_z = 1.0 / ui.ctx().zoom_factor().max(0.5);
+    let radius = 5.2 * inv_z;
+    let spacing = 17.5 * inv_z;
+    let cluster_w = 48.0 * inv_z;
+
+    let h = row_height.max(16.0 * inv_z);
+    let (_, alloc_rect) = ui.allocate_space(Vec2::new(cluster_w, h));
+    let cy = alloc_rect.center().y;
+    let cx0 = alloc_rect.left() + 6.2 * inv_z;
+    let centers =
+        [Pos2::new(cx0, cy), Pos2::new(cx0 + spacing, cy), Pos2::new(cx0 + spacing * 2.0, cy)];
+
+    let hit_size = Vec2::new(14.0 * inv_z, 15.0 * inv_z);
+    let close_rect = Rect::from_center_size(centers[0], hit_size);
+    let min_rect = Rect::from_center_size(centers[1], hit_size);
+    let max_rect = Rect::from_center_size(centers[2], hit_size);
+    let cluster_rect = close_rect.union(max_rect);
+
+    let cluster_resp = ui.interact(cluster_rect, id.with("cluster"), egui::Sense::hover());
+    let close_resp = ui.interact(close_rect, id.with("close"), egui::Sense::click());
+    let min_resp = ui.interact(min_rect, id.with("min"), egui::Sense::click());
+    let max_resp = ui.interact(max_rect, id.with("max"), egui::Sense::click());
+
+    let ctx = ui.ctx();
+    let ptr_in = |r: Rect| {
+        ctx.input(|i| {
+            i.pointer.has_pointer() && i.pointer.hover_pos().is_some_and(|p| r.contains(p))
+        })
+    };
+    let close_hov = ptr_in(close_rect) && close_resp.hovered();
+    let min_hov = ptr_in(min_rect) && min_resp.hovered();
+    let max_hov = ptr_in(max_rect) && max_resp.hovered();
+    let cluster_hov =
+        close_hov || min_hov || max_hov || (ptr_in(cluster_rect) && cluster_resp.hovered());
+
+    let dot_hov = [close_hov, min_hov, max_hov];
+    let hov_t = [
+        ctx.animate_bool_with_time(id.with("h0"), dot_hov[0], 0.08),
+        ctx.animate_bool_with_time(id.with("h1"), dot_hov[1], 0.08),
+        ctx.animate_bool_with_time(id.with("h2"), dot_hov[2], 0.08),
+    ];
+    let show_colors = window_focused || cluster_hov;
+    let color_t = ctx.animate_bool_with_time(id.with("fc"), show_colors, 0.10);
+
+    let (inact_fill, inact_glyph) = if is_dark {
+        (
+            Color32::from_rgba_premultiplied(64, 64, 68, 185),
+            Color32::from_rgba_unmultiplied(186, 186, 192, 168),
+        )
+    } else {
+        (Color32::from_black_alpha(38), Color32::from_rgba_unmultiplied(84, 84, 90, 152))
+    };
+    let glyph_alpha: u8 = if is_dark { 184 } else { 173 };
+
+    let lerp_c = |a: Color32, b: Color32, t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        let m = |u: u8, v: u8| {
+            (f32::from(u) + (f32::from(v) - f32::from(u)) * t).round().clamp(0.0, 255.0) as u8
+        };
+        Color32::from_rgba_premultiplied(
+            m(a.r(), b.r()),
+            m(a.g(), b.g()),
+            m(a.b(), b.b()),
+            m(a.a(), b.a()),
+        )
+    };
+
+    let specs = [
+        (
+            centers[0],
+            Color32::from_rgb(0xFF, 0x5F, 0x57),
+            Color32::from_rgba_unmultiplied(0x4D, 0x00, 0x00, glyph_alpha),
+            close_resp.is_pointer_button_down_on(),
+        ),
+        (
+            centers[1],
+            Color32::from_rgb(0xFE, 0xBC, 0x2E),
+            Color32::from_rgba_unmultiplied(0x7A, 0x43, 0x00, glyph_alpha),
+            min_resp.is_pointer_button_down_on(),
+        ),
+        (
+            centers[2],
+            Color32::from_rgb(0x28, 0xC8, 0x40),
+            Color32::from_rgba_unmultiplied(0x00, 0x52, 0x0E, glyph_alpha),
+            max_resp.is_pointer_button_down_on(),
+        ),
+    ];
+
+    let p = ui.painter();
+    for (idx, (center, act_fill, act_glyph, pressed)) in specs.into_iter().enumerate() {
+        let mut fill = lerp_c(inact_fill, act_fill, color_t);
+        if pressed {
+            fill = Color32::from_rgba_premultiplied(
+                (f32::from(fill.r()) * 0.84) as u8,
+                (f32::from(fill.g()) * 0.84) as u8,
+                (f32::from(fill.b()) * 0.84) as u8,
+                fill.a(),
+            );
+        }
+        p.circle_filled(center, radius, fill);
+        if !is_dark && color_t > 0.01 {
+            let rw = 0.5 * inv_z;
+            p.circle_stroke(
+                center,
+                radius - rw * 0.5,
+                Stroke::new(rw, Color32::from_black_alpha(26).gamma_multiply(color_t)),
+            );
+        }
+        if hov_t[idx] > 0.01 {
+            let gcol = lerp_c(inact_glyph, act_glyph, color_t).gamma_multiply(hov_t[idx]);
+            match idx {
+                0 => {
+                    let d = 2.1 * inv_z;
+                    let st = Stroke::new(1.05 * inv_z, gcol);
+                    p.line_segment(
+                        [
+                            Pos2::new(center.x - d, center.y - d),
+                            Pos2::new(center.x + d, center.y + d),
+                        ],
+                        st,
+                    );
+                    p.line_segment(
+                        [
+                            Pos2::new(center.x + d, center.y - d),
+                            Pos2::new(center.x - d, center.y + d),
+                        ],
+                        st,
+                    );
+                }
+                1 => {
+                    let w = 2.5 * inv_z;
+                    p.line_segment(
+                        [Pos2::new(center.x - w, center.y), Pos2::new(center.x + w, center.y)],
+                        Stroke::new(1.10 * inv_z, gcol),
+                    );
+                }
+                _ => {
+                    let d = 2.3 * inv_z;
+                    let st = Stroke::new(1.05 * inv_z, gcol);
+                    p.line_segment(
+                        [Pos2::new(center.x - d, center.y), Pos2::new(center.x + d, center.y)],
+                        st,
+                    );
+                    p.line_segment(
+                        [Pos2::new(center.x, center.y - d), Pos2::new(center.x, center.y + d)],
+                        st,
+                    );
+                }
+            }
+        }
+    }
+
+    let close_clicked = close_resp.clicked();
+    if min_resp.clicked() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    } else if max_resp.clicked() {
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+    }
+
+    TrafficLightsOutput { rect: cluster_rect, close_clicked }
 }
 
 /// How strongly the colour of a pad shines when it plays at full level.
@@ -238,7 +584,6 @@ mod tests {
     #[test]
     fn text_is_readable_in_both_themes() {
         for p in [Palette::DARK, Palette::LIGHT] {
-            // The backdrop on its own and under the middle of each light.
             let mut backdrops = vec![p.background, p.depth, p.crest];
             for ground in [p.background, p.depth, p.crest] {
                 backdrops.extend(p.glows.map(|glow| over(ground, glow)));
@@ -264,7 +609,6 @@ mod tests {
                     }
                 }
             }
-            // A pad that is lit as brightly as it gets.
             for pad in p.pads {
                 for ground in [p.background, p.depth] {
                     let lit = over(over(ground, p.surface), pad.gamma_multiply(PAD_LIGHT));

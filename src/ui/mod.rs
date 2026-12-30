@@ -7,13 +7,16 @@ pub mod fonts;
 pub mod glass;
 pub mod icon_font;
 pub mod icons;
+pub mod liquid_glass_gl;
 pub mod motion;
 pub mod picker;
 pub mod player;
 pub mod project;
+pub mod sf_svg;
 pub mod sidebar;
 pub mod theme;
 pub mod widgets;
+pub mod win_glass;
 
 mod audio_preview;
 mod bulk_folders;

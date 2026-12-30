@@ -3,7 +3,10 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::mpsc::{Receiver, TryRecvError, channel},
+    sync::{
+        Arc,
+        mpsc::{Receiver, TryRecvError, channel},
+    },
     time::{Duration, Instant},
 };
 
@@ -32,11 +35,11 @@ use crate::{
     ui::{
         self, Action, ImageUse, PageContext, PageState,
         clipboard::{self, Clipboard},
-        cover, drop_spots, fonts, glass, kit_edit, motion,
+        cover, drop_spots, fonts, glass, kit_edit, liquid_glass_gl, motion,
         picker::{Pick, Picker},
         player::Audio,
         project::{self, Dialog, ImportForm, NewProject, Outcome, Progress, Report, UndoForm},
-        shortcuts, sidebar, theme,
+        shortcuts, sidebar, theme, win_glass,
     },
     utils::filesystem,
 };
@@ -84,6 +87,12 @@ pub struct RumbleApp {
     pasted: Option<HashSet<i64>>,
     /// A system window to open once the native window is at hand.
     pick: Option<Pick>,
+    /// Native Win32 HWND for frameless rounded corners & behind-window Liquid Glass.
+    native_hwnd: Option<isize>,
+    applied_glass: Option<(bool, bool, u8)>,
+    base_wallpaper: Option<Arc<win_glass::DecodedWallpaper>>,
+    wallpaper_rx: Option<Receiver<Arc<win_glass::DecodedWallpaper>>>,
+    last_wp_check: Option<Instant>,
 }
 
 /// Samples on the clipboard.
@@ -134,7 +143,21 @@ impl RumbleApp {
         // The scale lives in settings; egui's own zoom keys would bypass it.
         ctx.options_mut(|options| options.zoom_with_keyboard = false);
 
-        let settings = loaded.settings;
+        let mut settings = loaded.settings;
+        if matches!(output, Output::System)
+            && settings.sync_openexplorer_theme
+            && let Some(oe) = theme::OpenExplorerPrefs::load()
+        {
+            if let Some(t) = oe.theme {
+                settings.theme = t;
+            }
+            if let Some(lg) = oe.liquid_glass {
+                settings.liquid_glass = lg;
+            }
+            if let Some(op) = oe.glass_opacity {
+                settings.glass_opacity = op;
+            }
+        }
         let current =
             if settings.reopen_last_page { settings.last_page } else { Module::Dashboard };
         let templates = TemplateStore::naming(&paths.templates_dir);
@@ -176,6 +199,11 @@ impl RumbleApp {
             clipboard,
             copied: None,
             pasted: None,
+            native_hwnd: None,
+            applied_glass: None,
+            base_wallpaper: None,
+            wallpaper_rx: None,
+            last_wp_check: None,
         };
         app.apply_look(ctx);
         if let Some(file) = app.settings.open_project.take()
@@ -247,11 +275,111 @@ impl RumbleApp {
     }
 
     fn apply_look(&mut self, ctx: &Context) {
+        liquid_glass_gl::set_glass_enabled(self.settings.liquid_glass);
+        liquid_glass_gl::set_glass_opacity(self.settings.glass_opacity);
         let look = (self.settings.theme, self.settings.scale_percent, self.settings.animations);
         if self.applied_look != Some(look) {
             theme::apply(ctx, look.0, look.2);
             ctx.set_zoom_factor(f32::from(look.1) / 100.0);
             self.applied_look = Some(look);
+        }
+    }
+
+    fn sync_native_glass(&mut self, ctx: &Context, frame: &eframe::Frame) {
+        if self.native_hwnd.is_none() {
+            #[cfg(windows)]
+            {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                if let Ok(wh) = frame.window_handle()
+                    && let RawWindowHandle::Win32(h) = wh.as_raw()
+                {
+                    self.native_hwnd = Some(h.hwnd.get());
+                }
+            }
+            if self.native_hwnd.is_none() {
+                self.native_hwnd = win_glass::find_main_hwnd();
+            }
+            if let Some(hwnd) = self.native_hwnd {
+                win_glass::enforce_frameless_window(hwnd);
+            }
+        }
+        let _ = frame;
+
+        if win_glass::take_setting_changed()
+            && self.settings.sync_openexplorer_theme
+            && let Some(oe) = theme::OpenExplorerPrefs::load()
+        {
+            if let Some(t) = oe.theme {
+                self.settings.theme = t;
+            }
+            if let Some(lg) = oe.liquid_glass {
+                self.settings.liquid_glass = lg;
+            }
+            if let Some(op) = oe.glass_opacity {
+                self.settings.glass_opacity = op;
+            }
+        }
+
+        let Some(hwnd) = self.native_hwnd else {
+            return;
+        };
+
+        let is_dark = self.settings.theme == ThemeChoice::Dark;
+        let op_pct = (self.settings.glass_opacity * 100.0).round() as u8;
+        let glass_key = (self.settings.liquid_glass, is_dark, op_pct);
+        if self.applied_glass != Some(glass_key) {
+            win_glass::apply_liquid_glass(
+                hwnd,
+                self.settings.liquid_glass,
+                is_dark,
+                self.settings.glass_opacity,
+            );
+            self.applied_glass = Some(glass_key);
+        }
+
+        let geom = win_glass::query_window_monitor_geometry(hwnd);
+        liquid_glass_gl::set_frame_geometry(geom);
+
+        if let Some(rx) = &self.wallpaper_rx {
+            match rx.try_recv() {
+                Ok(wp) => {
+                    self.base_wallpaper = Some(Arc::clone(&wp));
+                    liquid_glass_gl::set_wallpaper(wp);
+                    self.wallpaper_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.wallpaper_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        let dirty = win_glass::take_wallpaper_dirty();
+        let due = self.last_wp_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
+        if self.settings.liquid_glass && self.wallpaper_rx.is_none() && (dirty || due) {
+            self.last_wp_check = Some(Instant::now());
+            let prev_sig = self.base_wallpaper.as_ref().map(|w| w.signature.clone());
+            let prev_base = self.base_wallpaper.clone();
+            let mon_rect = geom.monitor_rect;
+            let wake_ctx = ctx.clone();
+            let (tx, rx) = channel();
+            self.wallpaper_rx = Some(rx);
+            let _ =
+                std::thread::Builder::new().name("tahoe-backdrop".to_owned()).spawn(move || {
+                    let base = if let Some(sig) = win_glass::current_wallpaper_signature() {
+                        if prev_sig.as_ref() == Some(&sig) {
+                            prev_base
+                        } else {
+                            win_glass::load_wallpaper_rgba(sig).map(Arc::new)
+                        }
+                    } else {
+                        prev_base
+                    };
+                    if let Some(base_wp) = base {
+                        let composed =
+                            win_glass::compose_behind_window_backdrop(hwnd, mon_rect, &base_wp);
+                        let _ = tx.send(Arc::new(composed));
+                        wake_ctx.request_repaint();
+                    }
+                });
         }
     }
 
@@ -1395,6 +1523,7 @@ impl eframe::App for RumbleApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.sync_native_glass(ui.ctx(), frame);
         self.draw(ui);
         if let Some(pick) = self.pick.take() {
             self.picker.open(pick, frame, ui.ctx());

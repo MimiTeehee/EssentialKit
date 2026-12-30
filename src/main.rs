@@ -6,6 +6,7 @@ use essentialkit::{
     config::{AppPaths, Settings},
     core::audio_engine::Output,
     logging,
+    ui::liquid_glass_gl,
 };
 
 fn main() -> eframe::Result {
@@ -22,6 +23,10 @@ fn main() -> eframe::Result {
         .with_inner_size([window.width, window.height])
         .with_min_inner_size([880.0, 540.0])
         .with_maximized(window.maximized);
+    if cfg!(windows) {
+        // Frameless Win11 rounded window with macOS Tahoe traffic lights (matches OpenSound/OpenExplorer).
+        viewport = viewport.with_decorations(false);
+    }
     match eframe::icon_data::from_png_bytes(include_bytes!("../assets/rumble.png")) {
         Ok(icon) => viewport = viewport.with_icon(icon),
         Err(error) => tracing::warn!(%error, "window icon could not be decoded"),
@@ -39,6 +44,7 @@ fn main() -> eframe::Result {
         "EssentialKit",
         options,
         Box::new(move |cc| {
+            liquid_glass_gl::set_gpu_enabled(cc.gl.is_some());
             Ok(Box::new(RumbleApp::new(&cc.egui_ctx, paths, loaded, Output::System)))
         }),
     );

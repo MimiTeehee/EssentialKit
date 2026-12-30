@@ -6,8 +6,8 @@ use thiserror::Error;
 use super::Shortcuts;
 use crate::{
     core::{
-        importer::ImportMode, library::NameSource, module::Module, nfo_engine::Color,
-        template_engine::BUILT_IN,
+        flp_analyzer::DatePreset, importer::ImportMode, library::NameSource, module::Module,
+        nfo_engine::Color, template_engine::BUILT_IN,
     },
     database::models::CategoryKind,
     utils::filesystem,
@@ -125,12 +125,59 @@ impl Default for PreviewSettings {
     }
 }
 
+/// Saved preferences for the FLP Scanner page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlpScannerSettings {
+    pub flp_dirs: Vec<PathBuf>,
+    pub search_dirs: Vec<PathBuf>,
+    pub auto_discover_fl: bool,
+    pub recursive: bool,
+    pub include_backups: bool,
+    pub only_used: bool,
+    pub sampler_only: bool,
+    pub wav_only: bool,
+    pub min_projects: usize,
+    pub date_preset: DatePreset,
+    pub custom_since: String,
+    pub custom_until: String,
+    pub split_edm_trap: bool,
+    pub extra_edm_keywords: Vec<String>,
+}
+
+impl Default for FlpScannerSettings {
+    fn default() -> Self {
+        Self {
+            flp_dirs: Vec::new(),
+            search_dirs: Vec::new(),
+            auto_discover_fl: true,
+            recursive: true,
+            include_backups: false,
+            only_used: true,
+            sampler_only: false,
+            wav_only: false,
+            min_projects: 1,
+            date_preset: DatePreset::AllTime,
+            custom_since: String::new(),
+            custom_until: String::new(),
+            split_edm_trap: true,
+            extra_edm_keywords: Vec::new(),
+        }
+    }
+}
+
 /// User preferences, stored as TOML. Missing keys take their default, so older
 /// files keep working as settings are added.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeChoice,
+    /// macOS 26 Tahoe GPU Liquid Glass refraction (matches OpenSound / OpenExplorer).
+    pub liquid_glass: bool,
+    /// Liquid Glass translucency (`0.20..=1.00`).
+    pub glass_opacity: f32,
+    /// Sync dark/light & Liquid Glass opacity from OpenExplorer (`%APPDATA%\RustPilot\prefs.json`).
+    pub sync_openexplorer_theme: bool,
     /// Interface scale in percent, on top of the Windows display scale.
     pub scale_percent: u16,
     pub reopen_last_page: bool,
@@ -152,6 +199,9 @@ pub struct Settings {
     /// Where kits go unless a project has its own place. `None` is
     /// [`AppPaths::exports_dir`](super::AppPaths).
     pub export_folder: Option<PathBuf>,
+    /// Where manual backup ZIPs go. `None` is [`AppPaths::backups_dir`](super::AppPaths).
+    pub backup_folder: Option<PathBuf>,
+    pub flp_scanner: FlpScannerSettings,
     pub nfo: NfoSettings,
     pub images: ImageSettings,
     pub preview: PreviewSettings,
@@ -163,12 +213,15 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeChoice::Dark,
+            liquid_glass: true,
+            glass_opacity: 0.74,
+            sync_openexplorer_theme: true,
             scale_percent: 100,
             reopen_last_page: true,
             last_page: Module::Dashboard,
             sidebar_collapsed: false,
             animations: true,
-            sidebar_width: 216.0,
+            sidebar_width: 224.0,
             reopen_last_project: true,
             open_project: None,
             recent_projects: Vec::new(),
@@ -177,6 +230,8 @@ impl Default for Settings {
             naming: NamingSettings::default(),
             audio: AudioSettings::default(),
             export_folder: None,
+            backup_folder: None,
+            flp_scanner: FlpScannerSettings::default(),
             nfo: NfoSettings::default(),
             images: ImageSettings::default(),
             preview: PreviewSettings::default(),
@@ -277,6 +332,8 @@ impl Settings {
         let within = |value: f32, min: f32, max: f32, default: f32| {
             if value.is_finite() { value.clamp(min, max) } else { default }
         };
+        self.glass_opacity = within(self.glass_opacity, 0.20, 1.00, defaults.glass_opacity);
+        self.flp_scanner.min_projects = self.flp_scanner.min_projects.max(1);
         self.sidebar_width = within(
             self.sidebar_width,
             Self::SIDEBAR_MIN,

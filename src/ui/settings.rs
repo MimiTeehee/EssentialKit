@@ -61,6 +61,30 @@ fn appearance(ui: &mut Ui, cx: &mut PageContext<'_>) {
             });
             ui.end_row();
 
+            ui.label("Liquid Glass");
+            ui.horizontal(|ui| {
+                checkbox(ui, &mut cx.settings.liquid_glass, "macOS 26 Tahoe GPU Liquid Glass");
+            });
+            ui.end_row();
+
+            if cx.settings.liquid_glass {
+                let opacity_label = ui.label("Glass opacity");
+                let mut pct = (cx.settings.glass_opacity * 100.0).round() as u8;
+                let slider = Slider::new(&mut pct, 20..=100).suffix("%");
+                if ui.add(slider).labelled_by(opacity_label.id).changed() {
+                    cx.settings.glass_opacity = f32::from(pct) / 100.0;
+                }
+                ui.end_row();
+            }
+
+            ui.label("OpenExplorer");
+            checkbox(
+                ui,
+                &mut cx.settings.sync_openexplorer_theme,
+                "Sync theme & glass opacity with OpenExplorer",
+            );
+            ui.end_row();
+
             let scale_label = ui.label("Interface scale");
             ComboBox::from_id_salt("scale")
                 .selected_text(format!("{}%", cx.settings.scale_percent))

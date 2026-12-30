@@ -70,27 +70,64 @@ pub fn install(ctx: &Context, places: &[PathBuf]) -> Found {
         }
     }
 
-    let files = nexa_files(places);
     let mut found = Found::default();
-    for (family, weights, name) in [
-        (FontFamily::Proportional, &TEXT[..], &mut found.text),
-        (strong_family(), &STRONG[..], &mut found.strong),
+    // Prefer Apple SF Pro (matching OpenSound & OpenExplorer) when installed on this PC.
+    let sf_regular = [
+        "SF-Pro-Text-Regular.otf",
+        "SF-Pro.ttf",
+        "SF-PRO.TTF",
+        "SF-Pro-Display-Regular.otf",
+        "SF-Pro-Rounded-Regular.otf",
+    ];
+    let sf_strong = [
+        "SF-Pro-Text-Semibold.otf",
+        "SF-Pro-Display-Semibold.otf",
+        "SF-Pro-Text-Bold.otf",
+        "SF-Pro-Display-Bold.otf",
+        "SF-Pro.ttf",
+        "SF-PRO.TTF",
+    ];
+    for (family, candidates, slot) in [
+        (FontFamily::Proportional, &sf_regular[..], &mut found.text),
+        (strong_family(), &sf_strong[..], &mut found.strong),
     ] {
-        let mut wanted = weights.iter().flat_map(|weight| {
-            files.iter().filter(move |(is, _)| is == weight).map(|(_, file)| file)
-        });
-        *name = wanted.find_map(|file| {
-            let bytes = read(file)?;
-            let name = file.file_name()?.to_string_lossy().into_owned();
-            // Nexa asks for its line gap below the letters, which would leave
-            // them too high in a button.
-            let tweak = FontTweak { y_offset_factor: 0.09, ..FontTweak::default() };
-            add(family.clone(), &format!("{name} as {family}"), bytes, tweak);
-            Some(name)
-        });
+        'sf: for cand in candidates {
+            for place in places {
+                let p = place.join(cand);
+                if let Some(bytes) = read(&p) {
+                    add(
+                        family.clone(),
+                        &format!("{cand} as {family}"),
+                        bytes,
+                        FontTweak::default(),
+                    );
+                    *slot = Some((*cand).to_owned());
+                    break 'sf;
+                }
+            }
+        }
+    }
+
+    if found.text.is_none() {
+        let files = nexa_files(places);
+        for (family, weights, name) in [
+            (FontFamily::Proportional, &TEXT[..], &mut found.text),
+            (strong_family(), &STRONG[..], &mut found.strong),
+        ] {
+            let mut wanted = weights.iter().flat_map(|weight| {
+                files.iter().filter(move |(is, _)| is == weight).map(|(_, file)| file)
+            });
+            *name = wanted.find_map(|file| {
+                let bytes = read(file)?;
+                let name = file.file_name()?.to_string_lossy().into_owned();
+                let tweak = FontTweak { y_offset_factor: 0.09, ..FontTweak::default() };
+                add(family.clone(), &format!("{name} as {family}"), bytes, tweak);
+                Some(name)
+            });
+        }
     }
     if found.is_nexa() {
-        tracing::info!(?found, "using Nexa");
+        tracing::info!(?found, "using custom system font");
     }
     // Last, for signs such as the one on egui's button to copy a color.
     let symbols = std::env::var_os("WINDIR").map(|dir| PathBuf::from(dir).join("Fonts"));
