@@ -1,7 +1,5 @@
-/target/
-EssentialKit_*/
-*_Drumkit/
-*.old.*
+/target
+/target-win
+/dist
+RUMBLE-latest-source.zip
 *.pdb
-.DS_Store
-Thumbs.db

@@ -1,0 +1,158 @@
+//! The system's file and folder windows, run on their own thread so that the
+//! app keeps drawing (and importing) while one is open.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc::{Receiver, Sender, channel},
+};
+
+use eframe::egui::Context;
+use rfd::FileDialog;
+
+use super::ImageUse;
+use crate::{
+    core::{image_engine, nfo_engine},
+    database::models::AudioFormat,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pick {
+    SampleFiles,
+    SampleFolders,
+    /// Images, starting at this folder.
+    Images(ImageUse, Option<PathBuf>),
+    /// Where the window for images starts, starting at this folder.
+    ImageFolder(Option<PathBuf>),
+    Project,
+    /// The folder of a drumkit to edit.
+    Kit,
+    /// Where to put a new project, starting at this folder.
+    ProjectLocation(PathBuf),
+    /// Where the open project exports to, starting at this folder.
+    ExportFolder(PathBuf),
+    /// The same for projects that have no place of their own.
+    DefaultExportFolder(PathBuf),
+    /// An `.nfo` file to read into this folder, or into the kit.
+    OpenNfo(Option<i64>),
+    /// Where to write a copy of this `.nfo` file.
+    SaveNfo {
+        name: String,
+        text: String,
+    },
+}
+
+#[derive(Debug)]
+pub struct Picker {
+    sender: Sender<(Pick, Vec<PathBuf>)>,
+    results: Receiver<(Pick, Vec<PathBuf>)>,
+    open: bool,
+}
+
+impl Default for Picker {
+    fn default() -> Self {
+        let (sender, results) = channel();
+        Self { sender, results, open: false }
+    }
+}
+
+impl Picker {
+    /// Opens a window on top of `parent`. Ignored while another one is open.
+    pub fn open(&mut self, pick: Pick, parent: &eframe::Frame, ctx: &Context) {
+        if self.open {
+            return;
+        }
+        let dialog = FileDialog::new().set_parent(parent);
+        let (sender, ctx) = (self.sender.clone(), ctx.clone());
+        let spawned = std::thread::Builder::new().name("file picker".to_owned()).spawn(move || {
+            let paths = show(dialog, &pick);
+            // Fails only when the app has closed in the meantime.
+            let _ = sender.send((pick, paths));
+            ctx.request_repaint();
+        });
+        match spawned {
+            Ok(_) => self.open = true,
+            Err(error) => tracing::error!(%error, "the file window could not be opened"),
+        }
+    }
+
+    /// What the user picked, once. Empty when they cancelled.
+    pub fn poll(&mut self) -> Option<(Pick, Vec<PathBuf>)> {
+        let result = self.results.try_recv().ok()?;
+        self.open = false;
+        Some(result)
+    }
+}
+
+/// A folder that is gone is left to the system.
+fn starting(dialog: FileDialog, folder: Option<&Path>) -> FileDialog {
+    match folder.filter(|folder| folder.is_dir()) {
+        Some(folder) => dialog.set_directory(folder),
+        None => dialog,
+    }
+}
+
+fn show(dialog: FileDialog, pick: &Pick) -> Vec<PathBuf> {
+    match pick {
+        Pick::SampleFiles => {
+            let mut extensions = AudioFormat::EXTENSIONS.to_vec();
+            extensions.push("zip");
+            dialog
+                .set_title("Import samples")
+                .add_filter("Audio and ZIP files", &extensions)
+                .add_filter("All files", &["*"])
+                .pick_files()
+                .unwrap_or_default()
+        }
+        Pick::SampleFolders => {
+            dialog.set_title("Import folders").pick_folders().unwrap_or_default()
+        }
+        Pick::ImageFolder(start) => starting(dialog, start.as_deref())
+            .set_title("Choose where your images are")
+            .pick_folder()
+            .into_iter()
+            .collect(),
+        Pick::Images(purpose, start) => {
+            let dialog = starting(dialog, start.as_deref())
+                .set_title("Choose images")
+                .add_filter("PNG and JPG images", &image_engine::EXTENSIONS);
+            match purpose {
+                ImageUse::Keep => dialog.pick_files().unwrap_or_default(),
+                _ => dialog.pick_file().into_iter().collect(),
+            }
+        }
+        Pick::Project => dialog
+            .set_title("Open project")
+            .add_filter("RUMBLE project", &["rumble"])
+            .pick_file()
+            .into_iter()
+            .collect(),
+        Pick::Kit => {
+            dialog.set_title("Choose the folder of a drumkit").pick_folder().into_iter().collect()
+        }
+        Pick::ProjectLocation(start) => dialog
+            .set_title("Choose where to keep the project")
+            .set_directory(start)
+            .pick_folder()
+            .into_iter()
+            .collect(),
+        Pick::ExportFolder(start) | Pick::DefaultExportFolder(start) => dialog
+            .set_title("Choose where to put exported kits")
+            .set_directory(start)
+            .pick_folder()
+            .into_iter()
+            .collect(),
+        Pick::OpenNfo(_) => dialog
+            .set_title("Import an NFO file")
+            .add_filter("FL Studio NFO file", &[nfo_engine::EXTENSION])
+            .pick_file()
+            .into_iter()
+            .collect(),
+        Pick::SaveNfo { name, .. } => dialog
+            .set_title("Save NFO file")
+            .add_filter("FL Studio NFO file", &[nfo_engine::EXTENSION])
+            .set_file_name(name)
+            .save_file()
+            .into_iter()
+            .collect(),
+    }
+}

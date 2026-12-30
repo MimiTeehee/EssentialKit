@@ -1,0 +1,201 @@
+# Names and search words for pictures in FL Studio's icon font, by character.
+# "name|other words". A leading * puts the icon in the "For drumkits" group.
+# The font has pictures, not letters, in the places of A to Z and a to z.
+F405 *Kick drum|bass drum kicks 808
+F404 *Snare drum|snares rim
+F4EF *Hi-hat|hats hihat hh open closed
+F406 *Cymbal|crash ride hats
+F484 *Clap|claps hands
+F483 *Finger snap|snaps hand
+F481 *Shaker|maracas perc percussion
+F480 *Tambourine|perc percussion
+F479 *Cowbell|perc percussion bell
+F407 *Bongos|congas toms perc percussion drums
+F450 *Gong|cymbal perc percussion drum tom
+F44F *Triangle|perc percussion
+F451 *Glockenspiel|xylophone marimba mallet perc
+F46F *Drum machine|808 909 drums kit beat
+F47B *Pads|mpc drums fpc beat
+F412 *Sample|one shot oneshot audio wave
+F413 *Sliced loop|loops chops slices break
+F09E *Waveform|audio wav sound oneshot
+F410 *Sawtooth wave|synth synthesizer lead 808
+F411 *Pulse wave|synth synthesizer square 808
+F40C *Piano keys|keyboard melody midi
+F446 *Music note|melody melodies score midi
+F460 *MIDI plug|midis melodies
+F40D *Treble clef|melody score notes
+F40E *Bass clef|808 low score notes
+F401 *Acoustic guitar|dry strings loop
+F402 *Electric guitar|strings loop
+F403 *Violin|strings orchestra
+F408 *Trumpet|brass horn
+F478 *Saxophone|sax brass
+F45B *Flute|wind woodwind
+F41E *Microphone|vocals vox mic acapella
+F414 *Lips|vocals vox speech mouth chants
+F41A *Effect|fx sfx risers transitions
+F418 *Tulip|nature foley ambience texture flower
+F458 *Vinyl record|lp samples loops scratch
+F41C *Headphones|preview listen demo
+F47E *Fire|hot flame bonus
+F474 *Crown|master king best
+F134 *Star, small|favorite bonus
+F115 *Folder, small|directory
+F46A *Box|package bonus extra
+F409 Organ|pipes keys
+F40A Pan flute|wind pipes
+F40B Harp|strings pluck
+F40F Tuning fork|diapason pitch tune
+F415 Male|man voice speech
+F416 Female|woman voice speech
+F417 Robot|vocoder talkbox voice
+F419 Film strip|movie score cinematic video
+F41B Plug|plugin vst
+F41D Speaker|loud sound
+F41F Jack plug|cable line in
+F420 Disc|cd dvd
+F423 Joystick|remote control game
+F424 Knob|remote control
+F426 Eye|visual look
+F428 Routing, three ways|track split
+F429 Question mark|unknown help
+F42A Exclamation mark|warning alert
+F42B Thumbs up|good like
+F42C Thumbs down|bad dislike
+F42D Pixel character|game retro man
+F42E Surround, back|quad speakers
+F42F Surround, front|quad speakers
+F430 Surround, top|speakers
+F431 Surround, upper row|speakers
+F432 Surround, middle row|speakers
+F433 Surround, lower row|speakers
+F434 Surround, column|speakers
+F444 Split in two|routing branch
+F445 Split in three|routing branch
+F44A Automation line|envelope clip
+F44E Bell|bells alarm
+F459 Chimes|bells wind
+F45A Banjo|strings guitar
+F45C Padlock|lock private
+F45E Plaster|patch bandage
+F462 Sad face|smiley
+F461 Happy face|smiley
+F46C Goofy face|ugly smiley
+F463 Clock|time
+F470 Whistle|sport perc
+F475 Four-pointed star|eq sparkle shine
+F476 Paper plane|send share
+F477 Church window|reverb hall
+F47D Building block|brick toy
+F47F Butterfly|harmor wings
+F482 Globe|library world
+F485 Cloud|online
+F47A Wobble|bass modulation
+F4A6 Lightning bolt|flash energy power
+F4B6 Guitar pick|harmless pluck plectrum
+F4CA House|home
+F4E4 Diamond|shape
+F4E7 Grid in a frame|pads pattern
+F4EA Waveform with eye|audio view
+F4EB Automation with eye|view
+F4EC Piano with eye|keys view
+F4EE Grid, large|pads pattern
+F4F1 Paint palette|color art
+F4FA Curve falling|low pass fade
+F4FB Curve rising|high pass fade
+F4FC Curve peak|hill
+F4FD Curve dip|valley notch
+F4FE Power button|on off
+F501 Puzzle piece|patcher
+F503 Star, outline|favorite
+F504 Star, filled|favorite
+F511 Window in a window|picture detach
+F522 Noise|white texture bars
+F533 Distortion|lightning bolt fx
+F53C Grain|granular dust particles
+F002 Mixer faders|sliders channel
+F006 Studio microphone|recording vocals vox
+F007 Floppy disk|save
+F008 Render to disk|export save wave
+F00B Smiley|happy face
+F00C Right mouse button|click
+F00D Sad smiley|face
+F014 Piano, small|keys melody
+F015 F1 key|help
+F016 Image-Line logo|il box
+F01D Metronome pedal|tap tempo beat
+F027 Magnet, small|snap
+F07E Snowflake|frozen ice cold winter
+F0AC Infinity|loop endless
+F0B2 Water drop|blur liquid
+F0B7 Refresh|arrows sync update
+F0C2 Die|random dice
+F0BC Claw|grab
+F0AF Broom|denoise clean brush
+F09B Pointing hand|multitouch finger
+F0D0 Wave, rounded square|shape synth
+F10F Steps, boxed|stairs pattern
+F125 Knob, small|remote
+F128 Person|user artist producer
+F12B Letter T|text notes
+F12C Tulip, small|image flower
+F133 Picture|image photo cover art
+F131 Shopping cart|shop store
+F135 FLEX logo|preset
+F4C6 Two dots|order
+F4C7 Three dots|order
+F4C8 Four dots|order grid
+002B Plus sign|add
+0041 Keypad and piano|typing keyboard
+0042 Metronome|tempo beat
+0043 Footprints|steps walk
+0044 Cut waveform|scissors slice
+0045 Big knob|remote control
+0046 Chain link|link
+0047 Arrow right, bold|next
+0048 Piano with clock|time wait
+0049 Countdown 3 2 1|numbers precount
+004A Piano with plus|add notes
+004B Piano with arrows|loop notes
+004C Globe, large|world web
+004D Magnet, filled|snap
+004E Power plug|plugin cable
+004F Flying fruit|fl studio logo strawberry
+0051 Ramp|slide volume
+0052 Piano, tiny|keys
+0053 Knob, plain|remote control
+0054 Knob with question mark|remote control
+0055 Knob with check mark|remote control
+0056 Ruler|measure
+0057 Lips, filled|vocals vox mouth
+0058 Chip|cpu processor
+0059 Gear, filled|settings
+005A Refresh, filled|arrows sync
+0060 Ladder|meter ruler scale
+0061 Chevron right|arrow
+0062 Check mark|tick done
+0063 Check mark, second|tick done
+0064 Pointer with menu|mouse
+0065 Exclamation mark in circle|warning
+0066 Play, outline|triangle arrow
+0067 Play, small|triangle arrow
+0068 Circle, outline|ring
+0069 Circle, filled|dot
+006A Circle, small outline|ring
+006B Cross|close x
+006C Dot|bullet point
+006D Cross, second|close x
+006E Underline|minimize dash
+006F Window|maximize
+0070 Two windows|restore
+0071 Dash|minus line
+0072 Folder, outline|directory
+0073 Play|triangle arrow
+0074 Pause|two bars
+0075 Ellipsis|more dots
+0076 Stop|square
+0077 Record|circle dot
+0078 Download tray|save arrow
+0079 Channel rows|rack list
+007A Piano with steps|pattern

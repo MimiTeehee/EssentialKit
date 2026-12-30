@@ -1,0 +1,320 @@
+//! Playback controls and waveforms, shared by the library and the audio page.
+
+use std::path::Path;
+
+use eframe::egui::{
+    Align2, Color32, Context, CursorIcon, FontId, Mesh, Painter, Rect, Response, RichText, Role,
+    Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2,
+};
+
+use super::theme::Palette;
+use crate::{
+    core::{
+        audio_engine::{Output, Player, Status},
+        library::Library,
+        waveform::{Loaded, Waveform, Waveforms},
+    },
+    database::models::Sample,
+    utils::format,
+};
+
+/// Everything about sound that outlives a page.
+pub struct Audio {
+    pub player: Player,
+    pub waveforms: Waveforms,
+    volume: u8,
+    /// How loud the sample is that plays: now and at two moments just before.
+    /// They rise at once and fall smoothly.
+    levels: [f32; 3],
+}
+
+impl Audio {
+    pub fn new(ctx: &Context, output: Output, waveforms: &Path, volume: u8) -> Self {
+        let wake = {
+            let ctx = ctx.clone();
+            move || ctx.request_repaint()
+        };
+        let mut player = Player::new(output, wake.clone());
+        player.set_volume(volume);
+        Self {
+            player,
+            waveforms: Waveforms::new(waveforms.to_path_buf(), wake),
+            volume,
+            levels: [0.0; 3],
+        }
+    }
+
+    /// Call once in every frame.
+    pub fn poll(&mut self, ctx: &Context, library: Option<&Library>) {
+        self.waveforms.poll();
+        let peaks = library.and_then(|library| self.peaks(library)).unwrap_or_default();
+        let seconds = ctx.input(|input| input.stable_dt).min(0.1);
+        for ((level, peak), fall) in self.levels.iter_mut().zip(peaks).zip([5.0, 9.0, 7.0]) {
+            *level = peak.max(*level * (-fall * seconds).exp());
+            if *level < 0.01 {
+                *level = 0.0;
+            } else {
+                ctx.request_repaint();
+            }
+        }
+        if self.player.status() == Status::Playing {
+            // The position moves, and the end has to be noticed.
+            ctx.request_repaint();
+        }
+    }
+
+    /// The peaks of the few milliseconds that are playing now, and of two
+    /// moments just before.
+    fn peaks(&mut self, library: &Library) -> Option<[f32; 3]> {
+        if self.player.status() != Status::Playing {
+            return None;
+        }
+        let sample = library.sample(self.player.sample()?)?;
+        let Loaded::Ready(waveform) = self.waveforms.get(&library.path_of(sample)) else {
+            return None;
+        };
+        let (now, length) = (self.player.position(), waveform.seconds());
+        Some([0.0, 0.05, 0.1].map(|before| {
+            let at = now - before;
+            if at < 0.0 || length <= 0.0 {
+                return 0.0;
+            }
+            let (low, high) = waveform.range(at / length, ((at + 0.03) / length).min(1.0));
+            let peak = high.max(-low);
+            if peak.is_finite() { peak.clamp(0.0, 1.0) } else { 0.0 }
+        }))
+    }
+
+    /// How loud it is now, from 0 to 1. Falls smoothly after the sound.
+    pub fn level(&self) -> f32 {
+        self.levels[0]
+    }
+
+    /// The three bars of a meter, or nothing when it is quiet.
+    pub fn meter(&self) -> Option<[f32; 3]> {
+        self.levels.iter().any(|level| *level > 0.0).then_some(self.levels)
+    }
+
+    pub fn volume(&self) -> u8 {
+        self.volume
+    }
+
+    pub fn set_volume(&mut self, percent: u8) {
+        self.volume = percent;
+        self.player.set_volume(percent);
+    }
+
+    pub fn play(&mut self, library: &Library, sample: i64, start: f64) {
+        if let Some(found) = library.sample(sample) {
+            self.player.play(sample, &library.path_of(found), start);
+        }
+    }
+
+    /// Plays a sample, or pauses it if it is playing.
+    pub fn toggle(&mut self, library: &Library, sample: i64) {
+        match self.status(sample) {
+            Status::Stopped => self.play(library, sample, 0.0),
+            status => self.player.set_paused(status != Status::Paused),
+        }
+    }
+
+    /// Status of one sample. Every other one is stopped.
+    pub fn status(&self, sample: i64) -> Status {
+        if self.player.sample() == Some(sample) { self.player.status() } else { Status::Stopped }
+    }
+
+    pub fn is_playing(&self, sample: i64) -> bool {
+        matches!(self.status(sample), Status::Playing | Status::Loading)
+    }
+
+    /// Where the sample is at, in seconds, unless it is stopped.
+    pub fn position(&self, sample: i64) -> Option<f64> {
+        matches!(self.status(sample), Status::Playing | Status::Paused)
+            .then(|| self.player.position())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Glyph {
+    Play,
+    Pause,
+    Stop,
+    Previous,
+    Next,
+}
+
+/// A button with a drawn symbol, because not every font has these.
+pub fn button(ui: &mut Ui, palette: Palette, glyph: Glyph, name: &str, keys: &str) -> Response {
+    let main = matches!(glyph, Glyph::Play | Glyph::Pause);
+    let size = if main { vec2(44.0, 30.0) } else { vec2(34.0, 30.0) };
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, name));
+    let (fill, color) = match (enabled, main) {
+        (true, true) => (palette.accent, palette.on_accent),
+        (true, false) => (palette.raised, palette.text),
+        (false, _) => (palette.raised, palette.muted),
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 10.0, fill);
+    if response.hovered() || response.has_focus() {
+        painter.rect_stroke(rect, 10.0, Stroke::new(1.5, palette.text), StrokeKind::Inside);
+    }
+    let center = rect.center();
+    let bar = |x: f32, width: f32| {
+        let rect = Rect::from_center_size(center + vec2(x, 0.0), vec2(width, 12.0));
+        painter.rect_filled(rect, 0.5, color);
+    };
+    let triangle = |x: f32, width: f32| {
+        let half = width / 2.0;
+        let tip = center + vec2(x + half, 0.0);
+        let back = center.x + x - half;
+        // Clockwise, whichever way it points.
+        let up = if width > 0.0 { -6.5 } else { 6.5 };
+        let points = vec![tip, pos2(back, center.y - up), pos2(back, center.y + up)];
+        painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+    };
+    match glyph {
+        Glyph::Play => triangle(1.0, 11.0),
+        Glyph::Pause => {
+            bar(-3.0, 3.5);
+            bar(3.0, 3.5);
+        }
+        Glyph::Stop => {
+            painter.rect_filled(Rect::from_center_size(center, vec2(11.0, 11.0)), 0.5, color);
+        }
+        Glyph::Previous => {
+            bar(-5.0, 2.0);
+            triangle(1.5, -9.0);
+        }
+        Glyph::Next => {
+            triangle(-1.5, 9.0);
+            bar(5.0, 2.0);
+        }
+    }
+    response.on_hover_text(format!("{name} ({keys})"))
+}
+
+/// Time played and total length.
+pub fn clock(ui: &mut Ui, palette: Palette, audio: &Audio, sample: &Sample) {
+    let total = sample.info.duration_ms;
+    let now = audio.position(sample.id).unwrap_or(0.0) * 1000.0;
+    let now = total.map_or(now as u64, |total| (now as u64).min(total));
+    let end = format::duration(total);
+    let now = if total.is_some_and(|total| total >= 60_000) {
+        format!("{}:{:02}", now / 60_000, now / 1000 % 60)
+    } else {
+        format::duration(Some(now))
+    };
+    // Always as wide as at the end, so that nothing beside it moves.
+    let text = format!("{now:>width$} / {end}", width = end.len());
+    ui.label(RichText::new(text).monospace().color(palette.muted));
+}
+
+/// One pixel wide bars from the lowest to the highest point. What was played
+/// already has another color.
+fn paint(
+    painter: &Painter,
+    rect: Rect,
+    waveform: &Waveform,
+    view: (f64, f64),
+    played: Option<f64>,
+    colors: (Color32, Color32),
+) {
+    let pixel = 1.0 / painter.pixels_per_point();
+    let count = (rect.width() / pixel).floor().max(1.0) as usize;
+    let part = |index: usize| view.0 + (view.1 - view.0) * index as f64 / count as f64;
+    let mut mesh = Mesh::default();
+    for index in 0..count {
+        let (low, high) = waveform.range(part(index), part(index + 1));
+        let half = rect.height() / 2.0;
+        let x = rect.left() + index as f32 * pixel;
+        // Silence is still a line.
+        let top = (rect.center().y - high * half).min(rect.center().y - pixel / 2.0);
+        let bottom = (rect.center().y - low * half).max(rect.center().y + pixel / 2.0);
+        let color = if played.is_some_and(|to| part(index) < to) { colors.1 } else { colors.0 };
+        mesh.add_colored_rect(Rect::from_min_max(pos2(x, top), pos2(x + pixel, bottom)), color);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// The waveform in a table row.
+pub fn thumbnail(
+    ui: &mut Ui,
+    palette: Palette,
+    audio: &mut Audio,
+    library: &Library,
+    sample: &Sample,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    if let Loaded::Ready(waveform) = audio.waveforms.get(&library.path_of(sample)) {
+        let played = audio.position(sample.id).map(|now| now / waveform.seconds());
+        let colors = (palette.muted, palette.accent);
+        paint(ui.painter(), rect, &waveform, (0.0, 1.0), played, colors);
+    }
+}
+
+/// A large waveform. A click plays from there. `view` is the visible part.
+pub fn waveform(
+    ui: &mut Ui,
+    palette: Palette,
+    audio: &mut Audio,
+    library: &Library,
+    sample: &Sample,
+    height: f32,
+    view: (f64, f64),
+) -> (Response, Option<std::sync::Arc<Waveform>>) {
+    let size = vec2(ui.available_width(), height);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    response.widget_info(|| {
+        WidgetInfo::labeled(Role::Button, true, format!("Waveform of {}", sample.info.name))
+    });
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    painter.rect_filled(rect, 10.0, palette.rail);
+    let say = |text: &str| {
+        let font = FontId::proportional(12.0);
+        painter.text(rect.center(), Align2::CENTER_CENTER, text, font, palette.muted);
+    };
+    let waveform = match audio.waveforms.get(&library.path_of(sample)) {
+        Loaded::Pending => {
+            say("Reading…");
+            return (response, None);
+        }
+        Loaded::Failed(_) => {
+            say("This file can't be read");
+            return (response, None);
+        }
+        Loaded::Ready(waveform) if waveform.frames == 0 => {
+            say("There is no audio in this file");
+            return (response, None);
+        }
+        Loaded::Ready(waveform) => waveform,
+    };
+    let seconds = waveform.seconds();
+    let played = audio.position(sample.id).map(|now| now / seconds);
+    let colors = (palette.muted, palette.accent);
+    paint(&painter, rect.shrink2(vec2(0.0, 6.0)), &waveform, view, played, colors);
+    if let Some(now) = played {
+        let x = rect.left() + ((now - view.0) / (view.1 - view.0)) as f32 * rect.width();
+        painter.vline(x, rect.y_range(), Stroke::new(1.5, palette.text));
+    }
+    if response.has_focus() {
+        painter.rect_stroke(rect, 10.0, Stroke::new(1.0, palette.accent), StrokeKind::Inside);
+    }
+    if response.clicked() {
+        // Without a pointer it was the keyboard, which starts at the beginning.
+        let part = response.interact_pointer_pos().map_or(0.0, |pointer| {
+            f64::from((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0)
+        });
+        let at = (view.0 + (view.1 - view.0) * part) * seconds;
+        if audio.position(sample.id).is_some() {
+            audio.player.seek(at);
+        } else {
+            audio.play(library, sample.id, at);
+        }
+    }
+    (response.on_hover_cursor(CursorIcon::PointingHand), Some(waveform))
+}

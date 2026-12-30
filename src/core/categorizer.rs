@@ -1,0 +1,181 @@
+//! Suggests a category from words in a filename. Plain keyword matching: the
+//! result is only a suggestion, and the user can always change it.
+
+use crate::database::models::{Category, CategoryKind};
+
+/// Checked in order, so the more telling word wins: a "hat loop" is a loop, and
+/// an "808 clap" is a clap from an 808 kit, not a bass.
+const KEYWORDS: &[(CategoryKind, &[&str])] = &[
+    (CategoryKind::Loops, &["loop", "loops", "breakbeat"]),
+    (CategoryKind::Vocals, &["vocal", "vocals", "vox", "voice", "chant", "adlib", "acapella"]),
+    (CategoryKind::Claps, &["clap", "claps", "clp"]),
+    (CategoryKind::Snares, &["snare", "snares", "snr", "sd"]),
+    (CategoryKind::HiHats, &["hat", "hats", "hihat", "hihats", "hh", "openhat", "closedhat"]),
+    (
+        CategoryKind::Percussion,
+        &[
+            "perc",
+            "percs",
+            "percussion",
+            "rim",
+            "rimshot",
+            "tom",
+            "toms",
+            "conga",
+            "bongo",
+            "shaker",
+            "tamb",
+            "tambourine",
+            "cowbell",
+            "clave",
+            "snap",
+            "snaps",
+            "crash",
+            "ride",
+            "cymbal",
+            "triangle",
+            "timbale",
+            "woodblock",
+        ],
+    ),
+    (CategoryKind::Bass808, &["808", "808s"]),
+    (CategoryKind::Kicks, &["kick", "kicks", "kik", "bd", "bassdrum"]),
+    (
+        CategoryKind::Fx,
+        &[
+            "fx",
+            "sfx",
+            "riser",
+            "impact",
+            "sweep",
+            "transition",
+            "whoosh",
+            "downlifter",
+            "uplifter",
+            "effect",
+            "effects",
+        ],
+    ),
+];
+
+/// Picks a category for `name`, falling back to the nearest named `folder`.
+/// Returns `None` when nothing matches.
+pub fn suggest(name: &str, folder: &str, categories: &[Category]) -> Option<i64> {
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    std::iter::once(stem)
+        .chain(folder.rsplit('/'))
+        .filter(|text| !text.is_empty())
+        .find_map(|text| suggest_from(text, categories))
+}
+
+fn suggest_from(text: &str, categories: &[Category]) -> Option<i64> {
+    let words = words(text);
+
+    // The user's own categories come first, because they are the most specific.
+    let custom = categories.iter().filter(|category| category.kind.is_none()).find(|category| {
+        let wanted = self::words(&category.name);
+        !wanted.is_empty()
+            && words.windows(wanted.len()).any(|run| {
+                run.iter().zip(&wanted).all(|(word, wanted)| singular(word) == singular(wanted))
+            })
+    });
+    if let Some(category) = custom {
+        return Some(category.id);
+    }
+
+    let of_kind = |kind: CategoryKind| {
+        categories.iter().find(|category| category.kind == Some(kind)).map(|category| category.id)
+    };
+    let matching = |test: &dyn Fn(&str, &str) -> bool| {
+        KEYWORDS.iter().find_map(|(kind, keywords)| {
+            let found = words.iter().any(|word| keywords.iter().any(|key| test(word, key)));
+            if found { of_kind(*kind) } else { None }
+        })
+    };
+    // Whole words first, then words run together, such as "hardkick".
+    matching(&|word, key| word == key).or_else(|| {
+        matching(&|word, key| key.len() >= 4 && (word.starts_with(key) || word.ends_with(key)))
+    })
+}
+
+pub fn singular(word: &str) -> &str {
+    word.strip_suffix('s').filter(|rest| !rest.is_empty()).unwrap_or(word)
+}
+
+/// Lowercase words. "Hi-Hat" is joined, because "hi" and "hat" belong together.
+fn words(text: &str) -> Vec<String> {
+    let mut words: Vec<String> =
+        super::words::split(text).into_iter().map(|word| word.text.to_lowercase()).collect();
+    let mut index = 0;
+    while index + 1 < words.len() {
+        if words[index] == "hi" && matches!(words[index + 1].as_str(), "hat" | "hats") {
+            let hat = words.remove(index + 1);
+            words[index].push_str(&hat);
+        }
+        index += 1;
+    }
+    words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn defaults() -> Vec<Category> {
+        CategoryKind::ALL
+            .into_iter()
+            .zip(1..)
+            .map(|(kind, id)| Category {
+                id,
+                name: kind.default_name().to_owned(),
+                kind: Some(kind),
+            })
+            .collect()
+    }
+
+    fn kind_of(name: &str, folder: &str) -> Option<CategoryKind> {
+        let categories = defaults();
+        let id = suggest(name, folder, &categories)?;
+        categories.into_iter().find(|category| category.id == id)?.kind
+    }
+
+    #[test]
+    fn recognizes_common_names() {
+        use CategoryKind::*;
+        for (name, expected) in [
+            ("Clap 1.wav", Some(Claps)),
+            ("Diddy Clap Amazing.wav", Some(Claps)),
+            ("Hard Snare 03.wav", Some(Snares)),
+            ("Deep 808 Bass.wav", Some(Bass808)),
+            ("808s_long.wav", Some(Bass808)),
+            ("808 Clap.wav", Some(Claps)),
+            ("KICK01.wav", Some(Kicks)),
+            ("hardkick.wav", Some(Kicks)),
+            ("OpenHat_02.wav", Some(HiHats)),
+            ("Hi-Hat closed.wav", Some(HiHats)),
+            ("hat loop 140.wav", Some(Loops)),
+            ("That thing.wav", None),
+            ("Untitled.wav", None),
+        ] {
+            assert_eq!(kind_of(name, ""), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_name_beats_the_folder_and_the_nearest_folder_wins() {
+        assert_eq!(kind_of("01.wav", "My Kit/Snares"), Some(CategoryKind::Snares));
+        assert_eq!(kind_of("Clap.wav", "My Kit/Snares"), Some(CategoryKind::Claps));
+        assert_eq!(kind_of("01.wav", "Loops/Kicks"), Some(CategoryKind::Kicks));
+    }
+
+    #[test]
+    fn custom_and_renamed_categories_match() {
+        let mut categories = defaults();
+        categories[0].name = "Boom".to_owned();
+        categories.push(Category { id: 99, name: "Open Hats".to_owned(), kind: None });
+        assert_eq!(suggest("kick.wav", "", &categories), Some(1));
+        assert_eq!(suggest("Trap Open Hat 4.wav", "", &categories), Some(99));
+        categories.remove(0);
+        assert_eq!(suggest("kick.wav", "", &categories), None);
+    }
+}
