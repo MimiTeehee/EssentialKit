@@ -151,6 +151,9 @@ pub struct Library {
     applied: applied::Applied,
     /// The kit folder that this project edits.
     edited: Option<EditedKit>,
+    /// The highest id that a sample has or had. The edited kit, the renames and
+    /// what undo brings back can still mean a removed one, so no other gets its id.
+    last_sample: i64,
     /// Since when `naming` has changes that are not stored.
     naming_changed: Option<Instant>,
     /// What had to be put right when the project was opened.
@@ -201,6 +204,8 @@ impl Library {
                 .map_err(|error| tracing::error!(%error, "stored export options are not valid"))
                 .ok()
         });
+        let edited = kit_edit::stored(store.setting(kit_edit::KEY)?);
+        let last_sample = edited.as_ref().map_or(0, EditedKit::last_sample);
         let mut library = Self {
             name: project_name(&folder),
             categories: store.categories()?,
@@ -218,7 +223,8 @@ impl Library {
             cover_rows: cover_rows::stored(&store)?,
             trims: trims::stored(&store)?,
             applied: applied::stored(&store)?,
-            edited: kit_edit::stored(store.setting(kit_edit::KEY)?),
+            edited,
+            last_sample: last_sample.max(store.last_sample()?),
             naming_changed: None,
             export: export.unwrap_or_default(),
             export_changed: None,
@@ -315,8 +321,9 @@ impl Library {
                 (info, category.unwrap_or(fallback), category.is_some())
             })
             .collect();
-        let stored = self.store.insert_samples(samples)?;
+        let stored = self.store.insert_samples(samples, self.last_sample)?;
         let count = stored.len();
+        self.last_sample = stored.last().map_or(self.last_sample, |sample| sample.id);
         self.samples.extend(stored);
         self.revision += 1;
         Ok(count)

@@ -323,17 +323,33 @@ impl Store {
         Ok(samples)
     }
 
+    /// The highest id that a sample has, or had when it was renamed.
+    pub fn last_sample(&self) -> Result<i64> {
+        Ok(self.db.query_row(
+            "SELECT MAX(COALESCE((SELECT MAX(id) FROM sample), 0),
+                        COALESCE((SELECT MAX(sample_id) FROM rename_item), 0))",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Stores samples in one transaction. Each is paired with its category and
-    /// whether that category was only suggested. Returns the stored rows.
-    pub fn insert_samples(&mut self, samples: Vec<(NewSample, i64, bool)>) -> Result<Vec<Sample>> {
+    /// whether that category was only suggested. Their ids follow `last`, because
+    /// SQLite would give out that of a removed sample again. Returns the stored
+    /// rows.
+    pub fn insert_samples(
+        &mut self,
+        samples: Vec<(NewSample, i64, bool)>,
+        mut last: i64,
+    ) -> Result<Vec<Sample>> {
         let tx = self.db.transaction()?;
         let mut stored = Vec::with_capacity(samples.len());
         {
             let mut insert = tx.prepare(
                 "INSERT INTO sample (source_key, name, managed, path, origin, folder, format,
                                      size, duration_ms, category_id, suggested, added_at,
-                                     original_name)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?2)
+                                     original_name, id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?2, ?13)
                  ON CONFLICT(source_key) DO NOTHING",
             )?;
             for (info, category, suggested) in samples {
@@ -355,11 +371,12 @@ impl Store {
                     category,
                     suggested,
                     info.added_at,
+                    last + 1,
                 ])?;
                 if changed == 1 {
+                    last += 1;
                     let original_name = info.name.clone();
-                    let id = tx.last_insert_rowid();
-                    stored.push(Sample { id, category, suggested, original_name, info });
+                    stored.push(Sample { id: last, category, suggested, original_name, info });
                 }
             }
         }

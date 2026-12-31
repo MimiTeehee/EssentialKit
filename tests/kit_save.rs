@@ -13,7 +13,7 @@ use essentialkit::{
     core::{
         folder_engine::{Spot, Structure},
         image_engine,
-        importer::ImportMode,
+        importer::{ImportEvent, ImportJob, ImportMode, ImportRequest},
         kit_edit::{self, Change, Changes, KitError, Saved},
         library::Library,
         nfo_engine::{Color, Field, Nfo},
@@ -283,6 +283,53 @@ fn samples_are_moved_added_and_removed() {
     assert_eq!(lines(&compare(&library)), ["Add Snares/A.wav"]);
     save(&mut library);
     assert_eq!(fs::read(place.kit().join("Snares/A.wav")).unwrap(), sound("Kicks/A.wav"));
+}
+
+/// SQLite gives the number of the newest sample out again once that is removed.
+#[test]
+fn a_new_sample_is_not_taken_for_the_one_removed_before_it() {
+    for reopened in [false, true] {
+        let place = Place::new();
+        let mut library = place.open();
+        let newest = library.samples().iter().max_by_key(|sample| sample.id).unwrap();
+        let (id, old) = (newest.id, newest.info.name.clone());
+        let place_of = |tree: &Tree, name: &str| {
+            tree.keys().find(|path| path.ends_with(&format!("/{name}"))).cloned()
+        };
+        let removed = place_of(&tree(&place.packs()), &old).unwrap();
+        library.remove_samples(&HashSet::from([id])).unwrap();
+        if reopened {
+            let file = library.file();
+            drop(library);
+            library = Library::open(&file).unwrap();
+        }
+
+        let source = place.dir.path().join("New.wav");
+        fs::write(&source, sound("new")).unwrap();
+        let request = ImportRequest {
+            sources: vec![source],
+            mode: ImportMode::Copy,
+            keep_folders: false,
+            project_folder: library.folder().to_path_buf(),
+            known: library.source_keys(),
+        };
+        for event in &ImportJob::start(request, || {}).unwrap().events {
+            if let ImportEvent::Samples(samples) = event {
+                library.add_samples(samples, false).unwrap();
+            }
+        }
+        let new = sample(&library, "New.wav");
+        let kicks = folder(&library, "Kicks");
+        edit(&mut library, |structure| structure.place([new], Some(kicks)));
+        assert_eq!(
+            lines(&compare(&library)),
+            [format!("Remove {}", &removed["Kit/".len()..]), "Add Kicks/New.wav".to_owned()]
+        );
+        save(&mut library);
+        let after = tree(&place.packs());
+        assert_eq!(fs::read(place.kit().join("Kicks/New.wav")).unwrap(), sound("new"));
+        assert_eq!(place_of(&after, &old), None);
+    }
 }
 
 #[test]

@@ -126,6 +126,12 @@ impl EditedKit {
         self.samples.iter().any(|placed| placed.id == sample && !placed.path.contains('/'))
     }
 
+    /// The highest id of a sample that the kit has, also if the project doesn't
+    /// have it any more.
+    pub(super) fn last_sample(&self) -> i64 {
+        self.samples.iter().map(|placed| placed.id).max().unwrap_or(0)
+    }
+
     /// The parts of samples that the kit has, by sample. The others are whole.
     fn trims(&self) -> HashMap<i64, Trim> {
         self.trims.iter().map(|trimmed| (trimmed.id, trimmed.trim)).collect()
