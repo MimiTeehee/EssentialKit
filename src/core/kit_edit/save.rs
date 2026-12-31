@@ -14,15 +14,18 @@ use std::{
 };
 
 use super::{
-    At, BESIDE, Cover, Disk, EditedKit, KitError, Picture, Placed, Result, Seen, beside, bitmaps,
-    follow_from, full, inside, key, name,
+    At, BESIDE, Cover, Disk, EditedKit, KitError, Picture, Placed, Result, Seen, Trimmed, beside,
+    bitmaps, follow_from, full, inside, key, name,
     open::point_to,
     parent, refused,
     transaction::{self, Arriving, Leaving, Recovery, Source, Stamp, Work},
 };
 use crate::{
     core::{
-        export_engine::{Finding, HIDDEN, Kit, KitFolder, NfoPlace, sample_names},
+        audio_trim::{self, Trim},
+        export_engine::{
+            Finding, HIDDEN, Kit, KitFolder, KitSample, NfoPlace, real_path, sample_names,
+        },
         export_kit::{self, ExportOptions, Kept, Request, relative},
         folder_engine::Structure,
         image_engine,
@@ -61,6 +64,7 @@ pub struct Snapshot {
 struct PlannedSample {
     id: i64,
     source: PathBuf,
+    trim: Option<Trim>,
     path: String,
 }
 
@@ -248,6 +252,7 @@ pub fn snapshot(library: &Library) -> Result<Snapshot> {
         kit: &kit_name,
         planned: folders.values().map(|path| key(path)).collect(),
         old_samples: by_id(&before.samples),
+        names: library.samples().iter().map(|s| (s.id, s.info.name.as_str())).collect(),
         pictures: picture_of,
         planned_kit: &kit,
         samples: Vec::new(),
@@ -327,6 +332,8 @@ struct Walk<'a> {
     /// Keys of the folders that the user sees.
     planned: HashSet<String>,
     old_samples: HashMap<i64, &'a str>,
+    /// What the samples are called in the project.
+    names: HashMap<i64, &'a str>,
     pictures: HashMap<i64, String>,
     planned_kit: &'a Kit,
     samples: Vec<PlannedSample>,
@@ -362,11 +369,14 @@ impl Walk<'_> {
             }
             let path = inside(path, &new);
             self.after.samples.push(Placed { id: sample.id, path: path.clone() });
-            if sample.name != name(&path) {
-                self.after.numbered.push(Placed { id: sample.id, path: sample.name.clone() });
+            if let Some(&own) = self.names.get(&sample.id)
+                && own != name(&path)
+            {
+                self.after.numbered.push(Placed { id: sample.id, path: own.to_owned() });
             }
-            let source = sample.source.clone();
-            self.samples.push(PlannedSample { id: sample.id, source, path });
+            let KitSample { id, trim, .. } = *sample;
+            self.after.trims.extend(trim.map(|trim| Trimmed { id, trim }));
+            self.samples.push(PlannedSample { id, source: sample.source.clone(), trim, path });
         }
 
         if let Some(nfo) = &folder.nfo {
@@ -456,6 +466,7 @@ pub fn compare(snapshot: &Snapshot) -> Result<Changes> {
         new_folders: &new_folders,
         goals: BTreeMap::new(),
         went: HashMap::new(),
+        changed: HashMap::new(),
         kinds: HashMap::new(),
         old_nfos: HashMap::new(),
         findings: Vec::new(),
@@ -480,6 +491,8 @@ struct Compare<'a> {
     goals: BTreeMap<String, Goal>,
     /// Where files from before go, by key.
     went: HashMap<String, String>,
+    /// Samples that get other audio: the old file by the new place, both keys.
+    changed: HashMap<String, String>,
     /// What the files on the disk are, by key. Only those that the project has.
     kinds: HashMap<String, Kind>,
     /// Those that the project doesn't have, by key.
@@ -548,20 +561,54 @@ impl Compare<'_> {
 
     fn samples(&mut self) {
         let old = by_id(&self.snapshot.before.samples);
+        let trims = self.snapshot.before.trims();
+        let in_kit = self.sources_in_kit();
         for sample in &self.snapshot.samples {
             let there = old.get(&sample.id).and_then(|old| self.disk.file(old));
             let from = match there {
-                Some(old) => From::Old(key(old)),
-                None => {
-                    if !sample.source.is_file() {
-                        let text = format!("The sample {} is gone.", sample.source.display());
+                Some(old) if trims.get(&sample.id).copied() == sample.trim => From::Old(key(old)),
+                _ => {
+                    let source = sample.source.clone();
+                    if !source.is_file() {
+                        let text = format!("The sample {} is gone.", source.display());
                         self.findings.push(Finding::error(&sample.path, text));
                     }
-                    From::New(Source::Copy(sample.source.clone()))
+                    let replaced = there.map(|old| full(self.root, old));
+                    let own = sample.trim.map(|_| source.clone());
+                    if replaced.iter().chain(&own).any(|file| in_kit.contains(&real_path(file))) {
+                        let text = "The project uses a file in the kit's own folder for this, so a trim would shorten the only full one. Remove that sample from the project and import it again as a copy.";
+                        self.findings.push(Finding::error(&sample.path, text));
+                    }
+                    if let Some(old) = there {
+                        self.changed.insert(key(&sample.path), key(old));
+                    }
+                    From::New(match sample.trim {
+                        Some(trim) => {
+                            if source.is_file()
+                                && let Err(error) = audio_trim::estimate(&source, trim)
+                            {
+                                let text = format!("The sample can't be trimmed, because {error}.");
+                                self.findings.push(Finding::error(&sample.path, text));
+                            }
+                            Source::Trimmed(source, trim)
+                        }
+                        None => Source::Copy(source),
+                    })
                 }
             };
             self.put(Goal { path: sample.path.clone(), kind: Kind::Sample, from });
         }
+    }
+
+    /// Files of the kit that samples of the project refer to, instead of having a
+    /// copy. If one of them became shorter, the next save would trim it again.
+    fn sources_in_kit(&self) -> HashSet<PathBuf> {
+        if self.snapshot.before.trims.is_empty() && self.snapshot.after.trims.is_empty() {
+            return HashSet::new();
+        }
+        let root = real_path(self.root);
+        let sources = self.snapshot.samples.iter().map(|sample| real_path(&sample.source));
+        sources.filter(|source| source.starts_with(&root)).collect()
     }
 
     fn pictures(&mut self) -> Result<()> {
@@ -892,12 +939,13 @@ impl Compare<'_> {
         let new_root = self.root.with_file_name(&self.snapshot.kit);
         let old_dirs: HashSet<&str> = self.disk.dirs.values().map(|dir| name(dir)).collect();
         let files = self.goals.values().map(|goal| {
-            let same =
-                matches!(&goal.from, From::Old(old) if self.disk.files[old].path == goal.path);
-            let old_name = match &goal.from {
-                From::Old(old) => Some(name(&self.disk.files[old].path)),
-                From::New(_) => None,
+            let old = match &goal.from {
+                From::Old(old) => Some(old),
+                From::New(_) => self.changed.get(&key(&goal.path)),
             };
+            let old = old.map(|old| &self.disk.files[old].path);
+            let same = old == Some(&goal.path);
+            let old_name = old.map(|old| name(old));
             let new_name = name(&goal.path);
             // The NFO file of a folder that has an odd name has to have it too.
             let folder = new_name.strip_suffix(".nfo").filter(|_| goal.kind != Kind::Other);
@@ -1054,11 +1102,18 @@ impl Compare<'_> {
                 (From::New(_), Kind::Hidden) => {}
                 (From::New(_), _) => {
                     let at = key(&goal.path);
+                    if let Some(old) = self.changed.get(&at) {
+                        let old = &self.disk.files[old].path;
+                        let to = Some(goal.path.as_str()).filter(|to| *to != self.places.of(old));
+                        add(What::Change, if to.is_some() { old } else { &goal.path }, to);
+                        continue;
+                    }
                     let over = self.disk.files.contains_key(&at) && !self.went.contains_key(&at);
                     add(if over { What::Change } else { What::Add }, &goal.path, None);
                 }
             }
         }
+        let changed: HashSet<&String> = self.changed.values().collect();
         for (at, seen) in &self.disk.files {
             if self.went.contains_key(at) {
                 continue;
@@ -1071,8 +1126,9 @@ impl Compare<'_> {
                 }
                 Some(Kind::Hidden) => {}
                 _ => {
-                    // Something new in the same place is a line already.
-                    if !self.goals.contains_key(at) {
+                    // Something new in the same place is a line already, and so is other
+                    // audio for a sample.
+                    if !self.goals.contains_key(at) && !changed.contains(at) {
                         add(What::Remove, &seen.path, None);
                     }
                 }
@@ -1110,8 +1166,8 @@ pub enum LiveSyncOutcome {
     Saved(Box<Saved>),
     /// Files in the drumkit changed outside EssentialKit; Live Sync paused for review.
     Conflict(Box<(Snapshot, Changes)>),
-    /// Changes include a sample deletion, root rename, warning, or blocking issue;
-    /// Live Sync paused so the user can review and confirm.
+    /// Changes include a sample deletion, changed audio, root rename, warning, or blocking
+    /// issue; Live Sync paused so the user can review and confirm.
     NeedsReview(Box<(Snapshot, Changes)>),
 }
 
@@ -1135,10 +1191,15 @@ pub fn live_sync(
         .samples
         .iter()
         .any(|old| !snapshot.after.samples.iter().any(|after| after.id == old.id));
+    // That replaces files, so it waits for the user's yes.
+    let trims = snapshot.before.trims();
+    let changes_audio =
+        snapshot.samples.iter().any(|sample| trims.get(&sample.id).copied() != sample.trim);
     let safe_to_auto_apply = !changes.blocked()
         && changes.findings.is_empty()
         && changes.work.rename_to.is_none()
-        && !deletes_sample;
+        && !deletes_sample
+        && !changes_audio;
     if !safe_to_auto_apply {
         return Ok(LiveSyncOutcome::NeedsReview(Box::new((snapshot, changes))));
     }
@@ -1282,6 +1343,7 @@ pub fn pending(library: &Library) -> usize {
 
     let old = by_id(&before.samples);
     let numbered = by_id(&before.numbered);
+    let trims = before.trims();
     let mut left = old.len();
     for sample in library.samples() {
         let folder = structure.folder_of(sample);
@@ -1294,7 +1356,8 @@ pub fn pending(library: &Library) -> usize {
             Some(name) => *name == sample.info.name,
             None => [name(old), &safe_component(name(old))].contains(&sample.info.name.as_str()),
         };
-        count += usize::from(!same_name || around(old) != folder);
+        let same_audio = trims.get(&sample.id).copied() == library.trim_of(sample);
+        count += usize::from(!same_name || !same_audio || around(old) != folder);
     }
     let old_name = before.folder.file_name().unwrap_or_default().to_string_lossy();
     let options = library.export_options();

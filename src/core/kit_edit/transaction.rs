@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use super::{At, KitError, Result, changed_at, key, refused};
 use crate::{
     core::{
+        audio_trim::{Trim, TrimError, Wav},
         export_engine::{join, rename, zip_time},
         image_engine,
         image_fit::Cut,
@@ -77,6 +78,8 @@ pub enum Source {
     Copy(PathBuf),
     Bytes(Vec<u8>),
     Cut(PathBuf, Cut),
+    /// A WAV of a part of a sample.
+    Trimmed(PathBuf, Trim),
     /// The file itself, from [`Work::leaving`].
     Moved(String),
 }
@@ -316,6 +319,7 @@ fn prepare(
                         })?;
                         write(&to, &made)?;
                     }
+                    Source::Trimmed(from, trim) => write_trimmed(from, *trim, &to, cancel)?,
                     Source::Moved(_) => {}
                 }
                 name
@@ -539,6 +543,18 @@ fn write(path: &Path, contents: &[u8]) -> Result<()> {
     let mut file = File::create_new(path).at(path.display())?;
     file.write_all(contents).at(path.display())?;
     file.sync_all().at(path.display())
+}
+
+/// The same with a WAV of a part of a sample.
+fn write_trimmed(from: &Path, trim: Trim, to: &Path, cancel: &AtomicBool) -> Result<()> {
+    let mut file = File::create_new(to).at(to.display())?;
+    let made = Wav::new(from, trim, cancel).and_then(|wav| wav.write(&mut file, cancel));
+    made.map_err(|error| match error {
+        TrimError::Cancelled => KitError::Cancelled,
+        TrimError::Write(error) => KitError::Disk { path: to.display().to_string(), error },
+        _ => KitError::Refused(format!("{} can't be trimmed: {error}", from.display())),
+    })?;
+    file.sync_all().at(to.display())
 }
 
 /// Copies in pieces, so that cancelling does not wait for a large file.

@@ -214,6 +214,7 @@ mod tests {
             source: name.into(),
             name: (*name).to_owned(),
             proposal: None,
+            trim: None,
         });
         KitFolder {
             id: Some(id),

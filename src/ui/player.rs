@@ -1,6 +1,9 @@
 //! Playback controls and waveforms, shared by the library and the audio page.
 
-use std::path::Path;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use eframe::egui::{
     Align2, Color32, Context, CursorIcon, FontId, Mesh, Painter, Rect, Response, RichText, Role,
@@ -14,6 +17,7 @@ use super::{
 use crate::{
     core::{
         audio_engine::{Output, Player, Status},
+        audio_trim::Trim,
         flp_synth::FlpPlayer,
         library::Library,
         waveform::{Loaded, Waveform, Waveforms},
@@ -31,6 +35,10 @@ pub struct Audio {
     /// How loud the sample is that plays: now and at two moments just before.
     /// They rise at once and fall smoothly.
     levels: [f32; 3],
+    /// Of the samples that have one, for the clock. From this project at this
+    /// revision.
+    trims: HashMap<i64, Trim>,
+    trims_from: Option<(PathBuf, u64)>,
 }
 
 impl Audio {
@@ -48,12 +56,15 @@ impl Audio {
             waveforms: Waveforms::new(waveforms.to_path_buf(), wake),
             volume,
             levels: [0.0; 3],
+            trims: HashMap::new(),
+            trims_from: None,
         }
     }
 
     /// Call once in every frame.
     pub fn poll(&mut self, ctx: &Context, library: Option<&Library>) {
         self.waveforms.poll();
+        self.read_trims(library);
         let peaks = library.and_then(|library| self.peaks(library)).unwrap_or_default();
         let seconds = ctx.input(|input| input.stable_dt).min(0.1);
         for ((level, peak), fall) in self.levels.iter_mut().zip(peaks).zip([5.0, 9.0, 7.0]) {
@@ -68,6 +79,20 @@ impl Audio {
             // The position moves, and the end has to be noticed.
             ctx.request_repaint();
         }
+    }
+
+    fn read_trims(&mut self, library: Option<&Library>) {
+        let from = library.map(|library| (library.folder(), library.revision()));
+        let known = self.trims_from.as_ref().map(|(folder, revision)| (&**folder, *revision));
+        if from == known {
+            return;
+        }
+        let samples = library.into_iter().flat_map(|library| {
+            let trim = |sample: &Sample| Some((sample.id, library.trim_of(sample)?));
+            library.samples().iter().filter_map(trim)
+        });
+        self.trims = samples.collect();
+        self.trims_from = from.map(|(folder, revision)| (folder.to_path_buf(), revision));
     }
 
     /// The peaks of the few milliseconds that are playing now, and of two
@@ -112,10 +137,13 @@ impl Audio {
         self.flp_player.set_volume(percent);
     }
 
+    /// Plays the part of a sample that its trim keeps, from `start` seconds of the
+    /// whole file on. Any time that was cut off is the start of that part.
     pub fn play(&mut self, library: &Library, sample: i64, start: f64) {
         if let Some(found) = library.sample(sample) {
             self.flp_player.pause();
-            self.player.play(sample, &library.path_of(found), start);
+            let trim = library.trim_of(found);
+            self.player.play_part(sample, &library.path_of(found), start, trim);
         }
     }
 
@@ -206,10 +234,14 @@ pub fn button(ui: &mut Ui, palette: Palette, glyph: Glyph, name: &str, keys: &st
     response.on_hover_text(format!("{name} ({keys})"))
 }
 
-/// Time played and total length (SF Pro).
+/// Time played and total length (SF Pro), of the part that its trim keeps.
 pub fn clock(ui: &mut Ui, palette: Palette, audio: &Audio, sample: &Sample) {
-    let total = sample.info.duration_ms;
-    let now = audio.position(sample.id).unwrap_or(0.0) * 1000.0;
+    let trim = audio.trims.get(&sample.id);
+    let start = trim.map_or(0, |trim| trim.start / 1000);
+    let end = trim.map(|trim| trim.end / 1000);
+    let end = [sample.info.duration_ms, end].into_iter().flatten().min();
+    let total = end.map(|end| end.saturating_sub(start));
+    let now = audio.position(sample.id).unwrap_or(0.0) * 1000.0 - start as f64;
     let now = total.map_or(now as u64, |total| (now as u64).min(total));
     let end = format::duration(total);
     let now = if total.is_some_and(|total| total >= 60_000) {

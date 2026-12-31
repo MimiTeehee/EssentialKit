@@ -13,6 +13,7 @@ use essentialkit::{
     config::{AppPaths, LoadedSettings, Settings},
     core::{
         audio_engine::{Output, Status},
+        audio_trim::Trim,
         importer::{ImportEvent, ImportJob, ImportMode, ImportRequest},
         library::Library,
         module::Module,
@@ -235,4 +236,25 @@ fn the_pads_of_the_dashboard_play_one_sample_after_another() {
     let mut both = [first, playing(&harness)];
     both.sort();
     assert_eq!(both, ["a.wav", "b.mp3"]);
+}
+
+#[test]
+fn a_trimmed_sample_plays_only_what_is_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = project(dir.path());
+    let mut library = Library::open(settings.open_project.as_ref().unwrap()).unwrap();
+    let id = library.samples().iter().find(|sample| sample.info.name == "a.wav").unwrap().id;
+    library.set_trim(id, Some(Trim::from_seconds(0.1, 0.4))).unwrap();
+    drop(library);
+    let mut harness = launch(dir.path(), settings);
+    harness.get_by_label("a.wav").click();
+    harness.run_steps(2);
+    wait(&mut harness, "plays when selected", |h| status(h) == Status::Playing);
+    press(&mut harness, Key::Space);
+    assert_eq!(status(&harness), Status::Paused);
+    let position = harness.state().audio().player.position();
+    assert!((0.1..0.4).contains(&position), "{position}");
+    assert!(harness.query_by_label_contains(" s / 0.30 s").is_some(), "the clock");
+    press(&mut harness, Key::Space);
+    wait(&mut harness, "ends by itself", |h| status(h) == Status::Stopped);
 }
