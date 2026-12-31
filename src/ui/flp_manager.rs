@@ -48,8 +48,6 @@ const DOUBLE_CLICK: f64 = 0.3;
 const DRAG_THRESHOLD_PX: f32 = 6.0;
 /// An example would look like a value that was found in the file.
 const UNKNOWN: &str = "–";
-/// Distinct negative preview ID so Manager inline audio playback never collides with other players.
-const MANAGER_AUDIO_ID: i64 = -2_200_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum View {
@@ -146,6 +144,8 @@ pub struct State {
     row_drag_arm: Option<(PathBuf, Pos2)>,
     inline_load_job: Option<FlpLoadJob>,
     inline_loaded: Option<Arc<PreparedFlp>>,
+    inline_seek_secs: Option<f64>,
+    inline_autoplay: bool,
     inline_error: Option<String>,
 }
 
@@ -284,15 +284,280 @@ impl State {
             match outcome {
                 Ok(prepared) => {
                     let mode = prepared.default_mode;
-                    audio.player.stop();
-                    audio.flp_player.load(Arc::clone(&prepared), mode, 0, true);
+                    if audio.player.sample() == Some(flp_preview::PROJECT_AUDIO_ID) {
+                        audio.player.stop();
+                    }
+                    let start_tick = self.inline_seek_secs.take().map_or(0, |secs| {
+                        let tps = prepared.project.ticks_per_second().max(1.0);
+                        let total = prepared.length_ticks(mode).max(1);
+                        ((secs * tps).round() as u32).min(total.saturating_sub(1))
+                    });
+                    audio.flp_player.load(Arc::clone(&prepared), mode, start_tick, self.inline_autoplay);
                     self.inline_loaded = Some(prepared);
                     self.inline_error = None;
                 }
                 Err(err) => {
                     audio.flp_player.stop();
+                    if audio.player.sample() == Some(flp_preview::PROJECT_AUDIO_ID) {
+                        audio.player.stop();
+                    }
+                    self.inline_seek_secs = None;
                     self.inline_loaded = None;
                     self.inline_error = Some(err);
+                }
+            }
+        }
+    }
+
+    pub fn playing_project(&self) -> Option<&Path> {
+        self.playing_project.as_deref()
+    }
+
+    pub fn playing_audio_mode(&self) -> bool {
+        self.playing_audio_mode
+    }
+
+    pub fn has_active_playback(&self) -> bool {
+        self.playing_project.is_some()
+    }
+
+    pub fn loaded_for(&self, path: &Path) -> Option<Arc<PreparedFlp>> {
+        let wanted = key(path);
+        self.inline_loaded
+            .as_ref()
+            .filter(|p| key(&p.project.path) == wanted)
+            .cloned()
+    }
+
+    pub fn is_actively_playing(&self, audio: &player::Audio) -> bool {
+        self.playing_project.as_deref().is_some_and(|p| self.is_project_playing(p, audio))
+    }
+
+    pub fn sync_from_preview(
+        &mut self,
+        path: PathBuf,
+        is_audio: bool,
+        loaded: Option<Arc<PreparedFlp>>,
+        audio_path: Option<&Path>,
+    ) {
+        self.inline_load_job = None;
+        self.inline_error = None;
+        self.inline_seek_secs = None;
+        self.playing_project = Some(path);
+        self.playing_audio_mode = is_audio;
+        if let Some(p) = loaded {
+            self.inline_loaded = Some(p);
+        }
+        if is_audio
+            && let Some(ap) = audio_path
+        {
+            self.playing_audio_duration = crate::core::audio_file::probe(ap)
+                .ok()
+                .and_then(|info| info.duration_ms.map(|ms| ms as f64 / 1000.0))
+                .or_else(|| {
+                    self.inline_loaded.as_ref().map(|p| p.duration_seconds(p.default_mode))
+                });
+        } else if !is_audio {
+            self.playing_audio_duration = None;
+        }
+    }
+
+    pub fn active_media_meta(&self) -> Option<(PathBuf, String, String, String)> {
+        let path = self.playing_project.as_ref()?;
+        let proj = self.place(path).and_then(|i| self.projects().get(i));
+        let title = proj
+            .map(Project::name)
+            .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+        let artist = proj
+            .and_then(|p| {
+                let mut parts = Vec::new();
+                if let Some(b) = p.bpm() {
+                    parts.push(bpm_text(b));
+                }
+                if let Some(k) = p.key() {
+                    parts.push(k.to_owned());
+                }
+                (!parts.is_empty()).then(|| parts.join(" · "))
+            })
+            .unwrap_or_else(|| "EssentialKit".to_owned());
+        let mode = if self.playing_audio_mode { "Audio" } else { "MIDI" }.to_owned();
+        Some((path.clone(), title, artist, mode))
+    }
+
+    pub fn set_active_playing(
+        &mut self,
+        play: bool,
+        audio: &mut player::Audio,
+        settings: &Settings,
+        ctx: &Context,
+    ) {
+        let Some(path) = self.playing_project.clone() else { return };
+        if self.playing_audio_mode {
+            if play {
+                audio.flp_player.pause();
+                if audio.player.sample() == Some(flp_preview::PROJECT_AUDIO_ID)
+                    && audio.player.status() == Status::Paused
+                {
+                    audio.player.set_paused(false);
+                } else if audio.player.sample() != Some(flp_preview::PROJECT_AUDIO_ID)
+                    || audio.player.status() == Status::Stopped
+                {
+                    if let (Some(ap), _) = self.audio_for(&path) {
+                        audio.player.play(flp_preview::PROJECT_AUDIO_ID, &ap, 0.0);
+                    }
+                }
+            } else if audio.player.sample() == Some(flp_preview::PROJECT_AUDIO_ID) {
+                audio.player.set_paused(true);
+            }
+        } else if play {
+            if audio.player.sample() == Some(flp_preview::PROJECT_AUDIO_ID) {
+                audio.player.stop();
+            }
+            if audio.flp_player.prepared().is_some_and(|p| key(&p.project.path) == key(&path)) {
+                audio.flp_player.play();
+            } else if let Some(loaded) = self.loaded_for(&path) {
+                let mode = loaded.default_mode;
+                audio.flp_player.load(loaded, mode, 0, true);
+            } else if is_flp(&path) {
+                self.inline_seek_secs = None;
+                self.inline_autoplay = true;
+                let wake_ctx = ctx.clone();
+                let wake = move || wake_ctx.request_repaint();
+                if let Ok(job) = FlpLoadJob::start(
+                    path,
+                    settings.effective_scanner_search_dirs(),
+                    settings.flp_scanner.auto_discover_fl,
+                    wake,
+                ) {
+                    self.inline_load_job = Some(job);
+                }
+            }
+        } else {
+            audio.flp_player.pause();
+        }
+    }
+
+    pub fn toggle_active_playback(
+        &mut self,
+        audio: &mut player::Audio,
+        settings: &Settings,
+        ctx: &Context,
+    ) {
+        let playing = self.is_actively_playing(audio);
+        self.set_active_playing(!playing, audio, settings, ctx);
+    }
+
+    pub fn stop_active_playback(&mut self, audio: &mut player::Audio) {
+        self.stop_inline_playback(audio);
+    }
+
+    pub fn step_active_playback(
+        &mut self,
+        delta: isize,
+        audio: &mut player::Audio,
+        settings: &Settings,
+        ctx: &Context,
+    ) {
+        let list = self.playable();
+        if list.is_empty() {
+            return;
+        }
+        let cur_idx = self
+            .playing_project
+            .as_deref()
+            .map(key)
+            .and_then(|k| list.iter().position(|p| key(p) == k));
+        let next_idx = match cur_idx {
+            Some(pos) => ((pos as isize + delta).rem_euclid(list.len() as isize)) as usize,
+            None => 0,
+        };
+        let next_path = list[next_idx].clone();
+        if let Some(index) = self.place(&next_path) {
+            let (audio_path, prefer_audio) = self.audio_for(&next_path);
+            self.start_play_path(index, next_path, audio_path, prefer_audio, audio, settings, ctx, 0.0, true);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_play_path(
+        &mut self,
+        index: usize,
+        path: PathBuf,
+        audio_path: Option<PathBuf>,
+        want_audio: bool,
+        audio: &mut player::Audio,
+        settings: &Settings,
+        ctx: &Context,
+        start_secs: f64,
+        autoplay: bool,
+    ) {
+        let same_project = self.playing_project.as_deref().is_some_and(|p| key(p) == key(&path));
+        if !same_project {
+            self.inline_load_job = None;
+            self.inline_seek_secs = None;
+            self.inline_error = None;
+            audio.flp_player.stop();
+            if audio.player.sample() == Some(flp_preview::PROJECT_AUDIO_ID) {
+                audio.player.stop();
+            }
+        }
+        let _ = index;
+        if want_audio
+            && let Some(ref ap) = audio_path
+        {
+            self.inline_load_job = None;
+            self.inline_error = None;
+            audio.flp_player.pause();
+            audio.player.play(flp_preview::PROJECT_AUDIO_ID, ap, start_secs);
+            if !autoplay {
+                audio.player.set_paused(true);
+            }
+            self.playing_project = Some(path);
+            self.playing_audio_mode = true;
+            self.playing_audio_duration = crate::core::audio_file::probe(ap)
+                .ok()
+                .and_then(|info| info.duration_ms.map(|ms| ms as f64 / 1000.0))
+                .or_else(|| {
+                    self.inline_loaded.as_ref().map(|p| p.duration_seconds(p.default_mode))
+                });
+        } else if is_flp(&path) {
+            if audio.player.sample() == Some(flp_preview::PROJECT_AUDIO_ID) {
+                audio.player.stop();
+            }
+            self.inline_error = None;
+            self.playing_project = Some(path.clone());
+            self.playing_audio_mode = false;
+            self.playing_audio_duration = None;
+            if let Some(ref loaded) = self.inline_loaded
+                && key(&loaded.project.path) == key(&path)
+            {
+                let mode = loaded.default_mode;
+                let tps = loaded.project.ticks_per_second().max(1.0);
+                let total = loaded.length_ticks(mode).max(1);
+                let target_tick = ((start_secs * tps).round() as u32).min(total.saturating_sub(1));
+                if audio.flp_player.prepared().is_some_and(|p| key(&p.project.path) == key(&path)) {
+                    if autoplay {
+                        audio.flp_player.play_from(target_tick);
+                    } else {
+                        audio.flp_player.seek_tick(target_tick);
+                        audio.flp_player.pause();
+                    }
+                } else {
+                    audio.flp_player.load(Arc::clone(loaded), mode, target_tick, autoplay);
+                }
+            } else {
+                self.inline_seek_secs = (start_secs > 0.0).then_some(start_secs);
+                self.inline_autoplay = autoplay;
+                let wake_ctx = ctx.clone();
+                let wake = move || wake_ctx.request_repaint();
+                match FlpLoadJob::start(
+                    path,
+                    settings.effective_scanner_search_dirs(),
+                    settings.flp_scanner.auto_discover_fl,
+                    wake,
+                ) {
+                    Ok(job) => self.inline_load_job = Some(job),
+                    Err(err) => self.inline_error = Some(format!("Could not play project: {err}")),
                 }
             }
         }
@@ -416,7 +681,7 @@ impl State {
             return false;
         }
         if self.playing_audio_mode {
-            audio.player.sample() == Some(MANAGER_AUDIO_ID)
+            audio.player.sample() == Some(flp_preview::PROJECT_AUDIO_ID)
                 && audio.player.status() == Status::Playing
         } else {
             self.inline_load_job.is_some() || audio.flp_player.status() == Status::Playing
@@ -425,15 +690,12 @@ impl State {
 
     fn stop_inline_playback(&mut self, audio: &mut player::Audio) {
         self.inline_load_job = None;
+        self.inline_seek_secs = None;
         self.inline_error = None;
-        if self.playing_project.take().is_some() {
-            if self.playing_audio_mode {
-                if audio.player.sample() == Some(MANAGER_AUDIO_ID) {
-                    audio.player.stop();
-                }
-            } else {
-                audio.flp_player.stop();
-            }
+        self.playing_project = None;
+        audio.flp_player.stop();
+        if audio.player.sample() == Some(flp_preview::PROJECT_AUDIO_ID) {
+            audio.player.stop();
         }
     }
 }
@@ -521,12 +783,15 @@ fn add_custom_tag(settings: &mut FlpManagerSettings, raw: &str) -> Option<String
     Some(name)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_inline_play(
     state: &mut State,
     index: usize,
     cx: &mut PageContext<'_>,
     ctx: &Context,
     force_mode: Option<bool>, // Some(true) = force audio, Some(false) = force MIDI, None = smart
+    start_secs: f64,
+    autoplay: bool,
 ) {
     let Some(project) = state.projects().get(index).cloned() else { return };
     if !is_there(state, cx, index, &project.path) {
@@ -545,46 +810,17 @@ fn start_inline_play(
         }
     };
 
-    if want_audio
-        && let Some(ref ap) = audio_path
-    {
-        state.inline_load_job = None;
-        state.inline_error = None;
-        cx.audio.flp_player.stop();
-        cx.audio.player.play(MANAGER_AUDIO_ID, ap, 0.0);
-        state.playing_project = Some(project.path);
-        state.playing_audio_mode = true;
-        state.playing_audio_duration = crate::core::audio_file::probe(ap)
-            .ok()
-            .and_then(|info| info.duration_ms.map(|ms| ms as f64 / 1000.0))
-            .or(project.midi_duration_secs);
-    } else if can_midi {
-        if cx.audio.player.sample() == Some(MANAGER_AUDIO_ID) {
-            cx.audio.player.stop();
-        }
-        state.inline_error = None;
-        state.playing_project = Some(project.path.clone());
-        state.playing_audio_mode = false;
-        state.playing_audio_duration = None;
-        if let Some(ref loaded) = state.inline_loaded
-            && key(&loaded.project.path) == key(&project.path)
-        {
-            let mode = loaded.default_mode;
-            cx.audio.flp_player.load(Arc::clone(loaded), mode, 0, true);
-        } else {
-            let wake_ctx = ctx.clone();
-            let wake = move || wake_ctx.request_repaint();
-            match FlpLoadJob::start(
-                project.path,
-                cx.settings.effective_scanner_search_dirs(),
-                cx.settings.flp_scanner.auto_discover_fl,
-                wake,
-            ) {
-                Ok(job) => state.inline_load_job = Some(job),
-                Err(err) => state.inline_error = Some(format!("Could not play project: {err}")),
-            }
-        }
-    }
+    state.start_play_path(
+        index,
+        project.path,
+        audio_path,
+        want_audio,
+        cx.audio,
+        cx.settings,
+        ctx,
+        start_secs,
+        autoplay,
+    );
 }
 
 pub fn show(
@@ -624,7 +860,7 @@ pub fn show(
     flp_preview::window(preview, state, ui.ctx(), cx);
     if preview.wants_step() {
         let playlist = state.playlist.clone().unwrap_or_else(|| preview.playlist());
-        preview.step(&playlist, cx.settings, ui.ctx());
+        preview.step(&playlist, state, cx.audio, cx.settings, ui.ctx());
     }
 }
 
@@ -664,18 +900,6 @@ fn page(
                 controls(state, ui, cx);
             });
         });
-
-    if state.playing_project.is_some() {
-        Panel::bottom("flp_manager_mini_player")
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(Frame::new().outer_margin(Margin { top: glass::GAP, ..Margin::ZERO }))
-            .show(ui, |ui| {
-                glass::show(ui, palette, Margin::symmetric(14, 8), |ui| {
-                    mini_playbar(state, ui, cx);
-                });
-            });
-    }
 
     if state.view == View::Projects && state.projects().is_empty() {
         glass::main_sheet(ui, palette, Margin::ZERO, |ui| nothing_here(state, ui, cx));
@@ -731,6 +955,29 @@ fn page(
     });
 }
 
+/// Persistent Tahoe Liquid Glass project playbar shown across every page while a project
+/// is active and the full Preview modal is closed.
+pub fn show_global_playbar(
+    state: &mut State,
+    preview_open: bool,
+    ui: &mut Ui,
+    cx: &mut PageContext<'_>,
+) {
+    if preview_open || state.playing_project.is_none() {
+        return;
+    }
+    let palette = cx.palette;
+    Panel::bottom("global_project_playbar")
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(Frame::new().outer_margin(Margin { left: 12, right: 14, bottom: 8, top: 0 }))
+        .show(ui, |ui| {
+            glass::show(ui, palette, Margin::symmetric(14, 8), |ui| {
+                mini_playbar(state, ui, cx);
+            });
+        });
+}
+
 fn fmt_mmss(secs: f64) -> String {
     let total = secs.max(0.0).round() as u64;
     format!("{}:{:02}", total / 60, total % 60)
@@ -748,7 +995,7 @@ fn mini_playbar(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     let loading = state.inline_load_job.is_some();
 
     let (cur_secs, tot_secs) = if state.playing_audio_mode {
-        let cur = if cx.audio.player.sample() == Some(MANAGER_AUDIO_ID) {
+        let cur = if cx.audio.player.sample() == Some(flp_preview::PROJECT_AUDIO_ID) {
             cx.audio.player.position()
         } else {
             0.0
@@ -779,6 +1026,7 @@ fn mini_playbar(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             ui.spacing_mut().item_spacing.x = 8.0;
             let sym = if is_playing { SfSymbol::PauseFill } else { SfSymbol::PlayFill };
             if theme::draw_glass_icon_circle(ui, sym, "Toggle playback", 28.0, true, true, palette)
+                .on_hover_text("Play / Pause (Space)")
                 .clicked()
             {
                 toggle_play = true;
@@ -792,16 +1040,17 @@ fn mini_playbar(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                 false,
                 palette,
             )
-            .on_hover_text("Stop")
+            .on_hover_text("Stop (Shift+Space)")
             .clicked()
             {
                 stop_now = true;
             }
 
+            let compact_bar = ui.available_width() < 560.0;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let mut vol = cx.audio.volume();
-                let show_pct = ui.available_width() >= 420.0;
+                let show_pct = !compact_bar;
                 let vol_w = if show_pct { 132.0 } else { 96.0 };
                 let vr = theme::draw_tahoe_volume_pill(
                     ui,
@@ -819,11 +1068,27 @@ fn mini_playbar(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                         cx.settings.audio.volume = vol;
                     }
                 }
-                if can_midi
-                    && capsule(ui, palette, Some(SfSymbol::ArrowUpRightSquare), "Open Preview", false)
+                if can_midi {
+                    let clicked = if compact_bar {
+                        theme::draw_glass_icon_circle(
+                            ui,
+                            SfSymbol::ArrowUpRightSquare,
+                            "Open Preview",
+                            26.0,
+                            false,
+                            false,
+                            palette,
+                        )
+                        .on_hover_text("Open Preview")
                         .clicked()
-                {
-                    open_full = true;
+                    } else {
+                        capsule(ui, palette, Some(SfSymbol::ArrowUpRightSquare), "Preview", false)
+                            .on_hover_text("Open Preview")
+                            .clicked()
+                    };
+                    if clicked {
+                        open_full = true;
+                    }
                 }
                 if can_midi && has_audio {
                     let active = usize::from(state.playing_audio_mode);
@@ -832,7 +1097,7 @@ fn mini_playbar(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                         Id::unique("flp_mgr_mini_src"),
                         &["MIDI", "Audio"],
                         active,
-                        148.0,
+                        108.0,
                         26.0,
                         palette,
                     ) {
@@ -889,7 +1154,7 @@ fn mini_playbar(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
 
     if let Some(frac) = seek_frac {
         if state.playing_audio_mode {
-            if cx.audio.player.sample() == Some(MANAGER_AUDIO_ID) {
+            if cx.audio.player.sample() == Some(flp_preview::PROJECT_AUDIO_ID) {
                 cx.audio.player.seek(tot_secs * frac);
             }
         } else {
@@ -902,29 +1167,20 @@ fn mini_playbar(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     if stop_now {
         state.stop_inline_playback(cx.audio);
     } else if open_full {
-        state.stop_inline_playback(cx.audio);
         cx.actions.push(Action::PreviewFlp(cur_path));
     } else if let Some(audio_mode) = switch_to_audio
+        && audio_mode != state.playing_audio_mode
         && let Some(i) = idx
     {
-        start_inline_play(state, i, cx, ui.ctx(), Some(audio_mode));
+        start_inline_play(state, i, cx, ui.ctx(), Some(audio_mode), cur_secs, is_playing);
     } else if toggle_play {
-        if state.playing_audio_mode {
-            if cx.audio.player.sample() == Some(MANAGER_AUDIO_ID) {
-                cx.audio.player.set_paused(is_playing);
-            } else if let Some(i) = idx {
-                start_inline_play(state, i, cx, ui.ctx(), Some(true));
-            }
-        } else {
-            cx.audio.flp_player.toggle_play();
-        }
+        state.set_active_playing(!is_playing, cx.audio, cx.settings, ui.ctx());
     }
 }
 
-/// Opens the preview of an FL Studio project.
+/// Opens the preview of an FL Studio project without interrupting ongoing playback.
 fn play(state: &mut State, cx: &mut PageContext<'_>, index: usize, path: &Path) {
     if is_flp(path) && is_there(state, cx, index, path) {
-        state.stop_inline_playback(cx.audio);
         cx.actions.push(Action::PreviewFlp(path.to_path_buf()));
     }
 }
@@ -1662,7 +1918,7 @@ fn rows(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, range: Range<u
                 cx.audio.flp_player.pause();
             }
         } else {
-            start_inline_play(state, index, cx, ui.ctx(), None);
+            start_inline_play(state, index, cx, ui.ctx(), None, 0.0, true);
         }
     }
     if let Some(path) = drag_launch {
@@ -1822,12 +2078,12 @@ fn exported_audio_section(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             if capsule(ui, palette, Some(SfSymbol::PlayFill), "Play Audio", false).clicked() {
-                start_inline_play(state, index, cx, ui.ctx(), Some(true));
+                start_inline_play(state, index, cx, ui.ctx(), Some(true), 0.0, true);
             }
             if is_flp(&project.path)
                 && capsule(ui, palette, Some(SfSymbol::MusicNote), "Play MIDI", false).clicked()
             {
-                start_inline_play(state, index, cx, ui.ctx(), Some(false));
+                start_inline_play(state, index, cx, ui.ctx(), Some(false), 0.0, true);
             }
             if ui.button("Replace…").clicked() {
                 cx.actions.push(Action::ChooseProjectAudio(project.path.clone()));

@@ -115,6 +115,7 @@ pub struct RumbleApp {
     system_output: bool,
     /// Native Win32 HWND for frameless rounded corners & behind-window Liquid Glass.
     native_hwnd: Option<isize>,
+    smtc: crate::utils::smtc::SmtcController,
     applied_glass: Option<(bool, bool, u8)>,
     base_wallpaper: Option<Arc<win_glass::DecodedWallpaper>>,
     wallpaper_rx: Option<Receiver<Arc<win_glass::DecodedWallpaper>>>,
@@ -250,6 +251,7 @@ impl RumbleApp {
             copied: None,
             pasted: None,
             native_hwnd: None,
+            smtc: crate::utils::smtc::SmtcController::new(),
             applied_glass: None,
             base_wallpaper: None,
             wallpaper_rx: None,
@@ -294,11 +296,43 @@ impl RumbleApp {
     }
 
     pub fn preview_flp(&mut self, path: PathBuf, ctx: &Context) {
-        let (audio, prefer_audio) = self.pages.flp_manager.audio_for(&path);
-        self.pages
-            .flp_preview
-            .open_file_with_audio(path, audio, prefer_audio, &self.settings, ctx, true);
+        let (audio, default_prefer) = self.pages.flp_manager.audio_for(&path);
+        let matches_playing = self
+            .pages
+            .flp_manager
+            .playing_project()
+            .is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy()));
+        let existing_loaded = matches_playing
+            .then(|| self.pages.flp_manager.loaded_for(&path))
+            .flatten();
+        let prefer_audio = if matches_playing && self.pages.flp_manager.playing_audio_mode() {
+            true
+        } else {
+            default_prefer
+        };
+        self.pages.flp_preview.open_file_preserving(
+            path.clone(),
+            audio,
+            prefer_audio,
+            existing_loaded,
+            &mut self.audio,
+            &self.settings,
+            ctx,
+            true,
+        );
+        self.sync_preview_to_manager();
         self.navigate(Module::FlpManager);
+    }
+
+    fn sync_preview_to_manager(&mut self) {
+        if let Some(p) = self.pages.flp_preview.selected_path().map(Path::to_path_buf) {
+            let is_audio = self.pages.flp_preview.is_audio_mode();
+            let loaded = self.pages.flp_preview.loaded_project().cloned();
+            let audio_path = self.pages.flp_preview.effective_audio_path();
+            self.pages
+                .flp_manager
+                .sync_from_preview(p, is_audio, loaded, audio_path.as_deref());
+        }
     }
 
     pub fn flp_manager(&self) -> &ui::flp_manager::State {
@@ -327,6 +361,10 @@ impl RumbleApp {
 
     pub fn audio(&self) -> &Audio {
         &self.audio
+    }
+
+    pub fn audio_mut(&mut self) -> &mut Audio {
+        &mut self.audio
     }
 
     pub fn clipboard(&mut self) -> &mut Clipboard {
@@ -442,6 +480,10 @@ impl RumbleApp {
             }
             if let Some(hwnd) = self.native_hwnd {
                 win_glass::enforce_frameless_window(hwnd);
+                if self.system_output {
+                    let wake = ctx.clone();
+                    self.smtc.init(hwnd, move |_| wake.request_repaint());
+                }
             }
         }
         let _ = frame;
@@ -553,6 +595,28 @@ impl RumbleApp {
         }
         if ui::has_preview(self.current) && shortcuts::pressed(ctx, Command::Preview) {
             self.pages.toggle_preview(&mut self.settings.preview.open);
+        }
+        if !self.pages.flp_preview.is_preview_open()
+            && self.pages.flp_manager.has_active_playback()
+        {
+            let kit_page = matches!(
+                self.current,
+                Module::Library | Module::AudioPreview | Module::FolderBuilder
+            ) && self.library.is_some();
+            let yield_to_kit =
+                kit_page && !self.pages.flp_manager.is_actively_playing(&self.audio);
+            if !yield_to_kit {
+                if shortcuts::pressed(ctx, Command::PlayPause) {
+                    self.pages.flp_manager.toggle_active_playback(
+                        &mut self.audio,
+                        &self.settings,
+                        ctx,
+                    );
+                }
+                if shortcuts::pressed(ctx, Command::Stop) {
+                    self.pages.flp_manager.stop_active_playback(&mut self.audio);
+                }
+            }
         }
         if shortcuts::pressed(ctx, Command::Sidebar) {
             self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
@@ -1798,9 +1862,76 @@ impl RumbleApp {
             bank.save(&data_dir.join("fallback-samples.toml"));
         }
         self.pages.flp_preview.poll(&mut self.audio);
+        if self.pages.flp_preview.take_sync_dirty() {
+            self.sync_preview_to_manager();
+        }
         self.pages.flp_organizer.poll();
         self.pages.flp_manager.poll();
         self.pages.flp_manager.poll_playback(&mut self.audio);
+
+        for cmd in self.smtc.drain_commands() {
+            use crate::utils::smtc::SmtcCommand;
+            match cmd {
+                SmtcCommand::Play => {
+                    if self.pages.flp_preview.is_preview_open() {
+                        self.pages.flp_preview.set_active_playing(true, &mut self.audio);
+                    } else {
+                        self.pages.flp_manager.set_active_playing(
+                            true,
+                            &mut self.audio,
+                            &self.settings,
+                            ctx,
+                        );
+                    }
+                }
+                SmtcCommand::Pause => {
+                    if self.pages.flp_preview.is_preview_open() {
+                        self.pages.flp_preview.set_active_playing(false, &mut self.audio);
+                    } else {
+                        self.pages.flp_manager.set_active_playing(
+                            false,
+                            &mut self.audio,
+                            &self.settings,
+                            ctx,
+                        );
+                    }
+                }
+                SmtcCommand::Stop => {
+                    self.pages.flp_manager.stop_active_playback(&mut self.audio);
+                }
+                SmtcCommand::Next => {
+                    if self.pages.flp_preview.is_preview_open() {
+                        self.pages.flp_preview.request_step(1);
+                    } else {
+                        self.pages.flp_manager.step_active_playback(
+                            1,
+                            &mut self.audio,
+                            &self.settings,
+                            ctx,
+                        );
+                    }
+                }
+                SmtcCommand::Previous => {
+                    if self.pages.flp_preview.is_preview_open() {
+                        self.pages.flp_preview.request_step(-1);
+                    } else {
+                        self.pages.flp_manager.step_active_playback(
+                            -1,
+                            &mut self.audio,
+                            &self.settings,
+                            ctx,
+                        );
+                    }
+                }
+            }
+        }
+        if let Some((path, title, artist, album)) = self.pages.flp_manager.active_media_meta() {
+            let playing = self.pages.flp_manager.is_actively_playing(&self.audio);
+            self.smtc.update_metadata(Some(&path), &title, &artist, &album);
+            self.smtc.update_playback_status(playing, true);
+        } else {
+            self.smtc.update_playback_status(false, false);
+        }
         if let Some(check) = &self.missing_check {
             match check.try_recv() {
                 Ok(missing) => {
@@ -2170,6 +2301,36 @@ impl RumbleApp {
 
         let mut pasted = self.pasted.take();
         let pasting = pasted.is_some();
+        if !self.pages.flp_preview.is_preview_open()
+            && self.pages.flp_manager.has_active_playback()
+        {
+            let mut bar_cx = PageContext {
+                palette,
+                paths: &self.paths,
+                font: &self.font,
+                settings: &mut self.settings,
+                library: self.library.as_mut(),
+                busy: self.import.is_some()
+                    || self.rename.is_some()
+                    || self.export.is_some()
+                    || self.kit.is_some()
+                    || self.backup.is_some(),
+                live_sync,
+                templates: &self.templates,
+                folder_templates: &self.folder_templates,
+                nfo_templates: &self.nfo_templates,
+                kit_templates: &self.kit_templates,
+                audio: &mut self.audio,
+                actions: &mut actions,
+                pasted: &mut pasted,
+            };
+            ui::flp_manager::show_global_playbar(
+                &mut self.pages.flp_manager,
+                false,
+                ui,
+                &mut bar_cx,
+            );
+        }
         // A new page rises into place. Its height stays the same.
         let arrived = motion::page(&ctx, self.current);
         let below = ((1.0 - arrived) * 16.0).round() as i8;

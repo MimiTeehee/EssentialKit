@@ -674,7 +674,10 @@ fn both_views_and_the_window_fit_into_small_windows() {
                     // Fields and menus are inside their row.
                     let inside = rect.contains_rect(*place) || place.contains_rect(*rect);
                     let both = rect.shrink(1.0).intersect(place.shrink(1.0));
-                    assert!(inside || !both.is_positive(), "{what} at {size:?}: {name}, {other}");
+                    assert!(
+                        inside || !both.is_positive(),
+                        "{what} at {size:?}: {name} {rect}, {other} {place}"
+                    );
                 }
             }
         };
@@ -690,6 +693,32 @@ fn both_views_and_the_window_fit_into_small_windows() {
         assert_eq!(project(&harness, long).phase, Phase::Mixing);
         click(&mut harness, "Close");
         harness.get_by_role_and_label(Role::ComboBox, &format!("Phase of {long}: Mixing"));
+        // Verify the persistent global playbar buttons fit cleanly inside the window without overlapping each other.
+        let playbar_top = harness
+            .get_by_role_and_label(Role::Button, "Toggle playback")
+            .rect()
+            .top()
+            - 10.0;
+        let bar_controls: Vec<(String, Rect)> =
+            ["Toggle playback", "Stop playback", "Preview", "Open Preview"]
+                .into_iter()
+                .filter_map(|lbl| {
+                    harness
+                        .query_all_by_role_and_label(Role::Button, lbl)
+                        .find(|n| n.rect().top() >= playbar_top)
+                        .map(|n| (lbl.to_owned(), n.rect()))
+                })
+                .collect();
+        assert!(bar_controls.len() >= 3, "expected global playbar controls at {size:?}");
+        for (at, (name, rect)) in bar_controls.iter().enumerate() {
+            assert!(rect.right() <= size[0] - 12.0, "playbar at {size:?}: {name} {rect}");
+            for (other, place) in &bar_controls[at + 1..] {
+                let both = rect.shrink(1.0).intersect(place.shrink(1.0));
+                assert!(!both.is_positive(), "playbar at {size:?}: {name} {rect}, {other} {place}");
+            }
+        }
+        // Stop playback before checking scrolled Inspector controls below the fold.
+        click(&mut harness, "Stop playback");
 
         // One click shows the project, instead of the list if there is no room for both.
         let row = on_row(&harness, "Amber");
@@ -708,6 +737,9 @@ fn both_views_and_the_window_fit_into_small_windows() {
         assert!(button(&harness, "Amber").rect().is_positive());
         if is_narrow {
             click(&mut harness, "Notes on the selected project");
+            if harness.query_by_role_and_label(Role::Button, "Stop playback").is_some() {
+                click(&mut harness, "Stop playback");
+            }
             check(&harness, "a project of a folder");
             click(&mut harness, "Mastering");
             assert_eq!(project(&harness, long).phase, Phase::Mastering);
@@ -715,4 +747,77 @@ fn both_views_and_the_window_fit_into_small_windows() {
         }
         button(&harness, "Amber");
     }
+}
+
+#[test]
+fn persistent_playback_position_preserving_switch_and_no_stale_audio() {
+    let root = tempfile::tempdir().unwrap();
+    let app_data = root.path().join("app");
+    let beats_dir = root.path().join("beats");
+    fs::create_dir_all(&beats_dir).unwrap();
+
+    let wav_fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tone.wav");
+    let with_audio_flp = beats_dir.join("WithAudio.flp");
+    let no_audio_flp = beats_dir.join("NoAudio.flp");
+    fs::write(&with_audio_flp, make_rich_flp("")).unwrap();
+    fs::write(&no_audio_flp, make_rich_flp("")).unwrap();
+    fs::copy(&wav_fixture, beats_dir.join("WithAudio.wav")).unwrap();
+
+    let mut harness = launch(&app_data);
+    harness.run_steps(3);
+    let ctx = harness.ctx.clone();
+
+    // Open project with sibling bounce -> starts playing MIDI.
+    harness.state_mut().preview_flp(with_audio_flp.clone(), &ctx);
+    harness.run_steps(2);
+    wait_until(&mut harness, |app| app.audio().flp_player.prepared().is_some());
+    assert_eq!(harness.state().audio().flp_player.status(), Status::Playing);
+
+    // Seek MIDI forward to ~1 second, then switch to Audio -> Audio should NOT reset to 0.
+    let mid_tick = harness.state().audio().flp_player.total_ticks() / 2;
+    let mid_secs = {
+        let p = harness.state().flp_preview().loaded_project().unwrap();
+        f64::from(mid_tick) / p.project.ticks_per_second().max(1.0)
+    };
+    harness.state_mut().audio_mut().flp_player.seek_tick(mid_tick);
+    harness.run_steps(2);
+    harness.get_by_role_and_label(Role::Button, "Audio").click();
+    harness.run_steps(4);
+    assert!(harness.state().flp_preview().is_audio_mode());
+    assert!(harness.state().audio().player.status() == Status::Playing);
+    assert!(harness.state().audio().player.position() >= (mid_secs - 0.5).max(0.0));
+
+    // Close Preview -> playback MUST keep going, global playbar stays visible on other pages.
+    harness.get_by_role_and_label(Role::Button, "Close").click();
+    harness.run_steps(3);
+    assert!(!harness.state().flp_preview().is_preview_open());
+    assert_eq!(harness.state().audio().player.status(), Status::Playing);
+    harness.state_mut().navigate(Module::Dashboard);
+    harness.run_steps(3);
+    harness.get_by_role_and_label(Role::Button, "Toggle playback");
+
+    // Space outside Preview pauses and resumes playback.
+    harness.key_press(Key::Space);
+    harness.run_steps(3);
+    assert_eq!(harness.state().audio().player.status(), Status::Paused);
+    harness.key_press(Key::Space);
+    harness.run_steps(3);
+    assert_eq!(harness.state().audio().player.status(), Status::Playing);
+
+    // Re-opening Preview for the SAME project keeps playing Audio without restarting.
+    harness.state_mut().preview_flp(with_audio_flp, &ctx);
+    harness.run_steps(3);
+    assert!(harness.state().flp_preview().is_preview_open());
+    assert!(harness.state().flp_preview().is_audio_mode());
+    assert_eq!(harness.state().audio().player.status(), Status::Playing);
+
+    // Switch to a project with NO audio export -> stops old Audio and plays the new FLP!
+    harness.state_mut().preview_flp(no_audio_flp, &ctx);
+    harness.run_steps(2);
+    wait_until(&mut harness, |app| {
+        app.flp_preview().loaded_project().is_some_and(|p| p.project.name() == "NoAudio")
+    });
+    assert!(!harness.state().flp_preview().is_audio_mode());
+    assert_eq!(harness.state().audio().player.status(), Status::Stopped);
+    assert_eq!(harness.state().audio().flp_player.status(), Status::Playing);
 }

@@ -37,7 +37,7 @@ use crate::{
     utils::filesystem::{self, safe_component},
 };
 
-const BOUNCE_PREVIEW_ID: i64 = -2_000_000;
+pub const PROJECT_AUDIO_ID: i64 = -2_000_000;
 const CHANNEL_AUDITION_BASE_ID: i64 = -2_100_000;
 const SEARCH: &str = "flp_preview_search";
 const DRAG_THRESHOLD_PX: f32 = 6.0;
@@ -129,6 +129,13 @@ pub struct State {
     source_tab: AudioSourceTab,
     external_audio: Option<PathBuf>,
     prefer_audio_bounce: bool,
+    /// When opening Preview while inline Audio is already playing, keep Audio untouched
+    /// when the background MIDI `FlpLoadJob` completes.
+    preserve_active_audio: bool,
+    /// Optional seek target (in seconds) applied when a pending `FlpLoadJob` completes.
+    pending_seek_secs: Option<f64>,
+    /// Signals `App::poll_background` to mirror Preview's active project/mode into the global playbar.
+    sync_dirty: bool,
     muted: bool,
     /// The window shows the notes on the project instead of its channels.
     show_notes: bool,
@@ -173,6 +180,9 @@ impl Default for State {
             source_tab: AudioSourceTab::MidiSynth,
             external_audio: None,
             prefer_audio_bounce: false,
+            preserve_active_audio: false,
+            pending_seek_secs: None,
+            sync_dirty: false,
             muted: false,
             show_notes: false,
             was_typing: false,
@@ -188,24 +198,30 @@ impl State {
     pub fn open_file(
         &mut self,
         path: PathBuf,
+        audio_engine: &mut player::Audio,
         settings: &Settings,
         ctx: &Context,
         autoplay: bool,
     ) {
-        self.open_file_with_audio(path, None, false, settings, ctx, autoplay);
+        self.open_file_preserving(path, None, false, None, audio_engine, settings, ctx, autoplay);
     }
 
-    /// Opens an FL Studio project in the preview window, optionally linking an external
-    /// finished audio export (WAV/MP3/FLAC) and preferring audio playback by default.
-    pub fn open_file_with_audio(
+    /// Opens an FL Studio project in the preview window, reusing any already-loaded
+    /// project and preserving active MIDI or Audio playback position when opening the
+    /// project that is already playing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_file_preserving(
         &mut self,
         path: PathBuf,
         audio: Option<PathBuf>,
         prefer_audio: bool,
+        existing_loaded: Option<Arc<PreparedFlp>>,
+        audio_engine: &mut player::Audio,
         settings: &Settings,
         ctx: &Context,
         autoplay: bool,
     ) {
+        let wanted = flp_manager::key(&path);
         self.external_audio = audio.filter(|p| p.is_file());
         self.prefer_audio_bounce = prefer_audio;
         if !self.pinned_files.iter().any(|p| p == &path) {
@@ -222,8 +238,94 @@ impl State {
             self.current_dir = Some(parent.to_path_buf());
             self.cached_dir_path = None;
         }
+
+        let same_as_loaded = self.loaded.as_ref().is_some_and(|p| flp_manager::key(&p.project.path) == wanted);
+        let matching_loaded = if same_as_loaded {
+            self.loaded.clone()
+        } else {
+            existing_loaded.filter(|p| flp_manager::key(&p.project.path) == wanted)
+        };
+        let same_selected = self.selected_path.as_deref().is_some_and(|p| flp_manager::key(p) == wanted);
+        let already_audio_active = audio_engine.player.sample() == Some(PROJECT_AUDIO_ID)
+            && audio_engine.player.status() != Status::Stopped
+            && (same_selected || matching_loaded.is_some());
+        let already_midi_active = audio_engine
+            .flp_player
+            .prepared()
+            .is_some_and(|p| flp_manager::key(&p.project.path) == wanted)
+            && audio_engine.flp_player.status() != Status::Stopped;
+
         self.preview_open = true;
-        self.select_and_load(path, settings, ctx, autoplay);
+        self.selected_path = Some(path.clone());
+        self.opened = Some(path.clone());
+        self.load_error = None;
+        self.sync_dirty = true;
+
+        // Case 1: Same project already has PreparedFlp in memory.
+        if let Some(prepared) = matching_loaded {
+            self.load_job = None;
+            self.preserve_active_audio = false;
+            self.pending_seek_secs = None;
+            self.loaded = Some(prepared.clone());
+            if already_audio_active && self.effective_audio().is_some() {
+                self.source_tab = AudioSourceTab::AudioBounce;
+                if autoplay && audio_engine.player.status() == Status::Paused {
+                    audio_engine.player.set_paused(false);
+                }
+                return;
+            }
+            if already_midi_active {
+                self.source_tab = AudioSourceTab::MidiSynth;
+                if autoplay && audio_engine.flp_player.status() == Status::Paused {
+                    audio_engine.flp_player.play();
+                }
+                return;
+            }
+            let mode = prepared.default_mode;
+            let bounce = self.effective_audio().map(Path::to_path_buf);
+            if prefer_audio
+                && let Some(ref b) = bounce
+            {
+                self.source_tab = AudioSourceTab::AudioBounce;
+                audio_engine.flp_player.load(prepared, mode, 0, false);
+                if autoplay {
+                    audio_engine.player.play(PROJECT_AUDIO_ID, b, 0.0);
+                }
+            } else {
+                self.source_tab = AudioSourceTab::MidiSynth;
+                if autoplay && audio_engine.player.sample() == Some(PROJECT_AUDIO_ID) {
+                    audio_engine.player.stop();
+                }
+                audio_engine.flp_player.load(prepared, mode, 0, autoplay);
+            }
+            return;
+        }
+
+        // Case 2: Same project is currently playing inline Audio, load MIDI silently in background.
+        if already_audio_active && self.effective_audio().is_some() {
+            self.source_tab = AudioSourceTab::AudioBounce;
+            self.preserve_active_audio = true;
+            self.pending_autoplay = false;
+            self.pending_seek_secs = None;
+            self.start_load_job(path, settings, ctx);
+            return;
+        }
+
+        // Case 3: Different project (or stopped without cached PreparedFlp) — stop stale audio/MIDI first.
+        audio_engine.flp_player.stop();
+        if audio_engine.player.sample() == Some(PROJECT_AUDIO_ID) {
+            audio_engine.player.stop();
+        }
+        self.loaded = None;
+        self.preserve_active_audio = false;
+        self.pending_seek_secs = None;
+        self.pending_autoplay = autoplay;
+        self.source_tab = if prefer_audio && self.external_audio.is_some() {
+            AudioSourceTab::AudioBounce
+        } else {
+            AudioSourceTab::MidiSynth
+        };
+        self.start_load_job(path, settings, ctx);
     }
 
     fn effective_audio(&self) -> Option<&Path> {
@@ -233,16 +335,63 @@ impl State {
             .or_else(|| self.loaded.as_ref().and_then(|p| p.sibling_bounce.as_deref()))
     }
 
+    pub fn effective_audio_path(&self) -> Option<PathBuf> {
+        self.effective_audio().map(Path::to_path_buf)
+    }
+
+    pub fn selected_path(&self) -> Option<&Path> {
+        self.selected_path.as_deref()
+    }
+
+    pub fn is_audio_mode(&self) -> bool {
+        self.source_tab == AudioSourceTab::AudioBounce && self.effective_audio().is_some()
+    }
+
+    pub fn take_sync_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.sync_dirty)
+    }
+
+    pub fn request_step(&mut self, delta: isize) {
+        self.step = delta;
+    }
+
+    pub fn set_active_playing(&mut self, play: bool, audio: &mut player::Audio) {
+        if self.is_audio_mode() {
+            if let Some(bounce) = self.effective_audio().map(Path::to_path_buf) {
+                if play {
+                    audio.flp_player.pause();
+                    if audio.player.sample() == Some(PROJECT_AUDIO_ID)
+                        && audio.player.status() == Status::Paused
+                    {
+                        audio.player.set_paused(false);
+                    } else if audio.player.sample() != Some(PROJECT_AUDIO_ID)
+                        || audio.player.status() == Status::Stopped
+                    {
+                        audio.player.play(PROJECT_AUDIO_ID, &bounce, 0.0);
+                    }
+                } else if audio.player.sample() == Some(PROJECT_AUDIO_ID) {
+                    audio.player.set_paused(true);
+                }
+            }
+        } else if play {
+            if audio.player.sample() == Some(PROJECT_AUDIO_ID) {
+                audio.player.stop();
+            }
+            audio.flp_player.play();
+        } else {
+            audio.flp_player.pause();
+        }
+    }
+
     /// The project that was opened since the last call, for the Manager to select.
     pub fn take_opened(&mut self) -> Option<PathBuf> {
         self.opened.take()
     }
 
-    pub fn close_preview(&mut self, audio: &mut player::Audio) {
+    /// Closes the floating Preview modal without interrupting ongoing playback.
+    pub fn close_preview(&mut self) {
         self.preview_open = false;
-        self.load_job = None;
-        audio.flp_player.stop();
-        audio.player.stop();
+        self.sync_dirty = true;
     }
 
     pub fn is_preview_open(&self) -> bool {
@@ -448,7 +597,14 @@ impl State {
         self.step != 0
     }
 
-    pub fn step(&mut self, playlist: &[PathBuf], settings: &Settings, ctx: &Context) {
+    pub fn step(
+        &mut self,
+        playlist: &[PathBuf],
+        manager: &flp_manager::State,
+        audio: &mut player::Audio,
+        settings: &Settings,
+        ctx: &Context,
+    ) {
         let delta = std::mem::take(&mut self.step);
         if playlist.is_empty() {
             return;
@@ -460,22 +616,18 @@ impl State {
             Some(pos) => ((pos as isize + delta).rem_euclid(playlist.len() as isize)) as usize,
             None => 0,
         };
-        self.select_and_load(playlist[next_pos].clone(), settings, ctx, true);
+        let next_path = playlist[next_pos].clone();
+        let (next_audio, next_prefer) = manager.audio_for(&next_path);
+        // Always stop the previous project before switching tracks.
+        audio.flp_player.stop();
+        if audio.player.sample() == Some(PROJECT_AUDIO_ID) {
+            audio.player.stop();
+        }
+        self.open_file_preserving(next_path, next_audio, next_prefer, None, audio, settings, ctx, true);
     }
 
-    fn select_and_load(
-        &mut self,
-        path: PathBuf,
-        settings: &Settings,
-        ctx: &Context,
-        autoplay: bool,
-    ) {
+    fn start_load_job(&mut self, path: PathBuf, settings: &Settings, ctx: &Context) {
         let cfg = &settings.flp_scanner;
-        self.selected_path = Some(path.clone());
-        self.opened = Some(path.clone());
-        self.load_error = None;
-        self.pending_autoplay = autoplay;
-        self.source_tab = AudioSourceTab::MidiSynth;
         let wake = {
             let ctx = ctx.clone();
             move || ctx.request_repaint()
@@ -513,28 +665,54 @@ impl State {
                         .filter(|p| p.is_file())
                         .or(prepared.sibling_bounce.as_deref())
                         .map(Path::to_path_buf);
-                    if self.prefer_audio_bounce
+                    let audio_still_active = audio.player.sample() == Some(PROJECT_AUDIO_ID)
+                        && audio.player.status() != Status::Stopped;
+
+                    if self.preserve_active_audio && audio_still_active {
+                        self.source_tab = AudioSourceTab::AudioBounce;
+                        audio.flp_player.load(Arc::clone(&prepared), mode, 0, false);
+                    } else if self.prefer_audio_bounce
                         && let Some(ref b) = bounce
                     {
                         self.source_tab = AudioSourceTab::AudioBounce;
                         audio.flp_player.load(Arc::clone(&prepared), mode, 0, false);
                         if self.pending_autoplay {
-                            audio.player.play(BOUNCE_PREVIEW_ID, b, 0.0);
+                            let start = self.pending_seek_secs.take().unwrap_or(0.0);
+                            audio.player.play(PROJECT_AUDIO_ID, b, start);
                         }
                     } else {
                         self.source_tab = AudioSourceTab::MidiSynth;
-                        if self.pending_autoplay {
+                        if audio.player.sample() == Some(PROJECT_AUDIO_ID) {
                             audio.player.stop();
                         }
-                        audio.flp_player.load(Arc::clone(&prepared), mode, 0, self.pending_autoplay);
+                        let start_tick = self.pending_seek_secs.take().map_or(0, |secs| {
+                            let tps = prepared.project.ticks_per_second().max(1.0);
+                            let total = prepared.length_ticks(mode).max(1);
+                            ((secs * tps).round() as u32).min(total.saturating_sub(1))
+                        });
+                        audio.flp_player.load(
+                            Arc::clone(&prepared),
+                            mode,
+                            start_tick,
+                            self.pending_autoplay,
+                        );
                     }
+                    self.preserve_active_audio = false;
+                    self.pending_seek_secs = None;
                     self.loaded = Some(prepared);
                     self.load_error = None;
+                    self.sync_dirty = true;
                 }
                 Err(err) => {
                     audio.flp_player.stop();
+                    if audio.player.sample() == Some(PROJECT_AUDIO_ID) {
+                        audio.player.stop();
+                    }
                     self.loaded = None;
+                    self.preserve_active_audio = false;
+                    self.pending_seek_secs = None;
                     self.load_error = Some(err);
+                    self.sync_dirty = true;
                 }
             }
         }
@@ -693,28 +871,28 @@ fn build_path_segments(dir: &Path) -> Vec<(String, PathBuf)> {
     segs
 }
 
-fn toggle_active_playback(state: &State, audio: &mut player::Audio) {
-    match state.source_tab {
-        AudioSourceTab::MidiSynth => {
+fn toggle_active_playback(state: &mut State, audio: &mut player::Audio) {
+    if state.is_audio_mode()
+        && let Some(bounce) = state.effective_audio().map(Path::to_path_buf)
+    {
+        audio.flp_player.pause();
+        let playing = audio.player.sample() == Some(PROJECT_AUDIO_ID)
+            && audio.player.status() == Status::Playing;
+        if playing {
+            audio.player.set_paused(true);
+        } else if audio.player.sample() == Some(PROJECT_AUDIO_ID)
+            && audio.player.status() == Status::Paused
+        {
+            audio.player.set_paused(false);
+        } else {
+            audio.player.play(PROJECT_AUDIO_ID, &bounce, 0.0);
+        }
+    } else {
+        state.source_tab = AudioSourceTab::MidiSynth;
+        if audio.player.sample() == Some(PROJECT_AUDIO_ID) {
             audio.player.stop();
-            audio.flp_player.toggle_play();
         }
-        AudioSourceTab::AudioBounce => {
-            if let Some(bounce) = state.effective_audio() {
-                audio.flp_player.pause();
-                let playing = audio.player.sample() == Some(BOUNCE_PREVIEW_ID)
-                    && audio.player.status() == Status::Playing;
-                if playing {
-                    audio.player.set_paused(true);
-                } else if audio.player.sample() == Some(BOUNCE_PREVIEW_ID)
-                    && audio.player.status() == Status::Paused
-                {
-                    audio.player.set_paused(false);
-                } else {
-                    audio.player.play(BOUNCE_PREVIEW_ID, bounce, 0.0);
-                }
-            }
-        }
+        audio.flp_player.toggle_play();
     }
 }
 
@@ -1220,8 +1398,7 @@ fn explorer_view(
     } else if let Some(dest) = nav_dir {
         state.navigate_to(dest, true);
     } else if let Some(flp) = open_flp {
-        state.preview_open = true;
-        state.select_and_load(flp, cx.settings, ui.ctx(), true);
+        cx.actions.push(Action::PreviewFlp(flp));
     }
     if let Some(flp) = ctx_open_fl
         && let Err(err) = filesystem::open_default(&flp)
@@ -1550,7 +1727,7 @@ pub fn window(
         return;
     }
     if close_requested || modal_resp.should_close() {
-        state.close_preview(cx.audio);
+        state.close_preview();
     }
 }
 
@@ -1618,23 +1795,23 @@ fn preview_window_contents(
         return;
     };
 
-    // ── 1. SINGLE BREATHABLE HEADER LINE (Title + BPM/Key + Mode + Actions + Close) ──
-    preview_single_line_header(state, &prepared, ui, cx, close_requested);
-    ui.add_space(12.0);
+    // ── 1. TWO-ROW HEADER (Row 1: Title Pill + BPM/Key + File Actions; Row 2: Mode Strip) ──
+    preview_header(state, &prepared, ui, cx, close_requested);
+    ui.add_space(8.0);
 
-    // ── 2. Seekable Arrangement / Piano-Roll Timeline (or Audio Bounce Waveform) ──
+    // ── 2. Seekable Arrangement / Piano-Roll Timeline (or Audio Waveform) ──
     if state.source_tab == AudioSourceTab::AudioBounce
         && let Some(bounce) = state.effective_audio()
     {
-        player::waveform_path(ui, palette, cx.audio, bounce, BOUNCE_PREVIEW_ID, 152.0);
+        player::waveform_path(ui, palette, cx.audio, bounce, PROJECT_AUDIO_ID, 136.0);
     } else {
         arrangement_canvas(&prepared, ui, cx);
     }
-    ui.add_space(12.0);
+    ui.add_space(8.0);
 
     // ── 3. OpenSound 1:1 macOS 26 Tahoe Playbar ──
     opensound_playbar(state, &prepared, ui, cx);
-    ui.add_space(12.0);
+    ui.add_space(8.0);
 
     // ── 4. Clean Channels Section (No `+ Kit`, No Clutter), or the user's notes ──
     ui.horizontal(|ui| {
@@ -1664,11 +1841,11 @@ fn preview_window_contents(
     }
 }
 
-/// Everything above the timeline on ONE single breathable line:
-/// Left: Draggable Title + quiet inline `144 BPM · E maj`
-/// Right: `[Song | Pattern]` (+ Pattern picker) + optional `[MIDI | Audio Bounce]` + optional `Drop`
-///        + `Export MIDI…` + `Reveal` + `Open in FL` + `×` Close.
-fn preview_single_line_header(
+/// Clean two-row preview header so the draggable title pill always has generous breathing room:
+/// Row 1: Draggable Title pill + inline `BPM · Key` on the left; `Export MIDI…`, `Reveal`,
+///        `Open in FL`, and `×` Close on the right.
+/// Row 2: `[Song | Pattern]` (+ Pattern picker) + optional `[MIDI | Audio]` + optional `Drop`.
+fn preview_header(
     state: &mut State,
     prepared: &PreparedFlp,
     ui: &mut Ui,
@@ -1683,26 +1860,17 @@ fn preview_single_line_header(
     let has_drop = prepared.drop_tick > 0 && cur_mode == PreviewMode::Song;
     let has_bounce = state.effective_audio().is_some();
 
+    // Row 1: Title + BPM/Key + File actions
     ui.horizontal(|ui| {
         ui.set_height(30.0);
         ui.spacing_mut().item_spacing.x = 6.0;
 
-        // Compute right-hand control footprint so title truncates cleanly on one line
-        let mut right_est = 28.0 + 102.0 + 28.0 + 122.0 + 24.0; // close + Open in FL + reveal + Song|Pat + gaps
+        let mut right_est = 28.0 + 102.0 + 28.0 + 24.0; // close + Open in FL + reveal + gaps
         if has_midi {
-            right_est += 112.0;
-        }
-        if has_drop {
-            right_est += 68.0;
-        }
-        if is_pattern && !prepared.project.patterns.is_empty() {
             right_est += 116.0;
         }
-        if has_bounce {
-            right_est += 122.0;
-        }
         let meta_est = if prepared.inferred_key.is_some() { 118.0 } else { 66.0 };
-        let max_title_w = (ui.available_width() - right_est - meta_est).clamp(72.0, 240.0);
+        let max_title_w = (ui.available_width() - right_est - meta_est).clamp(140.0, 460.0);
 
         if !ui.input(|i| i.pointer.primary_down()) {
             state.header_drag_arm = None;
@@ -1715,8 +1883,8 @@ fn preview_single_line_header(
             .layout_no_wrap(title_str.clone(), title_font.clone(), palette.text)
             .size()
             .x
-            + 30.0;
-        let pill_w = natural_w.min(max_title_w).max(80.0);
+            + 38.0;
+        let pill_w = natural_w.min(max_title_w).max(110.0);
         let (pill_r, title_resp) = ui.allocate_exact_size(vec2(pill_w, 28.0), Sense::drag());
         let bg = if title_resp.hovered() || title_resp.dragged() {
             palette.hover
@@ -1737,19 +1905,24 @@ fn preview_single_line_header(
             Stroke::new(0.75, rim),
             StrokeKind::Middle,
         );
-        let doc_r = Rect::from_center_size(pos2(pill_r.left() + 14.0, pill_r.center().y), Vec2::splat(13.0));
+        let doc_r =
+            Rect::from_center_size(pos2(pill_r.left() + 14.0, pill_r.center().y), Vec2::splat(13.0));
         theme::draw_sf(ui.painter(), SfSymbol::Document, doc_r, 12.5, palette.muted);
-        let text_clip = Rect::from_min_max(
+        let text_rect = Rect::from_min_max(
             pos2(pill_r.left() + 26.0, pill_r.top()),
-            pos2(pill_r.right() - 8.0, pill_r.bottom()),
+            pos2(pill_r.right() - 10.0, pill_r.bottom()),
         );
-        ui.painter().with_clip_rect(text_clip.intersect(ui.clip_rect())).text(
-            pos2(text_clip.left(), pill_r.center().y),
-            Align2::LEFT_CENTER,
-            &title_str,
-            title_font,
-            palette.text,
-        );
+        let text_ui = UiBuilder::new()
+            .id_salt("flp_preview_title_label")
+            .max_rect(text_rect)
+            .layout(Layout::left_to_right(Align::Center));
+        ui.scope_builder(text_ui, |ui| {
+            ui.add(
+                Label::new(RichText::new(&title_str).font(title_font).color(palette.text))
+                    .selectable(false)
+                    .truncate(),
+            );
+        });
         let title_resp = title_resp.on_hover_text("Drag to FL Studio, Explorer, or Discord");
         if title_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::Grab);
@@ -1769,7 +1942,7 @@ fn preview_single_line_header(
             cx.actions.push(Action::DragFlpFile(drag_path));
         }
 
-        // Quiet inline BPM & inferred Key (zero bulky boxes or irrelevant version/sample badges)
+        // Quiet inline BPM & inferred Key
         ui.add_space(2.0);
         ui.label(
             RichText::new(format!("{bpm:.0} BPM")).font(theme::strong(12.5)).color(palette.accent),
@@ -1779,7 +1952,7 @@ fn preview_single_line_header(
             ui.label(RichText::new(key).font(FontId::proportional(12.5)).color(palette.muted));
         }
 
-        // Right-aligned single-line controls
+        // Right-aligned file actions
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -1792,7 +1965,7 @@ fn preview_single_line_header(
                 false,
                 palette,
             )
-            .on_hover_text("Close (Esc)")
+            .on_hover_text("Close (Esc — playback continues)")
             .clicked()
             {
                 *close_requested = true;
@@ -1849,94 +2022,129 @@ fn preview_single_line_header(
                     flp_path: prepared.project.path.clone(),
                 });
             }
+        });
+    });
 
-            if has_drop {
-                let drop_bar = prepared.bar_of_tick(prepared.drop_tick);
-                if theme::draw_glass_capsule_button(
-                    ui,
-                    Some(SfSymbol::PlayFill),
-                    "Drop",
-                    28.0,
-                    false,
-                    false,
-                    palette,
-                )
-                .on_hover_text(format!("Jump to drop (Bar {drop_bar})"))
-                .clicked()
-                {
-                    state.source_tab = AudioSourceTab::MidiSynth;
-                    cx.audio.player.stop();
-                    cx.audio.flp_player.play_from(prepared.drop_tick);
-                }
+    ui.add_space(6.0);
+
+    // Row 2: Playback mode strip (`[Song | Pattern]`, Pattern selector, `[MIDI | Audio]`, `Drop`)
+    ui.horizontal(|ui| {
+        ui.set_height(28.0);
+        ui.spacing_mut().item_spacing.x = 6.0;
+
+        if let Some(clicked) = theme::draw_segmented_glass_tabs(
+            ui,
+            Id::unique("flp_mode_tabs"),
+            &["Song", "Pattern"],
+            usize::from(is_pattern),
+            122.0,
+            26.0,
+            palette,
+        ) {
+            if clicked == 0 {
+                cx.audio.flp_player.set_mode(PreviewMode::Song, 0);
+            } else {
+                let pat_id = prepared
+                    .project
+                    .patterns
+                    .iter()
+                    .find(|p| !p.notes.is_empty())
+                    .or_else(|| prepared.project.patterns.first())
+                    .map_or(1, |p| p.id);
+                cx.audio.flp_player.set_mode(PreviewMode::Pattern(pat_id), 0);
             }
+        }
 
-            if has_bounce {
-                let active = usize::from(state.source_tab == AudioSourceTab::AudioBounce);
-                if let Some(clicked) = theme::draw_segmented_glass_tabs(
-                    ui,
-                    Id::unique("flp_source_tabs"),
-                    &["MIDI", "Audio"],
-                    active,
-                    118.0,
-                    28.0,
-                    palette,
-                ) {
-                    if clicked == 0 {
-                        state.source_tab = AudioSourceTab::MidiSynth;
-                        cx.audio.player.stop();
-                    } else {
-                        state.source_tab = AudioSourceTab::AudioBounce;
-                        cx.audio.flp_player.pause();
-                        if let Some(bounce) = state.effective_audio() {
-                            cx.audio.player.play(BOUNCE_PREVIEW_ID, bounce, 0.0);
+        if let PreviewMode::Pattern(mut cur_pat) = cx.audio.flp_player.mode()
+            && !prepared.project.patterns.is_empty()
+        {
+            let selected_label = prepared
+                .project
+                .pattern(cur_pat)
+                .map_or_else(|| format!("Pattern {cur_pat}"), |p| p.display_name());
+            ComboBox::from_id_salt("flp_pattern_select")
+                .selected_text(selected_label)
+                .width(110.0)
+                .show_ui(ui, |ui| {
+                    for pat in &prepared.project.patterns {
+                        let label = format!("{} ({})", pat.display_name(), pat.notes.len());
+                        if choice(ui, &mut cur_pat, pat.id, &label) {
+                            cx.audio.flp_player.set_mode(PreviewMode::Pattern(pat.id), 0);
                         }
                     }
-                }
-            }
+                });
+        }
 
-            if let PreviewMode::Pattern(mut cur_pat) = cx.audio.flp_player.mode()
-                && !prepared.project.patterns.is_empty()
-            {
-                let selected_label = prepared
-                    .project
-                    .pattern(cur_pat)
-                    .map_or_else(|| format!("Pattern {cur_pat}"), |p| p.display_name());
-                ComboBox::from_id_salt("flp_pattern_select")
-                    .selected_text(selected_label)
-                    .width(110.0)
-                    .show_ui(ui, |ui| {
-                        for pat in &prepared.project.patterns {
-                            let label = format!("{} ({})", pat.display_name(), pat.notes.len());
-                            if choice(ui, &mut cur_pat, pat.id, &label) {
-                                cx.audio.flp_player.set_mode(PreviewMode::Pattern(pat.id), 0);
-                            }
-                        }
-                    });
-            }
-
+        if has_bounce {
+            let active = usize::from(state.source_tab == AudioSourceTab::AudioBounce);
             if let Some(clicked) = theme::draw_segmented_glass_tabs(
                 ui,
-                Id::unique("flp_mode_tabs"),
-                &["Song", "Pattern"],
-                usize::from(is_pattern),
-                122.0,
-                28.0,
+                Id::unique("flp_source_tabs"),
+                &["MIDI", "Audio"],
+                active,
+                118.0,
+                26.0,
                 palette,
             ) {
-                if clicked == 0 {
-                    cx.audio.flp_player.set_mode(PreviewMode::Song, 0);
-                } else {
-                    let pat_id = prepared
-                        .project
-                        .patterns
-                        .iter()
-                        .find(|p| !p.notes.is_empty())
-                        .or_else(|| prepared.project.patterns.first())
-                        .map_or(1, |p| p.id);
-                    cx.audio.flp_player.set_mode(PreviewMode::Pattern(pat_id), 0);
+                let tps = prepared.project.ticks_per_second().max(1.0);
+                if clicked == 0 && state.source_tab != AudioSourceTab::MidiSynth {
+                    let cur_secs = if cx.audio.player.sample() == Some(PROJECT_AUDIO_ID) {
+                        cx.audio.player.position()
+                    } else {
+                        0.0
+                    };
+                    let was_playing = cx.audio.player.sample() == Some(PROJECT_AUDIO_ID)
+                        && cx.audio.player.status() == Status::Playing;
+                    if cx.audio.player.sample() == Some(PROJECT_AUDIO_ID) {
+                        cx.audio.player.stop();
+                    }
+                    state.source_tab = AudioSourceTab::MidiSynth;
+                    let total = prepared.length_ticks(cx.audio.flp_player.mode()).max(1);
+                    let target_tick = ((cur_secs * tps).round() as u32).min(total.saturating_sub(1));
+                    if was_playing {
+                        cx.audio.flp_player.play_from(target_tick);
+                    } else {
+                        cx.audio.flp_player.seek_tick(target_tick);
+                    }
+                    state.sync_dirty = true;
+                } else if clicked == 1 && state.source_tab != AudioSourceTab::AudioBounce {
+                    let cur_secs = f64::from(cx.audio.flp_player.playhead_tick()) / tps;
+                    let was_playing = cx.audio.flp_player.status() == Status::Playing;
+                    cx.audio.flp_player.pause();
+                    state.source_tab = AudioSourceTab::AudioBounce;
+                    if let Some(bounce) = state.effective_audio() {
+                        cx.audio.player.play(PROJECT_AUDIO_ID, bounce, cur_secs);
+                        if !was_playing {
+                            cx.audio.player.set_paused(true);
+                        }
+                    }
+                    state.sync_dirty = true;
                 }
             }
-        });
+        }
+
+        if has_drop {
+            let drop_bar = prepared.bar_of_tick(prepared.drop_tick);
+            if theme::draw_glass_capsule_button(
+                ui,
+                Some(SfSymbol::PlayFill),
+                "Drop",
+                26.0,
+                false,
+                false,
+                palette,
+            )
+            .on_hover_text(format!("Jump to drop (Bar {drop_bar})"))
+            .clicked()
+            {
+                state.source_tab = AudioSourceTab::MidiSynth;
+                if cx.audio.player.sample() == Some(PROJECT_AUDIO_ID) {
+                    cx.audio.player.stop();
+                }
+                cx.audio.flp_player.play_from(prepared.drop_tick);
+                state.sync_dirty = true;
+            }
+        }
     });
 }
 
@@ -1947,7 +2155,7 @@ fn arrangement_canvas(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<
     let bar_ticks = prepared.project.bar_ticks().max(1);
     let playhead = cx.audio.flp_player.playhead_tick();
 
-    let height = 152.0;
+    let height = 136.0;
     let width = ui.available_width().max(160.0);
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click_and_drag());
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
@@ -2148,7 +2356,7 @@ fn opensound_playbar(
     let is_bounce =
         state.source_tab == AudioSourceTab::AudioBounce && state.effective_audio().is_some();
     let playing = if is_bounce {
-        cx.audio.player.sample() == Some(BOUNCE_PREVIEW_ID)
+        cx.audio.player.sample() == Some(PROJECT_AUDIO_ID)
             && cx.audio.player.status() == Status::Playing
     } else {
         cx.audio.flp_player.status() == Status::Playing
