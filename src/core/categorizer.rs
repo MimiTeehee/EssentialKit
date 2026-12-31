@@ -177,6 +177,17 @@ pub fn suggest(name: &str, folder: &str, categories: &[Category]) -> Option<i64>
         .find_map(|text| suggest_from(text, categories))
 }
 
+/// Suggests a built-in [`CategoryKind`] directly from a filename and optional folder path.
+pub fn suggest_kind(name: &str, folder: &str) -> Option<CategoryKind> {
+    let cats: Vec<Category> = CategoryKind::ALL
+        .into_iter()
+        .zip(1..)
+        .map(|(kind, id)| Category { id, name: kind.default_name().to_owned(), kind: Some(kind) })
+        .collect();
+    let id = suggest(name, folder, &cats)?;
+    cats.into_iter().find(|c| c.id == id).and_then(|c| c.kind)
+}
+
 fn suggest_from(text: &str, categories: &[Category]) -> Option<i64> {
     let words = words(text);
 

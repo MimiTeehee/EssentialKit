@@ -131,8 +131,12 @@ pub enum Action {
     Paste,
     /// Show a problem to the user in the notice bar.
     Report(String),
-    /// Add one or more `.flp` project folders to the FLP Scanner.
+    /// Add one or more `.flp` project folders to the FLP Scanner / Preview.
     ChooseFlpFolders,
+    /// Pick a single `.flp` project file to audition in FLP Preview.
+    ChooseFlpFile,
+    /// Jump to FLP Preview and audition a specific `.flp` project immediately.
+    PreviewFlp(PathBuf),
     /// Add an extra sample search folder to the FLP Scanner.
     ChooseFlpSearchFolder,
     /// Import selected resolved samples from the FLP Scanner into the project.

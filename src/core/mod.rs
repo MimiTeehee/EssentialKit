@@ -15,6 +15,7 @@ pub mod export_kit;
 pub mod flp_analyzer;
 pub mod flp_parser;
 pub mod flp_resolver;
+pub mod flp_synth;
 pub mod folder_engine;
 pub mod gradient;
 pub mod icon_catalog;

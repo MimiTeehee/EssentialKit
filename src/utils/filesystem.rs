@@ -93,6 +93,25 @@ pub fn open_folder(path: &Path) -> io::Result<()> {
     Command::new(program).arg(path).spawn().map(drop)
 }
 
+/// Opens a file with its system default application (e.g. launching an `.flp` in FL Studio).
+pub fn open_default(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // `cmd /C start "" "<path>"` opens with the registered shell association.
+        let arg = format!("/C start \"\" \"{}\"", path.display());
+        Command::new("cmd").raw_arg(arg).spawn().map(drop)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(path).spawn().map(drop)
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        Command::new("xdg-open").arg(path).spawn().map(drop)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

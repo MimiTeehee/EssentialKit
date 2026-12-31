@@ -266,6 +266,15 @@ impl RumbleApp {
         &mut self.pages.flp_scanner
     }
 
+    pub fn flp_preview_mut(&mut self) -> &mut ui::flp_preview::State {
+        &mut self.pages.flp_preview
+    }
+
+    pub fn preview_flp(&mut self, path: PathBuf, ctx: &Context) {
+        self.pages.flp_preview.open_file(path, &self.settings.flp_scanner, ctx, true);
+        self.navigate(Module::FlpPreview);
+    }
+
     pub fn is_scanning_flps(&self) -> bool {
         self.pages.flp_scanner.is_scanning()
     }
@@ -662,6 +671,11 @@ impl RumbleApp {
             }
             Action::Export(work) => self.start_export(*work, ctx),
             Action::ChooseFlpFolders => self.pick = Some(Pick::FlpFolders),
+            Action::ChooseFlpFile => self.pick = Some(Pick::FlpFile),
+            Action::PreviewFlp(path) => {
+                self.pages.flp_preview.open_file(path, &self.settings.flp_scanner, ctx, true);
+                self.navigate(Module::FlpPreview);
+            }
             Action::ChooseFlpSearchFolder => self.pick = Some(Pick::FlpSearchFolder),
             Action::ImportFlpSamples(paths) => {
                 if !paths.is_empty() {
@@ -1693,6 +1707,7 @@ impl RumbleApp {
         self.poll_kit(ctx);
         self.poll_backup(ctx);
         self.pages.flp_scanner.poll(self.settings.flp_scanner.min_projects);
+        self.pages.flp_preview.poll(&mut self.audio);
         if let Some(check) = &self.missing_check {
             match check.try_recv() {
                 Ok(missing) => {
@@ -1746,6 +1761,15 @@ impl RumbleApp {
                         }
                     }
                 }
+                (Pick::FlpFile, Some(file)) => {
+                    self.pages.flp_preview.open_file(
+                        file.clone(),
+                        &self.settings.flp_scanner,
+                        ctx,
+                        true,
+                    );
+                    self.navigate(Module::FlpPreview);
+                }
                 (Pick::FlpSearchFolder, Some(folder)) => {
                     if folder.is_dir()
                         && !self.settings.flp_scanner.search_dirs.iter().any(|d| d == folder)
@@ -1782,7 +1806,21 @@ impl RumbleApp {
         };
         let spot = drop_spots::pointer(ctx)
             .and_then(|at| spots.iter().find(|(rect, _)| rect.contains(at)).copied());
-        if self.current == Module::FlpScanner
+        let only_flps = |files: &[PathBuf]| {
+            !files.is_empty()
+                && files.iter().all(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("flp"))
+                })
+        };
+        if only_flps(&dropped) {
+            if let Some(first) = dropped.into_iter().next() {
+                self.pages.flp_preview.open_file(first, &self.settings.flp_scanner, ctx, true);
+                self.navigate(Module::FlpPreview);
+            }
+        } else if matches!(self.current, Module::FlpScanner | Module::FlpPreview)
             && !dropped.is_empty()
             && dropped.iter().all(|p| p.is_dir())
         {

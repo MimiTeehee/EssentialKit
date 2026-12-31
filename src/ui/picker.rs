@@ -41,6 +41,8 @@ pub enum Pick {
     },
     /// Folders containing `.flp` projects to scan.
     FlpFolders,
+    /// Single `.flp` project file to audition in FLP Preview.
+    FlpFile,
     /// Extra sample/drum search folder for resolving moved `.flp` samples.
     FlpSearchFolder,
     /// Default destination folder for backup archives.
@@ -170,6 +172,12 @@ fn show(dialog: FileDialog, pick: &Pick) -> Vec<PathBuf> {
             .set_title("Add FL Studio project folders (.flp)")
             .pick_folders()
             .unwrap_or_default(),
+        Pick::FlpFile => dialog
+            .set_title("Open FL Studio project (.flp) to preview")
+            .add_filter("FL Studio Project", &["flp"])
+            .pick_file()
+            .into_iter()
+            .collect(),
         Pick::FlpSearchFolder => {
             dialog.set_title("Add sample search folder").pick_folder().into_iter().collect()
         }

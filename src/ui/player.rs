@@ -11,6 +11,7 @@ use super::theme::Palette;
 use crate::{
     core::{
         audio_engine::{Output, Player, Status},
+        flp_synth::FlpPlayer,
         library::Library,
         waveform::{Loaded, Waveform, Waveforms},
     },
@@ -21,6 +22,7 @@ use crate::{
 /// Everything about sound that outlives a page.
 pub struct Audio {
     pub player: Player,
+    pub flp_player: FlpPlayer,
     pub waveforms: Waveforms,
     volume: u8,
     /// How loud the sample is that plays: now and at two moments just before.
@@ -36,8 +38,10 @@ impl Audio {
         };
         let mut player = Player::new(output, wake.clone());
         player.set_volume(volume);
+        let flp_player = FlpPlayer::new(output, volume, wake.clone());
         Self {
             player,
+            flp_player,
             waveforms: Waveforms::new(waveforms.to_path_buf(), wake),
             volume,
             levels: [0.0; 3],
@@ -57,7 +61,7 @@ impl Audio {
                 ctx.request_repaint();
             }
         }
-        if self.player.status() == Status::Playing {
+        if self.player.status() == Status::Playing || self.flp_player.status() == Status::Playing {
             // The position moves, and the end has to be noticed.
             ctx.request_repaint();
         }
@@ -102,10 +106,12 @@ impl Audio {
     pub fn set_volume(&mut self, percent: u8) {
         self.volume = percent;
         self.player.set_volume(percent);
+        self.flp_player.set_volume(percent);
     }
 
     pub fn play(&mut self, library: &Library, sample: i64, start: f64) {
         if let Some(found) = library.sample(sample) {
+            self.flp_player.pause();
             self.player.play(sample, &library.path_of(found), start);
         }
     }
