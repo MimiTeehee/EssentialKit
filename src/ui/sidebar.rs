@@ -24,6 +24,18 @@ use crate::{
 
 const COLLAPSED_WIDTH: f32 = 66.0;
 const ROW_HEIGHT: f32 = 31.0;
+const HEADER_HEIGHT: f32 = 18.0;
+const SEPARATOR_HEIGHT: f32 = 12.0;
+
+/// Logical producer progression in the sidebar (Start -> Samples -> Build & Style -> Deliver -> Settings).
+/// Keeps `Module::ALL` and keyboard shortcuts untouched while presenting a clean studio workflow.
+const SIDEBAR_GROUPS: &[(Option<&str>, &[Module])] = &[
+    (None, &[Module::Dashboard, Module::FlpScanner]),
+    (Some("SAMPLES"), &[Module::Library, Module::BulkRenamer, Module::AudioPreview]),
+    (Some("BUILD & STYLE"), &[Module::FolderBuilder, Module::ImageManager, Module::Kit]),
+    (Some("DELIVER"), &[Module::NfoEditor, Module::Templates, Module::ExportStudio]),
+    (Some(""), &[Module::Settings]),
+];
 
 /// Draws the floating Tahoe sidebar and returns the module the user clicked, if any.
 pub fn show(
@@ -91,7 +103,8 @@ pub fn show(
 
             if !moving {
                 ui.add_space(8.0);
-                let modules = Module::ALL.len() as f32 * (ROW_HEIGHT + 2.0) + 24.0;
+                let headers = 3.0 * (HEADER_HEIGHT + 2.0) + (SEPARATOR_HEIGHT + 2.0);
+                let modules = Module::ALL.len() as f32 * (ROW_HEIGHT + 2.0) + headers + 16.0;
                 let spare = (ui.available_height() - modules).max(0.0);
                 let width = ui.available_width();
                 let id = ui.scope_id().with(("cover", collapsed));
@@ -117,18 +130,22 @@ pub fn show(
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     let place = ui.painter().add(Shape::Noop);
                     let top = ui.cursor().top();
-                    for module in Module::ALL {
-                        if module == Module::Settings {
-                            ui.add_space(10.0);
+                    for &(label, group) in SIDEBAR_GROUPS {
+                        if let Some(title) = label {
+                            // Never push group headers into `exclude_logical` so empty
+                            // header strips stay draggable via Win32 HTCAPTION.
+                            section_header(ui, palette, title, names);
                         }
-                        let response = nav_row(ui, palette, module, module == current, names);
-                        exclude_logical.push(response.rect);
-                        if module == current {
-                            let shape = selection(ui, palette, response.rect, top);
-                            ui.painter().set(place, shape);
-                        }
-                        if response.clicked() {
-                            clicked = Some(module);
+                        for &module in group {
+                            let response = nav_row(ui, palette, module, module == current, names);
+                            exclude_logical.push(response.rect);
+                            if module == current {
+                                let shape = selection(ui, palette, response.rect, top);
+                                ui.painter().set(place, shape);
+                            }
+                            if response.clicked() {
+                                clicked = Some(module);
+                            }
                         }
                     }
                 });
@@ -208,6 +225,25 @@ fn brand(ui: &mut Ui, palette: Palette, names: f32, audio: &Audio) {
             "EssentialKit",
             theme::strong(16.0),
             palette.text.gamma_multiply(names),
+        );
+    }
+}
+
+fn section_header(ui: &mut Ui, palette: Palette, title: &str, names: f32) {
+    let height = if title.is_empty() { SEPARATOR_HEIGHT } else { HEADER_HEIGHT };
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    if title.is_empty() || names <= 0.15 {
+        let half = if names <= 0.15 { 9.0 } else { (rect.width() * 0.5 - 10.0).max(8.0) };
+        let cx = rect.center().x;
+        let y = rect.center().y;
+        ui.painter().hline((cx - half)..=(cx + half), y, egui::Stroke::new(1.0, palette.line));
+    } else {
+        ui.painter().text(
+            pos2(rect.left() + 12.0, rect.bottom() - 3.0),
+            Align2::LEFT_BOTTOM,
+            title,
+            theme::strong(10.0),
+            palette.muted.gamma_multiply(names * 0.85),
         );
     }
 }

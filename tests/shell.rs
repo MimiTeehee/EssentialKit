@@ -102,6 +102,8 @@ fn shortcuts_can_be_changed() {
         harness.run_steps(3);
     };
     press(&mut harness, Modifiers::COMMAND, Key::Num0);
+    harness.get_by_role_and_label(Role::Button, "Shortcuts & Data").click();
+    harness.run_steps(3);
     let change = |harness: &mut Harness<'_, RumbleApp>, keys: &str| {
         harness.get_by_role_and_label(Role::Button, keys).scroll_to_me();
         harness.run_steps(20);
@@ -125,6 +127,8 @@ fn shortcuts_can_be_changed() {
     change(&mut harness, "None");
     press(&mut harness, Modifiers::NONE, Key::L);
     harness.get_by_label("Save keys").click();
+    harness.run_steps(3);
+    harness.get_by_role_and_label(Role::Button, "Kit Defaults").click();
     harness.run_steps(3);
     let list = harness.get_by_role(Role::MultilineTextInput);
     list.scroll_to_me();
@@ -160,6 +164,8 @@ fn choices_survive_a_restart_and_can_be_reset() {
     assert_eq!(harness.state().settings().theme, ThemeChoice::Light);
     assert_eq!(harness.state().current(), Module::Settings);
 
+    harness.get_by_role_and_label(Role::Button, "Shortcuts & Data").click();
+    harness.run_steps(3);
     harness.get_by_label("Reset settings…").scroll_to_me();
     harness.run_steps(20);
     harness.get_by_label("Reset settings…").click();

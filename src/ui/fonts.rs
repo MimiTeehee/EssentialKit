@@ -19,8 +19,10 @@ const TEXT: [&str; 7] = ["regular", "book", "", "light", "extralight", "bold", "
 /// Weights for headings and selected items, the best first.
 const STRONG: [&str; 6] = ["bold", "extrabold", "heavy", "black", "regular", ""];
 
-/// Segoe UI Symbol.
-const SYMBOLS: &str = "seguisym.ttf";
+/// Windows fallback fonts for CJK, aesthetic Unicode punctuation, and symbols
+/// (matching OpenSound & OpenExplorer).
+const FALLBACKS: [&str; 5] =
+    ["YuGothM.ttc", "meiryo.ttc", "msyh.ttc", "malgun.ttf", "seguisym.ttf"];
 
 /// The names of the Nexa files in use, for the settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -129,12 +131,16 @@ pub fn install(ctx: &Context, places: &[PathBuf]) -> Found {
     if found.is_nexa() {
         tracing::info!(?found, "using custom system font");
     }
-    // Last, for signs such as the one on egui's button to copy a color.
-    let symbols = std::env::var_os("WINDIR").map(|dir| PathBuf::from(dir).join("Fonts"));
-    if let Some(bytes) = symbols.and_then(|folder| read(&folder.join(SYMBOLS))) {
-        fonts.font_data.insert(SYMBOLS.to_owned(), Arc::new(FontData::from_owned(bytes)));
-        for family in [FontFamily::Proportional, strong_family()] {
-            fonts.families.entry(family).or_default().push(SYMBOLS.to_owned());
+    // Last: CJK, aesthetic Unicode punctuation, and symbols (e.g. Japanese kit names,
+    // full-width stars, and egui's color-copy icon) across proportional, strong, and monospace.
+    if let Some(folder) = std::env::var_os("WINDIR").map(|dir| PathBuf::from(dir).join("Fonts")) {
+        for file in FALLBACKS {
+            if let Some(bytes) = read(&folder.join(file)) {
+                fonts.font_data.insert(file.to_owned(), Arc::new(FontData::from_owned(bytes)));
+                for family in [FontFamily::Proportional, strong_family(), FontFamily::Monospace] {
+                    fonts.families.entry(family).or_default().push(file.to_owned());
+                }
+            }
         }
     }
     icon_font::add(ctx, &mut fonts, places);

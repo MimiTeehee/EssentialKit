@@ -86,6 +86,13 @@ pub struct SavedIcon {
     pub name: String,
 }
 
+/// A saved custom two-stop gradient preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedGradient {
+    pub start: Color,
+    pub end: Color,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NfoSettings {
@@ -94,6 +101,8 @@ pub struct NfoSettings {
     pub icons: Vec<SavedIcon>,
     /// The user's own colors in the palette.
     pub colors: Vec<Color>,
+    /// The user's saved custom gradient presets.
+    pub gradients: Vec<SavedGradient>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -196,6 +205,8 @@ pub struct Settings {
     pub import: ImportSettings,
     pub naming: NamingSettings,
     pub audio: AudioSettings,
+    /// Whether changes made while editing an existing drumkit folder sync live to disk.
+    pub live_kit_sync: bool,
     /// Where kits go unless a project has its own place. `None` is
     /// [`AppPaths::exports_dir`](super::AppPaths).
     pub export_folder: Option<PathBuf>,
@@ -229,6 +240,7 @@ impl Default for Settings {
             import: ImportSettings::default(),
             naming: NamingSettings::default(),
             audio: AudioSettings::default(),
+            live_kit_sync: true,
             export_folder: None,
             backup_folder: None,
             flp_scanner: FlpScannerSettings::default(),
@@ -362,6 +374,10 @@ mod tests {
                 template: "Mine".to_owned(),
                 icons: vec![SavedIcon { index: -101, name: "Drum".to_owned() }],
                 colors: vec![Color::new(0x10, 0x20, 0x30)],
+                gradients: vec![SavedGradient {
+                    start: Color::new(0xFF, 0x5E, 0x3A),
+                    end: Color::new(0x4C, 0x74, 0xF0),
+                }],
             },
             open_project: Some("C:/Kits/A/project.rumble".into()),
             ..Settings::default()
