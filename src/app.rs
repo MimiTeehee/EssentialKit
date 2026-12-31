@@ -110,6 +110,8 @@ pub struct RumbleApp {
     pasted: Option<HashSet<i64>>,
     /// A system window to open once the native window is at hand.
     pick: Option<Pick>,
+    /// True in interactive desktop runs (`Output::System`); false in silent headless tests.
+    system_output: bool,
     /// Native Win32 HWND for frameless rounded corners & behind-window Liquid Glass.
     native_hwnd: Option<isize>,
     applied_glass: Option<(bool, bool, u8)>,
@@ -197,6 +199,7 @@ impl RumbleApp {
             Output::System => Clipboard::System(None),
             Output::Silent => Clipboard::Private(Vec::new()),
         };
+        let system_output = matches!(output, Output::System);
         let audio = Audio::new(ctx, output, &paths.waveforms_dir, settings.audio.volume);
         let mut app = Self {
             audio,
@@ -232,6 +235,7 @@ impl RumbleApp {
             dialog: None,
             picker: Picker::default(),
             pick: None,
+            system_output,
             clipboard,
             copied: None,
             pasted: None,
@@ -264,6 +268,10 @@ impl RumbleApp {
 
     pub fn flp_scanner_mut(&mut self) -> &mut ui::flp_scanner::State {
         &mut self.pages.flp_scanner
+    }
+
+    pub fn flp_preview(&self) -> &ui::flp_preview::State {
+        &self.pages.flp_preview
     }
 
     pub fn flp_preview_mut(&mut self) -> &mut ui::flp_preview::State {
@@ -683,6 +691,14 @@ impl RumbleApp {
             Action::PreviewFlp(path) => {
                 self.pages.flp_preview.open_file(path, &self.settings.flp_scanner, ctx, true);
                 self.navigate(Module::FlpPreview);
+            }
+            Action::ExportFlpMidiZip { name, flp_path } => {
+                self.pick = Some(Pick::SaveFlpMidiZip { name, flp_path });
+            }
+            Action::DragFlpFile(path) => {
+                if self.system_output {
+                    let _ = ui::dnd::start_external_file_drag(&[path]);
+                }
             }
             Action::ChooseFlpOrganizerRoot => self.pick = Some(Pick::FlpOrganizerRoot),
             Action::ChooseFlpOrganizerInbox => self.pick = Some(Pick::FlpOrganizerInbox),
@@ -1784,6 +1800,29 @@ impl RumbleApp {
                         true,
                     );
                     self.navigate(Module::FlpPreview);
+                }
+                (Pick::SaveFlpMidiZip { flp_path, .. }, Some(dest)) => {
+                    let res = if let Some(loaded) = self.pages.flp_preview.loaded_project()
+                        && loaded.project.path == flp_path
+                    {
+                        core::flp_midi::export_project_midi_zip(&loaded.project, dest)
+                    } else {
+                        core::flp_midi::export_flp_path_midi_zip(&flp_path, dest)
+                    };
+                    match res {
+                        Ok(done) => {
+                            let fname = done
+                                .archive
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("MIDI.zip");
+                            self.report(format!(
+                                "Exported {} MIDI files ({} channels, {} patterns) to {fname}.",
+                                done.midi_files_written, done.channel_files, done.pattern_files
+                            ));
+                        }
+                        Err(err) => self.report(format!("MIDI export failed: {err}")),
+                    }
                 }
                 (Pick::FlpOrganizerRoot, Some(folder)) => {
                     self.pages.flp_organizer.set_root_dir(folder.clone());

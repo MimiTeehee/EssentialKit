@@ -43,6 +43,11 @@ pub enum Pick {
     FlpFolders,
     /// Single `.flp` project file to audition in FLP Preview.
     FlpFile,
+    /// Save destination for an exported `.flp` MIDI `.zip` archive.
+    SaveFlpMidiZip {
+        name: String,
+        flp_path: PathBuf,
+    },
     /// Destination library root folder for FLP Organizer.
     FlpOrganizerRoot,
     /// Separate inbox folder to sort into FLP Organizer's root.
@@ -182,6 +187,13 @@ fn show(dialog: FileDialog, pick: &Pick) -> Vec<PathBuf> {
             .set_title("Open FL Studio project (.flp) to preview")
             .add_filter("FL Studio Project", &["flp"])
             .pick_file()
+            .into_iter()
+            .collect(),
+        Pick::SaveFlpMidiZip { name, .. } => dialog
+            .set_title("Export project MIDI as ZIP")
+            .add_filter("ZIP archive", &["zip"])
+            .set_file_name(name)
+            .save_file()
             .into_iter()
             .collect(),
         Pick::FlpOrganizerRoot => dialog

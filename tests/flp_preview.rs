@@ -16,10 +16,12 @@ use essentialkit::{
     config::{AppPaths, Settings},
     core::{
         audio_engine::{Output, Status},
+        flp_midi::export_flp_path_midi_zip,
         flp_parser::{CHANNEL_TYPE_GENERATOR, CHANNEL_TYPE_SAMPLER},
         flp_synth::{PreviewMode, SynthTimbre},
         module::Module,
     },
+    ui::flp_preview::SortOrder,
 };
 
 fn launch(data: &Path) -> Harness<'static, RumbleApp> {
@@ -181,6 +183,7 @@ fn previews_flp_with_synth_and_real_wav_controls_and_sibling_bounce() {
 
     let flp_path = beats_dir.join("Midnight_144.flp");
     fs::write(&flp_path, make_rich_flp(&kick_wav.display().to_string())).unwrap();
+    let beats_dir_flp = flp_path.clone();
     // Add a matching sibling audio bounce next to the .flp
     fs::copy(&wav_fixture, beats_dir.join("Midnight_144.wav")).unwrap();
 
@@ -234,4 +237,42 @@ fn previews_flp_with_synth_and_real_wav_controls_and_sibling_bounce() {
     harness.get_by_role_and_label(Role::Button, "Stop").click();
     harness.run_steps(3);
     assert_eq!(harness.state().audio().flp_player.status(), Status::Stopped);
+
+    // Export MIDI button is visible and exporting the .flp creates a valid MIDI ZIP archive
+    harness.get_by_role_and_label(Role::Button, "Export MIDI…");
+    let midi_zip = root.path().join("Midnight_144 MIDI.zip");
+    let done = export_flp_path_midi_zip(&beats_dir_flp, &midi_zip).unwrap();
+    assert_eq!(done.midi_files_written, 4);
+    assert!(midi_zip.is_file());
+
+    // Sorting orders projects by date (Newest/Oldest) and name cleanly
+    let older_flp = root.path().join("beats").join("Alpha_Old.flp");
+    fs::write(&older_flp, make_rich_flp(&kick_wav.display().to_string())).unwrap();
+    let earlier = std::time::SystemTime::now() - Duration::from_secs(86_400 * 30);
+    fs::OpenOptions::new().write(true).open(&older_flp).unwrap().set_modified(earlier).unwrap();
+
+    let ctx2 = harness.ctx.clone();
+    let cfg_clone = harness.state().settings().flp_scanner.clone();
+    harness.state_mut().flp_preview_mut().refresh_list(&cfg_clone, &ctx2);
+    wait_until(&mut harness, |app| app.flp_preview().entry_names().len() >= 2);
+    // Default is NewestFirst -> Midnight_144 before Alpha_Old
+    assert_eq!(
+        harness.state().flp_preview().entry_names(),
+        vec!["Midnight_144".to_owned(), "Alpha_Old".to_owned()]
+    );
+    harness.state_mut().flp_preview_mut().set_sort_order(SortOrder::OldestFirst);
+    assert_eq!(
+        harness.state().flp_preview().entry_names(),
+        vec!["Alpha_Old".to_owned(), "Midnight_144".to_owned()]
+    );
+    harness.state_mut().flp_preview_mut().set_sort_order(SortOrder::NameAsc);
+    assert_eq!(
+        harness.state().flp_preview().entry_names(),
+        vec!["Alpha_Old".to_owned(), "Midnight_144".to_owned()]
+    );
+    harness.state_mut().flp_preview_mut().set_sort_order(SortOrder::NameDesc);
+    assert_eq!(
+        harness.state().flp_preview().entry_names(),
+        vec!["Midnight_144".to_owned(), "Alpha_Old".to_owned()]
+    );
 }

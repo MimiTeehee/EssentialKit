@@ -3,6 +3,7 @@
 
 pub mod backups;
 pub mod clipboard;
+pub mod dnd;
 pub mod flp_organizer;
 pub mod flp_preview;
 pub mod flp_scanner;
@@ -137,6 +138,13 @@ pub enum Action {
     ChooseFlpFile,
     /// Jump to FLP Preview and audition a specific `.flp` project immediately.
     PreviewFlp(PathBuf),
+    /// Save an `.flp` project's MIDI tracks & patterns as a `.zip` archive.
+    ExportFlpMidiZip {
+        name: String,
+        flp_path: PathBuf,
+    },
+    /// Start a native OS external file drag for an `.flp` project.
+    DragFlpFile(PathBuf),
     /// Choose the root FLP folder for FLP Organizer.
     ChooseFlpOrganizerRoot,
     /// Choose a separate inbox folder for FLP Organizer.

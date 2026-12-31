@@ -8,13 +8,13 @@ use std::{
         Arc,
         mpsc::{Receiver, channel},
     },
-    time::UNIX_EPOCH,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use eframe::egui::{
     Align, Align2, Color32, ComboBox, Context, CornerRadius, CursorIcon, FontId, Frame, Id, Key,
-    Label, Layout, Margin, Panel, Rect, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, Ui,
-    Vec2, WidgetInfo, pos2, vec2,
+    Label, Layout, Margin, Panel, Pos2, Rect, RichText, Role, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
 use super::{
@@ -27,21 +27,47 @@ use crate::{
     config::FlpScannerSettings,
     core::{
         audio_engine::Status,
+        flp_analyzer::SimpleDate,
         flp_parser::{PlaylistClipKind, find_flp_files},
         flp_synth::{ChannelSourceKind, FlpLoadJob, PreparedFlp, PreviewMode, StemMacro},
         module::Module,
     },
-    utils::filesystem,
+    utils::filesystem::{self, safe_component},
 };
 
 const BOUNCE_PREVIEW_ID: i64 = -2_000_000;
 const CHANNEL_AUDITION_BASE_ID: i64 = -2_100_000;
+const DRAG_THRESHOLD_PX: f32 = 6.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortOrder {
+    #[default]
+    NewestFirst,
+    OldestFirst,
+    NameAsc,
+    NameDesc,
+}
+
+impl SortOrder {
+    pub const ALL: [Self; 4] =
+        [Self::NewestFirst, Self::OldestFirst, Self::NameAsc, Self::NameDesc];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NewestFirst => "Newest",
+            Self::OldestFirst => "Oldest",
+            Self::NameAsc => "Name A–Z",
+            Self::NameDesc => "Name Z–A",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct FlpEntry {
     path: PathBuf,
     name: String,
     folder_hint: String,
+    date_label: String,
     modified_secs: u64,
 }
 
@@ -71,12 +97,14 @@ pub struct State {
     load_error: Option<String>,
     pending_autoplay: bool,
     search: String,
+    sort_order: SortOrder,
     autoplay_on_select: bool,
     smart_start_drop: bool,
     source_tab: AudioSourceTab,
     show_unused_channels: bool,
     narrow_tab: NarrowTab,
     muted: bool,
+    drag_arm: Option<(PathBuf, Pos2)>,
 }
 
 impl Default for State {
@@ -93,12 +121,14 @@ impl Default for State {
             load_error: None,
             pending_autoplay: false,
             search: String::new(),
+            sort_order: SortOrder::NewestFirst,
             autoplay_on_select: true,
             smart_start_drop: false,
             source_tab: AudioSourceTab::MidiSynth,
             show_unused_channels: false,
             narrow_tab: NarrowTab::List,
             muted: false,
+            drag_arm: None,
         }
     }
 }
@@ -116,9 +146,29 @@ impl State {
         }
         if !self.entries.iter().any(|e| e.path == path) {
             self.entries.insert(0, build_entry(&path, &cfg.flp_dirs));
+            self.apply_sort();
         }
         self.narrow_tab = NarrowTab::Deck;
         self.select_and_load(path, cfg, ctx, autoplay);
+    }
+
+    pub fn sort_order(&self) -> SortOrder {
+        self.sort_order
+    }
+
+    pub fn set_sort_order(&mut self, order: SortOrder) {
+        if self.sort_order != order {
+            self.sort_order = order;
+            self.apply_sort();
+        }
+    }
+
+    pub fn entry_names(&self) -> Vec<String> {
+        self.entries.iter().map(|e| e.name.clone()).collect()
+    }
+
+    fn apply_sort(&mut self) {
+        sort_entries(&mut self.entries, self.sort_order);
     }
 
     pub fn refresh_list(&mut self, cfg: &FlpScannerSettings, ctx: &Context) {
@@ -177,8 +227,9 @@ impl State {
 
     pub fn poll(&mut self, audio: &mut player::Audio) {
         if let Some(rx) = &self.dir_scan_rx
-            && let Ok(entries) = rx.try_recv()
+            && let Ok(mut entries) = rx.try_recv()
         {
+            sort_entries(&mut entries, self.sort_order);
             self.entries = entries;
             self.dir_scan_rx = None;
         }
@@ -245,15 +296,41 @@ fn compact_folder_hint(path: &Path, roots: &[PathBuf]) -> String {
     parts[start..].join(" · ")
 }
 
+fn sort_entries(entries: &mut [FlpEntry], order: SortOrder) {
+    match order {
+        SortOrder::NewestFirst => entries.sort_by(|a, b| {
+            b.modified_secs
+                .cmp(&a.modified_secs)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        }),
+        SortOrder::OldestFirst => entries.sort_by(|a, b| {
+            a.modified_secs
+                .cmp(&b.modified_secs)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        }),
+        SortOrder::NameAsc => entries.sort_by_key(|a| a.name.to_lowercase()),
+        SortOrder::NameDesc => entries.sort_by_key(|a| std::cmp::Reverse(a.name.to_lowercase())),
+    }
+}
+
+fn short_date_label(st: SystemTime) -> String {
+    const MONTHS: [&str; 12] =
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let Some(d) = SimpleDate::from_system_time(st) else {
+        return String::new();
+    };
+    let mon = MONTHS.get((d.month as usize).saturating_sub(1)).copied().unwrap_or("");
+    format!("{mon} {}, {}", d.day, d.year)
+}
+
 fn build_entry(path: &Path, roots: &[PathBuf]) -> FlpEntry {
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Untitled").to_owned();
     let folder_hint = compact_folder_hint(path, roots);
-    let modified_secs = std::fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
-    FlpEntry { path: path.to_path_buf(), name, folder_hint, modified_secs }
+    let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+    let modified_secs =
+        mtime.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let date_label = mtime.map(short_date_label).unwrap_or_default();
+    FlpEntry { path: path.to_path_buf(), name, folder_hint, date_label, modified_secs }
 }
 
 pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
@@ -485,13 +562,28 @@ fn project_list_pane(state: &mut State, visible: &[usize], ui: &mut Ui, cx: &mut
     );
 
     ui.add_space(6.0);
-    theme::draw_pill_toggle(
-        ui,
-        Id::unique("flp_preview_autoplay"),
-        "Auto-play on select",
-        &mut state.autoplay_on_select,
-        palette,
-    );
+    ui.horizontal(|ui| {
+        let mut order = state.sort_order;
+        ComboBox::from_id_salt("flp_preview_sort")
+            .selected_text(order.label())
+            .width(96.0)
+            .show_ui(ui, |ui| {
+                for opt in SortOrder::ALL {
+                    if choice(ui, &mut order, opt, opt.label()) {
+                        state.set_sort_order(opt);
+                    }
+                }
+            });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            theme::draw_pill_toggle(
+                ui,
+                Id::unique("flp_preview_autoplay"),
+                "Auto-play",
+                &mut state.autoplay_on_select,
+                palette,
+            );
+        });
+    });
 
     ui.add_space(4.0);
     ui.separator();
@@ -500,8 +592,13 @@ fn project_list_pane(state: &mut State, visible: &[usize], ui: &mut Ui, cx: &mut
         ui.label(RichText::new("Scanning…").small().color(palette.muted));
     }
 
+    if !ui.input(|i| i.pointer.primary_down()) {
+        state.drag_arm = None;
+    }
+
     let row_height = 48.0;
     let mut clicked_path: Option<PathBuf> = None;
+    let mut drag_launch: Option<PathBuf> = None;
 
     ScrollArea::vertical().id_salt("flp_preview_rows").auto_shrink(false).show_rows(
         ui,
@@ -512,8 +609,10 @@ fn project_list_pane(state: &mut State, visible: &[usize], ui: &mut Ui, cx: &mut
             for pos in range {
                 let entry = &state.entries[visible[pos]];
                 let selected = state.selected_path.as_ref() == Some(&entry.path);
-                let (outer_rect, resp) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::click());
+                let (outer_rect, resp) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), row_height),
+                    Sense::click_and_drag(),
+                );
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
@@ -552,6 +651,20 @@ fn project_list_pane(state: &mut State, visible: &[usize], ui: &mut Ui, cx: &mut
                     theme::paint_squircle_filled(ui.painter(), pill_rect, 9.0, palette.hover);
                 }
 
+                if resp.drag_started()
+                    && let Some(origin) = resp.interact_pointer_pos()
+                {
+                    state.drag_arm = Some((entry.path.clone(), origin));
+                }
+                if resp.dragged()
+                    && let Some((ref armed_path, origin)) = state.drag_arm
+                    && armed_path == &entry.path
+                    && let Some(now_pos) = resp.interact_pointer_pos()
+                    && now_pos.distance(origin) >= DRAG_THRESHOLD_PX
+                {
+                    drag_launch = Some(entry.path.clone());
+                    state.drag_arm = None;
+                }
                 if resp.clicked() {
                     clicked_path = Some(entry.path.clone());
                 }
@@ -563,7 +676,14 @@ fn project_list_pane(state: &mut State, visible: &[usize], ui: &mut Ui, cx: &mut
                 let title_col =
                     if selected && !palette.dark { palette.accent } else { palette.text };
 
-                if entry.folder_hint.is_empty() {
+                let subtitle = match (entry.folder_hint.is_empty(), entry.date_label.is_empty()) {
+                    (false, false) => format!("{} · {}", entry.folder_hint, entry.date_label),
+                    (false, true) => entry.folder_hint.clone(),
+                    (true, false) => entry.date_label.clone(),
+                    (true, true) => String::new(),
+                };
+
+                if subtitle.is_empty() {
                     p.text(
                         pos2(inner.left(), inner.center().y),
                         Align2::LEFT_CENTER,
@@ -582,7 +702,7 @@ fn project_list_pane(state: &mut State, visible: &[usize], ui: &mut Ui, cx: &mut
                     p.text(
                         pos2(inner.left(), inner.bottom() - 7.5),
                         Align2::LEFT_CENTER,
-                        &entry.folder_hint,
+                        &subtitle,
                         FontId::proportional(11.0),
                         palette.muted,
                     );
@@ -591,7 +711,9 @@ fn project_list_pane(state: &mut State, visible: &[usize], ui: &mut Ui, cx: &mut
         },
     );
 
-    if let Some(path) = clicked_path {
+    if let Some(path) = drag_launch {
+        cx.actions.push(Action::DragFlpFile(path));
+    } else if let Some(path) = clicked_path {
         state.narrow_tab = NarrowTab::Deck;
         state.select_and_load(path, &cx.settings.flp_scanner, ui.ctx(), state.autoplay_on_select);
     }
@@ -739,6 +861,60 @@ fn beat_header(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<'_>) {
         {
             cx.actions.push(Action::Report(format!("Could not reveal .flp: {err}")));
         }
+
+        // Draggable `.flp` chip so you can drag the loaded project straight into FL Studio or Explorer
+        {
+            let (dr, dresp) = ui.allocate_exact_size(vec2(88.0, 28.0), Sense::drag());
+            dresp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Drag .flp"));
+            if dresp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            }
+            theme::paint_tahoe_glass_capsule(
+                ui.painter(),
+                dr,
+                dresp.hovered(),
+                false,
+                false,
+                palette,
+            );
+            let fg = if dresp.hovered() { palette.text } else { palette.text.gamma_multiply(0.9) };
+            let ic_r =
+                Rect::from_center_size(pos2(dr.left() + 18.0, dr.center().y), Vec2::splat(13.0));
+            theme::draw_sf(ui.painter(), SfSymbol::DocumentOnDocument, ic_r, 12.5, fg);
+            ui.painter().text(
+                pos2(dr.left() + 30.0, dr.center().y),
+                Align2::LEFT_CENTER,
+                "Drag .flp",
+                FontId::proportional(12.5),
+                fg,
+            );
+            if dresp.drag_started() {
+                cx.actions.push(Action::DragFlpFile(prepared.project.path.clone()));
+            }
+            dresp.on_hover_text("Drag directly into FL Studio, Explorer, or Discord");
+        }
+
+        let has_midi = prepared.project.patterns.iter().any(|p| !p.notes.is_empty());
+        if has_midi
+            && theme::draw_glass_capsule_button(
+                ui,
+                Some(SfSymbol::SquareAndArrowUp),
+                "Export MIDI…",
+                28.0,
+                false,
+                false,
+                palette,
+            )
+            .on_hover_text("Export project MIDI tracks and patterns as a .zip")
+            .clicked()
+        {
+            let zip_name = format!("{} MIDI.zip", safe_component(&prepared.project.name()));
+            cx.actions.push(Action::ExportFlpMidiZip {
+                name: zip_name,
+                flp_path: prepared.project.path.clone(),
+            });
+        }
+
         let resolved_paths = prepared.resolved_sample_paths();
         if !resolved_paths.is_empty()
             && theme::draw_glass_capsule_button(
