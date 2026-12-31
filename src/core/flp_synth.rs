@@ -40,6 +40,7 @@ use super::{
         CHANNEL_TYPE_SAMPLER, FlpChannel, FlpProject, PlaylistClipKind, parse_flp_full,
     },
     flp_resolver::{AUDIO_EXTENSIONS, Resolved, SampleResolver},
+    flp_sounds,
 };
 use crate::database::models::CategoryKind;
 
@@ -61,58 +62,38 @@ const ACTIVITY_SLOTS: usize = 128;
 /// Built-in synth timbre for generator channels and fallback playback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SynthTimbre {
-    Keys,
+    Piano,
     Pluck,
     Bass,
+    Lead,
+    Strings,
     Bell,
+    Drumkit,
 }
 
 impl SynthTimbre {
-    pub const ALL: [Self; 4] = [Self::Keys, Self::Pluck, Self::Bass, Self::Bell];
-
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Keys => "Keys",
+            Self::Piano => "Piano",
             Self::Pluck => "Pluck",
             Self::Bass => "Bass",
+            Self::Lead => "Lead",
+            Self::Strings => "Strings",
             Self::Bell => "Bell",
+            Self::Drumkit => "Drumkit",
         }
     }
 
     pub const fn next(self) -> Self {
         match self {
-            Self::Keys => Self::Pluck,
+            Self::Piano => Self::Pluck,
             Self::Pluck => Self::Bass,
-            Self::Bass => Self::Bell,
-            Self::Bell => Self::Keys,
+            Self::Bass => Self::Lead,
+            Self::Lead => Self::Strings,
+            Self::Strings => Self::Bell,
+            Self::Bell => Self::Drumkit,
+            Self::Drumkit => Self::Piano,
         }
-    }
-
-    /// Choose a musically sensible starting timbre from channel/plugin naming.
-    pub fn auto_for_channel(ch: &FlpChannel) -> Self {
-        let hay = format!("{} {} {}", ch.name, ch.plugin_name, ch.sample_path).to_ascii_lowercase();
-        if ["808", "bass", "sub", "reese", "moog", "boobass", "3x osc"]
-            .iter()
-            .any(|k| hay.contains(k))
-        {
-            return Self::Bass;
-        }
-        if ["pluck", "guitar", "harp", "arp", "kalimba", "koto", "pizz", "marimba", "banjo"]
-            .iter()
-            .any(|k| hay.contains(k))
-        {
-            return Self::Pluck;
-        }
-        if [
-            "bell", "pad", "choir", "string", "atmos", "chime", "glock", "celesta", "flute",
-            "lead", "vox", "vocal",
-        ]
-        .iter()
-        .any(|k| hay.contains(k))
-        {
-            return Self::Bell;
-        }
-        Self::Keys
     }
 }
 
@@ -448,9 +429,14 @@ pub fn prepare_flp(path: &Path, resolver: &SampleResolver) -> Result<PreparedFlp
     let mut resolved_sample_count = 0usize;
     let mut missing_sample_count = 0usize;
 
+    let sounds = flp_sounds::pick(&project);
     for ch in &project.channels {
-        let default_timbre = SynthTimbre::auto_for_channel(ch);
-        let role = classify_channel_role(ch);
+        let default_timbre = sounds.get(&ch.iid).copied().unwrap_or(SynthTimbre::Piano);
+        let role = if default_timbre == SynthTimbre::Drumkit {
+            ChannelRole::Drums
+        } else {
+            classify_channel_role(ch)
+        };
 
         let (source, decoded) = match ch.channel_type {
             Some(CHANNEL_TYPE_AUTOMATION) => (ChannelSourceKind::Automation, None),
@@ -837,10 +823,10 @@ impl SynthVoice {
             0.055
         } else {
             match timbre {
-                SynthTimbre::Keys => 0.24,
+                SynthTimbre::Piano => 0.24,
                 SynthTimbre::Pluck => 0.14,
                 SynthTimbre::Bass => 0.12,
-                SynthTimbre::Bell => 0.55,
+                SynthTimbre::Lead | SynthTimbre::Strings | SynthTimbre::Bell | SynthTimbre::Drumkit => 0.55,
             }
         };
         Self {
@@ -886,7 +872,7 @@ impl SynthVoice {
             let inc = self.freq * dt;
             self.phase = (self.phase + inc).fract();
             match self.timbre {
-                SynthTimbre::Keys => {
+                SynthTimbre::Piano => {
                     // Warm Rhodes-style electric piano: fundamental + gentle 2nd/3rd + decaying tine
                     let p = self.phase * TAU;
                     let tine = (-t * 14.0).exp() * 0.25 * (p * 4.0).sin();
@@ -914,7 +900,10 @@ impl SynthVoice {
                     self.lp_state += 0.22 * (raw - self.lp_state);
                     (self.lp_state * 1.25).tanh() * ((-t * 0.8).exp() * 0.35 + 0.65)
                 }
-                SynthTimbre::Bell => {
+                SynthTimbre::Lead
+                | SynthTimbre::Strings
+                | SynthTimbre::Bell
+                | SynthTimbre::Drumkit => {
                     // Shimmering FM bell / soft pad
                     self.phase2 = (self.phase2 + self.freq * 2.005 * dt).fract();
                     let mod_index = 1.6 * (-t * 5.0).exp() + 0.15;
@@ -1724,7 +1713,7 @@ impl FlpPlayer {
         self.prepared
             .as_ref()
             .and_then(|p| p.channel_info(iid))
-            .map_or(SynthTimbre::Keys, |ch| ch.default_timbre)
+            .map_or(SynthTimbre::Piano, |ch| ch.default_timbre)
     }
 
     pub fn cycle_timbre(&mut self, iid: u16) -> SynthTimbre {
@@ -1733,7 +1722,7 @@ impl FlpPlayer {
             self.prepared
                 .as_ref()
                 .and_then(|p| p.channel_info(iid))
-                .map_or(SynthTimbre::Keys, |ch| ch.default_timbre)
+                .map_or(SynthTimbre::Piano, |ch| ch.default_timbre)
         });
         let next = current.next();
         ctrl.timbres.insert(iid, next);
@@ -1909,9 +1898,9 @@ mod tests {
                 plugin_name: "FL Keys".to_owned(),
                 color: synth_ch.color,
                 channel_type: synth_ch.channel_type,
-                source: ChannelSourceKind::Synth(SynthTimbre::Keys),
+                source: ChannelSourceKind::Synth(SynthTimbre::Piano),
                 role: ChannelRole::Melody,
-                default_timbre: SynthTimbre::Keys,
+                default_timbre: SynthTimbre::Piano,
                 decoded: None,
                 raw_sample_path: String::new(),
                 note_count: 4,

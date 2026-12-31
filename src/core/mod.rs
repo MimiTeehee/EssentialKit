@@ -20,6 +20,7 @@ pub mod flp_midi;
 pub mod flp_organizer;
 pub mod flp_parser;
 pub mod flp_resolver;
+pub mod flp_sounds;
 pub mod flp_synth;
 pub mod folder_engine;
 pub mod gradient;

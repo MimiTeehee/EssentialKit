@@ -217,8 +217,8 @@ fn previews_flp_with_synth_and_real_wav_controls_and_sibling_bounce() {
     assert!(harness.query_by_role_and_label(Role::Button, "Add 1 to Kit").is_none());
     assert!(harness.query_by_role_and_label(Role::Button, "Kit").is_none());
 
-    // Cycle synth timbre from Keys -> Pluck
-    harness.get_by_role_and_label(Role::Button, "Synth: Keys").click();
+    // Cycle synth timbre from Piano -> Pluck
+    harness.get_by_role_and_label(Role::Button, "Synth: Piano").click();
     harness.run_steps(3);
     assert_eq!(harness.state().audio().flp_player.timbre_for(0), SynthTimbre::Pluck);
 
