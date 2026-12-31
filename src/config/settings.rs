@@ -376,11 +376,10 @@ impl Settings {
     }
 }
 
-/// Versions without the Manager would not understand its name, and drop all
-/// settings because of it.
+/// Older versions would not understand the name of the Manager, and drop all settings
+/// because of it. They know the page that is part of it now.
 fn page_for_all_versions<S: serde::Serializer>(page: &Module, to: S) -> Result<S::Ok, S::Error> {
-    let known = if *page == Module::FlpManager { Module::Dashboard } else { *page };
-    known.serialize(to)
+    if *page == Module::FlpManager { to.serialize_str("flp_preview") } else { page.serialize(to) }
 }
 
 #[cfg(test)]
@@ -390,7 +389,7 @@ mod tests {
     #[test]
     fn older_versions_can_read_the_last_page() {
         let text = |last_page| toml::to_string(&Settings { last_page, ..Settings::default() });
-        assert!(text(Module::FlpManager).unwrap().contains("last_page = \"dashboard\""));
+        assert!(text(Module::FlpManager).unwrap().contains("last_page = \"flp_preview\""));
         assert!(text(Module::Library).unwrap().contains("last_page = \"library\""));
     }
 

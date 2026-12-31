@@ -29,6 +29,18 @@ use crate::utils::filesystem::write_atomic;
 /// Folders where programs put copies of projects by themselves.
 const BACKUP_FOLDERS: [&str; 6] =
     ["backup", "auto-backups", "session file backups", "history", "autosave", "auto save"];
+
+fn is_backup_folder(name: &str) -> bool {
+    BACKUP_FOLDERS.contains(&name.to_lowercase().as_str())
+}
+
+/// Whether the scan leaves out a file because of a folder it is in. `path` starts at the
+/// folder that is scanned.
+pub fn is_in_backup_folder(path: &Path) -> bool {
+    let mut folders = path.parent().into_iter().flat_map(Path::components);
+    folders.any(|folder| is_backup_folder(&folder.as_os_str().to_string_lossy()))
+}
+
 /// How long notes must stay unchanged before they are written.
 const SAVE_DELAY: Duration = Duration::from_millis(600);
 /// How long to wait after they could not be written.
@@ -494,9 +506,9 @@ fn scan(
             let path = entry.path();
             let is_folder = entry.file_type().is_dir();
             if is_folder && entry.depth() > 0 {
-                let name = entry.file_name().to_string_lossy().to_lowercase();
+                let name = entry.file_name().to_string_lossy();
                 let bundle = daw_files::is_bundle(path);
-                if bundle || BACKUP_FOLDERS.contains(&name.as_str()) {
+                if bundle || is_backup_folder(&name) {
                     walk.skip_current_dir();
                 }
                 if !bundle {

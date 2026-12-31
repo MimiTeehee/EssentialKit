@@ -12,7 +12,7 @@ use std::{
 
 use eframe::{
     App as _,
-    egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Role, pos2, vec2},
+    egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Role, pos2, vec2},
 };
 use egui_kittest::{
     Harness, Node,
@@ -544,6 +544,96 @@ fn settings_of_the_old_page_open_the_manager() {
     harness.run_steps(3);
     assert_eq!(harness.state().current(), Module::FlpManager);
     assert_eq!(harness.state().flp_manager().view(), View::Folders);
+}
+
+#[test]
+fn a_project_from_elsewhere_goes_on_with_those_beside_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (data, folder) = (root.path().join("app"), root.path().join("beats"));
+    beats(&folder, &["Amber", "Birch"]);
+    fs::write(folder.join("Broken.flp"), "no project").unwrap();
+    let mut harness = launch(&data);
+    let ctx = harness.ctx.clone();
+    harness.state_mut().preview_flp(folder.join("Amber.flp"), &ctx);
+    harness.run_steps(2);
+    wait_for_project(&mut harness, "Amber");
+    for _ in 0..2 {
+        click(&mut harness, "Next beat");
+        wait_until(&mut harness, |app| {
+            app.flp_preview().loaded_project().is_none_or(|p| p.project.name() != "Amber")
+        });
+        if harness.state().flp_preview().loaded_project().is_some() {
+            break;
+        }
+    }
+    wait_for_project(&mut harness, "Birch");
+
+    // What played before does not go on behind the message.
+    harness.state_mut().preview_flp(folder.join("Broken.flp"), &ctx);
+    harness.run_steps(2);
+    wait_until(&mut harness, |app| app.flp_preview().loaded_project().is_none());
+    assert_ne!(harness.state().audio().flp_player.status(), Status::Playing);
+
+    // The page comes back after a restart.
+    harness.state_mut().on_exit(None);
+    drop(harness);
+    let mut harness = launch(&data);
+    harness.run_steps(3);
+    assert_eq!(harness.state().current(), Module::FlpManager);
+}
+
+#[test]
+fn nothing_that_was_typed_beside_the_browser_gets_lost() {
+    let root = tempfile::tempdir().unwrap();
+    let (data, folder) = (root.path().join("app"), root.path().join("beats"));
+    beats(&folder, &["Amber", "Birch"]);
+    beats(&folder.join("History"), &["Old"]);
+    write_settings(&data, &format!("[flp_manager]\nfolders = ['{}']\n", folder.display()));
+    let mut harness = launch(&data);
+    click(&mut harness, "Manager");
+    click(&mut harness, "Scan projects");
+    wait_for_scan(&mut harness);
+    let row = on_row(&harness, "Amber");
+    mouse(&mut harness, row, PointerButton::Primary, 1);
+
+    // A to-do without Enter goes to the project it was typed for.
+    harness.get_by_role_and_label(Role::TextInput, "New to-do").click();
+    harness.run_steps(3);
+    harness.event(Event::Text("louder hat".to_owned()));
+    harness.run_steps(2);
+    let row = on_row(&harness, "Birch");
+    mouse(&mut harness, row, PointerButton::Primary, 1);
+    assert_eq!(project(&harness, "Amber").todos[0].text, "louder hat");
+    assert!(project(&harness, "Birch").todos.is_empty());
+
+    // Escape in the notes leaves the search alone, and in the search it clears it.
+    click(&mut harness, "Folders");
+    let ctx = harness.ctx.clone();
+    let search = egui::Id::unique("flp_preview_search");
+    ctx.memory_mut(|memory| memory.request_focus(search));
+    harness.run_steps(3);
+    harness.event(Event::Text("amb".to_owned()));
+    harness.run_steps(3);
+    assert!(harness.query_by_role_and_label(Role::Button, "Birch").is_none());
+    harness.get_by_role_and_label(Role::MultilineTextInput, "Notes").click();
+    harness.run_steps(3);
+    harness.key_press(Key::Escape);
+    harness.run_steps(3);
+    assert!(harness.query_by_role_and_label(Role::Button, "Birch").is_none());
+    ctx.memory_mut(|memory| memory.request_focus(search));
+    harness.run_steps(3);
+    harness.key_press(Key::Escape);
+    harness.run_steps(3);
+    harness.get_by_role_and_label(Role::Button, "Birch");
+
+    // A scan never finds what is in a backup folder.
+    harness.state_mut().preview_flp(folder.join("History/Old.flp"), &ctx);
+    harness.run_steps(2);
+    wait_for_project(&mut harness, "Old");
+    click(&mut harness, "Notes");
+    assert!(harness.query_by_role_and_label(Role::Button, "Scan again").is_none());
+    let text = "“Old” is a backup. The Manager leaves those out.";
+    assert_eq!(harness.query_all_by_label(text).count(), 2);
 }
 
 /// Every button and text field that is inside `area`, or partly.

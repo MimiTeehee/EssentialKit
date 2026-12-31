@@ -30,7 +30,7 @@ use crate::{
     config::FlpManagerSettings,
     core::{
         flp_analyzer::SimpleDate,
-        flp_manager::{Phase, Project, Projects, ScanEvent, ScanJob, Todo},
+        flp_manager::{Phase, Project, Projects, ScanEvent, ScanJob, Todo, is_in_backup_folder},
         flp_parser::is_backup_flp,
         importer::now,
         module::Module,
@@ -254,6 +254,7 @@ impl State {
         if let Some(index) = self.place(&path) {
             self.open(index);
         } else {
+            self.keep_todo();
             self.open = None;
             self.unknown = Some(path);
         }
@@ -267,11 +268,22 @@ impl State {
         there.map(|project| project.path.clone()).collect()
     }
 
+    /// Adds a to-do that was typed but not added yet, before another project is shown.
+    fn keep_todo(&mut self) {
+        let text = std::mem::take(&mut self.drafts.todo).trim().to_owned();
+        if let Some(index) = self.open
+            && !text.is_empty()
+        {
+            self.change(index, |project| project.todos.push(Todo { text, done: false }));
+        }
+    }
+
     fn open(&mut self, index: usize) {
         self.unknown = None;
         if self.open == Some(index) {
             return;
         }
+        self.keep_todo();
         if let Some(project) = self.projects().get(index) {
             self.drafts = Drafts {
                 deadline: project.deadline.clone().unwrap_or_default(),
@@ -405,7 +417,11 @@ pub fn show(
         return;
     }
     if state.view == View::Projects && state.playlist.is_none() {
-        state.playlist = Some(state.playable());
+        let listed = state.playable();
+        // A project from elsewhere goes on with those beside it.
+        let backups = cx.settings.flp_scanner.include_backups;
+        let is_listed = preview.is_one_of(&listed);
+        state.playlist = Some(if is_listed { listed } else { preview.neighbours(backups) });
     }
     flp_preview::window(preview, state, ui.ctx(), cx);
     if preview.wants_step() {
@@ -518,7 +534,7 @@ fn second_click(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
         && let Some((index, project)) = state.selected()
     {
         play(state, cx, index, &project.path);
-        state.details = false;
+        state.details = !is_flp(&project.path);
     }
 }
 
@@ -935,8 +951,11 @@ fn not_listed(state: &mut State, path: &Path, ui: &mut Ui, cx: &mut PageContext<
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
     let settings = &mut cx.settings.flp_manager;
     let file = key(path);
-    let is_inside = settings.folders.iter().any(|folder| file.starts_with(key(folder)));
-    let text = if is_backup_flp(path) {
+    let mut inside =
+        settings.folders.iter().filter_map(|folder| file.strip_prefix(key(folder)).ok()).peekable();
+    let is_inside = inside.peek().is_some();
+    let is_backup = is_backup_flp(path) || (is_inside && inside.all(is_in_backup_folder));
+    let text = if is_backup {
         format!("“{name}” is a backup. The Manager leaves those out.")
     } else if !is_inside {
         format!("“{name}” is not in the Manager yet.")
@@ -946,7 +965,7 @@ fn not_listed(state: &mut State, path: &Path, ui: &mut Ui, cx: &mut PageContext<
         format!("“{name}” is not in the list yet.")
     };
     ui.add(Label::new(RichText::new(text).color(palette.muted)).wrap());
-    if is_backup_flp(path) || (is_inside && state.is_scanning()) {
+    if is_backup || (is_inside && state.is_scanning()) {
         return;
     }
     ui.add_space(4.0);

@@ -37,6 +37,7 @@ use crate::{
 
 const BOUNCE_PREVIEW_ID: i64 = -2_000_000;
 const CHANNEL_AUDITION_BASE_ID: i64 = -2_100_000;
+const SEARCH: &str = "flp_preview_search";
 const DRAG_THRESHOLD_PX: f32 = 6.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -128,6 +129,7 @@ pub struct State {
     /// The window shows the notes on the project instead of its channels.
     show_notes: bool,
     /// A text field had the focus in the last frame.
+    /// A text field other than the search had the focus.
     was_typing: bool,
     /// The project to go on to: 1 for the next, -1 for the previous one.
     step: isize,
@@ -385,6 +387,22 @@ impl State {
         listed
     }
 
+    /// The projects in the folder of the one that is open.
+    pub fn neighbours(&self, include_backups: bool) -> Vec<PathBuf> {
+        let Some(folder) = self.selected_path.as_ref().and_then(|path| path.parent()) else {
+            return Vec::new();
+        };
+        let (_, mut flps) = read_directory_contents(folder, &[], include_backups);
+        sort_entries(&mut flps, self.sort_order);
+        flps.into_iter().map(|entry| entry.path).collect()
+    }
+
+    /// Whether the project that is open is one of these.
+    pub fn is_one_of(&self, playlist: &[PathBuf]) -> bool {
+        let open = self.selected_path.as_deref().map(flp_manager::key);
+        open.is_some_and(|open| playlist.iter().any(|path| flp_manager::key(path) == open))
+    }
+
     /// Whether the user asked for the previous or next project. See [`step`](Self::step).
     pub fn wants_step(&self) -> bool {
         self.step != 0
@@ -452,6 +470,7 @@ impl State {
                     self.load_error = None;
                 }
                 Err(err) => {
+                    audio.flp_player.stop();
                     self.loaded = None;
                     self.load_error = Some(err);
                 }
@@ -705,7 +724,8 @@ pub fn browser(
                 i.key_pressed(Key::Escape),
             )
         });
-        if esc && !state.search.is_empty() {
+        // In another text field Escape only leaves that field.
+        if esc && !state.was_typing && !state.search.is_empty() {
             state.search.clear();
         } else if alt_left {
             state.navigate_back();
@@ -717,6 +737,8 @@ pub fn browser(
     }
 
     explorer_view(state, &roots, selected, ui, cx);
+    let search_has_focus = ui.memory(|memory| memory.has_focus(Id::unique(SEARCH)));
+    state.was_typing = ui.ctx().text_edit_focused() && !search_has_focus;
 }
 
 /// OpenExplorer-style directory & project browser.
@@ -1395,7 +1417,7 @@ fn explorer_toolbar(
 
             theme::draw_search_pill(
                 ui,
-                Id::unique("flp_preview_search"),
+                Id::unique(SEARCH),
                 &mut state.search,
                 "Search projects",
                 search_w,

@@ -70,6 +70,8 @@ const NAMES: &[(Option<SynthTimbre>, &[&str])] = &[
         Some(SynthTimbre::Bass),
         &[
             "bass",
+            "bassline*",
+            "synthbass",
             "808",
             "808 kick",
             "sub",
@@ -306,9 +308,39 @@ fn sum<'a>(weights: impl Iterator<Item = &'a [f64; 12]>) -> [f64; 12] {
 
 /// The sound that the name of the channel tells, or else that of its plugin or its sample.
 fn name_of(ch: &FlpChannel) -> Option<SynthTimbre> {
+    names(ch).into_iter().find_map(sound_in_name)
+}
+
+fn names(ch: &FlpChannel) -> [&str; 3] {
     let file = ch.sample_path.rsplit(['/', '\\']).next().unwrap_or("");
     let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
-    [ch.name.as_str(), ch.plugin_name.as_str(), stem].into_iter().find_map(sound_in_name)
+    [&ch.name, &ch.plugin_name, stem]
+}
+
+/// The General MIDI key of the drum in the name of a channel, if it names a single one.
+/// Such a channel plays that drum on any key, and most often on C5.
+pub fn drum_key(ch: &FlpChannel) -> Option<u16> {
+    let name = names(ch).into_iter().find(|name| sound_in_name(name).is_some())?;
+    let words = words(name, true);
+    let has = |starts: &[&str]| {
+        words.iter().any(|word| starts.iter().any(|start| word.starts_with(start)))
+    };
+    if has(&["kit", "drums"]) {
+        return None;
+    }
+    let hat = if has(&["open"]) { 46 } else { 42 };
+    let drums = [
+        (36, has(&["kick", "bassdrum"]) || (has(&["bass"]) && has(&["drum"]))),
+        (37, has(&["rim"])),
+        (38, has(&["snare"])),
+        (39, has(&["clap"])),
+        (hat, has(&["hat", "hihat", "openhat", "closedhat"])),
+        (49, has(&["crash", "cymbal"])),
+        (54, has(&["shaker", "tambourine"])),
+    ];
+    let mut named = drums.into_iter().filter(|(_, is_named)| *is_named);
+    let (key, _) = named.next()?;
+    named.next().is_none().then_some(key)
 }
 
 fn sound_in_name(name: &str) -> Option<SynthTimbre> {
@@ -797,10 +829,30 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_with_the_name_of_one_drum_plays_that_drum() {
+        for (name, plugin, key) in [
+            ("Snare", "Drumaxx", Some(38)),
+            ("Hi-Hat", "Drumaxx", Some(42)),
+            ("Open Hat 2", "", Some(46)),
+            ("Clap", "", Some(39)),
+            ("Bass Drum", "", Some(36)),
+            ("Lofi", "Kick", Some(36)),
+            ("Snare Kit", "", None),
+            ("Kick + Snare", "", None),
+            ("Percussion", "Purity", None),
+            ("Piano", "Kick", None),
+        ] {
+            assert_eq!(drum_key(&channel(0, name, plugin)), key, "{name} {plugin}");
+        }
+    }
+
+    #[test]
     fn names_tell_the_sound() {
         use SynthTimbre::{Bass, Bell, Drumkit, Lead, Piano, Pluck, Strings};
         for (name, sound) in [
             ("Pianoteq 8", Piano),
+            ("BASSLINE 2", Bass),
+            ("synthbass", Bass),
             ("PianoTeq 8", Piano),
             ("FL Keys", Piano),
             ("Addictive Keys", Piano),

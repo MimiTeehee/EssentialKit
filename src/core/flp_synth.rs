@@ -168,6 +168,8 @@ pub struct PreparedChannel {
     pub source: ChannelSourceKind,
     pub role: ChannelRole,
     pub default_timbre: SynthTimbre,
+    /// The drum that a drumkit plays on every key. See [`flp_sounds::drum_key`].
+    pub drum_key: Option<u16>,
     pub decoded: Option<DecodedSample>,
     pub raw_sample_path: String,
     pub note_count: usize,
@@ -485,6 +487,7 @@ pub fn prepare_flp(path: &Path, resolver: &SampleResolver) -> Result<PreparedFlp
             source,
             role,
             default_timbre,
+            drum_key: flp_sounds::drum_key(ch),
             decoded,
             raw_sample_path: ch.sample_path.clone(),
             note_count: ch.note_count,
@@ -1008,10 +1011,11 @@ impl FlpMixSource {
                         && ch.role == ChannelRole::Drums;
                     let length_secs = (*duration_ticks > 0)
                         .then(|| (f64::from(*duration_ticks) / self.ticks_per_sec) as f32);
+                    let drum = ch.drum_key.filter(|_| timbre == SynthTimbre::Drumkit);
                     let trigger = SynthTrigger {
                         channel_iid: *channel_iid,
                         timbre,
-                        key: *key,
+                        key: drum.unwrap_or(*key),
                         fine_pitch: *fine_pitch,
                         pan: *pan,
                         velocity: *velocity,
@@ -1741,6 +1745,7 @@ mod tests {
                 source: ChannelSourceKind::Synth(SynthTimbre::Piano),
                 role: ChannelRole::Melody,
                 default_timbre: SynthTimbre::Piano,
+                drum_key: None,
                 decoded: None,
                 raw_sample_path: String::new(),
                 note_count: 4,
@@ -1757,6 +1762,7 @@ mod tests {
                     .map_or(ChannelSourceKind::MissingSample, ChannelSourceKind::Sample),
                 role: ChannelRole::Drums,
                 default_timbre: SynthTimbre::Bass,
+                drum_key: None,
                 decoded,
                 raw_sample_path: String::new(),
                 note_count: 2,
