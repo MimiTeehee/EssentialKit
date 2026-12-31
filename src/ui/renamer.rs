@@ -8,8 +8,9 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Align, Button, Color32, Frame, Key, Label, Layout, Margin, Panel, RichText, Role,
-    ScrollArea, Sense, Spinner, TextEdit, Ui, WidgetInfo,
+    self, Align, Button, Color32, CursorIcon, Frame, Key, Label, Layout, Margin, Panel, Popup,
+    PopupCloseBehavior, RichText, Role, ScrollArea, Sense, Spinner, Stroke, StrokeKind, TextEdit,
+    Ui, WidgetInfo, pos2, vec2,
 };
 use egui_extras::{Column, TableBuilder};
 
@@ -19,10 +20,9 @@ use super::{
     rule_editor::{self, Selected},
     shortcuts,
     templates::{NameField, Names, starting_naming},
-    theme::Palette,
+    theme::{self, Palette},
     widgets::{
-        checkbox, choice, combo, dialog, empty_state, import_menu, page_row, primary_button,
-        section_title,
+        checkbox, combo, dialog, empty_state, import_menu, page_row, primary_button, section_title,
     },
 };
 use crate::{
@@ -30,7 +30,7 @@ use crate::{
     core::{
         importer::now,
         library::{Library, NameChange, NameSource, Naming},
-        naming_engine::Template,
+        naming_engine::{Case, NumberStyle, Replacement, Template},
         rename_plan::{self, Choice, DiskNames, Plan, Request, Row, Scope, Status},
         template_engine::{BUILT_IN, is_built_in},
     },
@@ -42,8 +42,6 @@ use crate::{
 enum Tab {
     #[default]
     Preview,
-    /// Only on narrow windows. Otherwise the rules are always in view.
-    Rules,
     History,
 }
 
@@ -54,7 +52,13 @@ pub struct State {
     /// What another page asked to rename.
     requested: Option<Scope>,
     tab: Tab,
+    /// Progressive disclosure: Advanced per-category rule drawer (closed by default).
+    show_rules: bool,
     scope: Scope,
+    /// Quick inline strip/replace inputs in Simple Mode.
+    quick_remove: String,
+    quick_from: String,
+    quick_to: String,
     /// Folders to choose from, and the library revision they are from.
     folders: Option<(u64, Vec<String>)>,
     choices: HashMap<i64, Choice>,
@@ -175,13 +179,11 @@ pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     refresh(state, ui, library, &naming);
 
     let wide = ui.available_width() > 700.0;
-    if wide && state.tab == Tab::Rules {
-        state.tab = Tab::Preview;
-    }
-    header(state, ui, cx, library, wide);
+    let rules_changed = is_template_changed(state, cx, &naming);
+    header(state, ui, cx, library, rules_changed);
     if state.tab == Tab::History {
         history(state, ui, cx, library);
-    } else {
+    } else if state.show_rules {
         let margin = Margin { right: 6, ..glass::SHEET };
         let side = Frame::new().inner_margin(margin);
         if wide {
@@ -198,16 +200,15 @@ pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             glass::main_sheet(ui, cx.palette, gap, |ui| {
                 preview(state, ui, cx, library, &mut naming)
             });
-        } else if state.tab == Tab::Rules {
-            side.show(ui, |ui| {
-                glass::behind(ui, cx.palette, margin);
-                rules(state, ui, cx, library, &mut naming);
-            });
         } else {
             glass::main_sheet(ui, cx.palette, Margin::ZERO, |ui| {
-                preview(state, ui, cx, library, &mut naming)
+                rules(state, ui, cx, library, &mut naming);
             });
         }
+    } else {
+        glass::main_sheet(ui, cx.palette, Margin::ZERO, |ui| {
+            preview(state, ui, cx, library, &mut naming)
+        });
     }
     prompts(state, ui, cx, &mut naming);
     if naming != before {
@@ -294,17 +295,82 @@ fn show_filtered(state: &mut State) {
         .collect();
 }
 
-fn header(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, library: &Library, wide: bool) {
+fn is_template_changed(state: &mut State, cx: &PageContext<'_>, naming: &Naming) -> bool {
+    if state.saved.as_ref().is_none_or(|(name, _)| *name != naming.template_name) {
+        let template = cx.templates.load_or_built_in(&naming.template_name).ok();
+        state.saved = Some((naming.template_name.clone(), template));
+    }
+    let saved = state.saved.as_ref().and_then(|(_, template)| template.as_ref());
+    saved != Some(&naming.template)
+}
+
+fn header(
+    state: &mut State,
+    ui: &mut Ui,
+    cx: &mut PageContext<'_>,
+    library: &Library,
+    rules_changed: bool,
+) {
+    let palette = cx.palette;
     page_row(ui, |ui| {
         ui.heading("Bulk Renamer");
         ui.add_space(8.0);
-        let mut tabs = vec![(Tab::Preview, "Preview"), (Tab::History, "History")];
-        if !wide {
-            tabs.insert(1, (Tab::Rules, "Rules"));
+        let active_tab = usize::from(state.tab == Tab::History);
+        if let Some(clicked) = theme::draw_segmented_glass_tabs(
+            ui,
+            ui.scope_id().with("renamer_tabs"),
+            &["Preview", "History"],
+            active_tab,
+            168.0,
+            30.0,
+            palette,
+        ) {
+            state.tab = if clicked == 1 { Tab::History } else { Tab::Preview };
+            if state.tab == Tab::History {
+                state.show_rules = false;
+            }
         }
-        for (tab, text) in tabs {
-            ui.selectable_value(&mut state.tab, tab, text);
+        ui.add_space(4.0);
+        // Single progressive-disclosure "Rules" drawer toggle across all window widths.
+        let (r_rect, r_resp) = ui.allocate_exact_size(vec2(72.0, 28.0), Sense::click());
+        r_resp.widget_info(|| WidgetInfo::selected(Role::Button, true, state.show_rules, "Rules"));
+        let fill = if state.show_rules {
+            palette.accent.gamma_multiply(0.22)
+        } else if r_resp.hovered() {
+            palette.raised
+        } else {
+            palette.rail
+        };
+        ui.painter().rect_filled(r_rect, 9.0, fill);
+        let edge = if state.show_rules { palette.accent } else { palette.line };
+        ui.painter().rect_stroke(r_rect, 9.0, Stroke::new(1.0, edge), StrokeKind::Inside);
+        let label_pos =
+            if rules_changed { r_rect.center() - vec2(4.0, 0.0) } else { r_rect.center() };
+        ui.painter().text(
+            label_pos,
+            egui::Align2::CENTER_CENTER,
+            "Rules",
+            if state.show_rules { theme::strong(13.0) } else { egui::FontId::proportional(13.0) },
+            palette.text,
+        );
+        if rules_changed {
+            ui.painter().circle_filled(
+                pos2(r_rect.right() - 10.0, r_rect.center().y),
+                3.0,
+                palette.accent,
+            );
         }
+        if r_resp
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Show or hide per-category naming rules and word cleanup")
+            .clicked()
+        {
+            state.show_rules = !state.show_rules;
+            if state.show_rules {
+                state.tab = Tab::Preview;
+            }
+        }
+
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let changes = state.plan.rows.iter().filter(|row| row.change.is_some()).count();
             let text = match changes {
@@ -312,7 +378,7 @@ fn header(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, library: &Li
                 _ => format!("Rename {}", format::count(changes, "sample", "samples")),
             };
             let enabled = changes > 0 && !cx.busy && state.ready();
-            let button = ui.add_enabled_ui(enabled, |ui| primary_button(ui, cx.palette, &text));
+            let button = ui.add_enabled_ui(enabled, |ui| primary_button(ui, palette, &text));
             let reason = if cx.busy {
                 "Wait for the import or rename that is running."
             } else if state.ready() {
@@ -357,8 +423,6 @@ fn rules(
     ScrollArea::vertical().id_salt("rules").auto_shrink(false).show(ui, |ui| {
         // Room for the scroll bar.
         ui.set_max_width(ui.available_width() - 8.0);
-        template_bar(state, ui, cx, naming);
-        ui.add_space(10.0);
         let delete = rule_editor::show(
             ui,
             cx.palette,
@@ -372,28 +436,68 @@ fn rules(
     });
 }
 
-fn template_bar(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, naming: &Naming) {
-    if state.saved.as_ref().is_none_or(|(name, _)| *name != naming.template_name) {
-        let template = cx.templates.load_or_built_in(&naming.template_name).ok();
-        state.saved = Some((naming.template_name.clone(), template));
+fn quick_preset_template(preset: &str) -> Option<Template> {
+    let mut base = Template::default();
+    match preset {
+        "Clean Numbered" => {
+            for rule in &mut base.rules {
+                rule.case = Case::Title;
+                rule.numbers = NumberStyle::Original;
+                rule.separator = " ".to_owned();
+                rule.word_separator = " ".to_owned();
+            }
+            Some(base)
+        }
+        "Kit Pack Caps" => {
+            for rule in &mut base.rules {
+                rule.case = Case::Upper;
+                rule.numbers = NumberStyle::Original;
+                rule.separator = "_".to_owned();
+                rule.word_separator = "_".to_owned();
+            }
+            Some(base)
+        }
+        "Keep Words, Clean Junk" => {
+            for rule in &mut base.rules {
+                rule.case = Case::Title;
+                rule.numbers = NumberStyle::Original;
+                rule.prefix.clear();
+                rule.separator.clear();
+                rule.word_separator = " ".to_owned();
+                rule.max_words = None;
+                rule.drop_category_words = false;
+            }
+            Some(base)
+        }
+        _ => None,
     }
-    let saved = state.saved.as_ref().and_then(|(_, template)| template.as_ref());
-    let changed = saved != Some(&naming.template);
-    let exists = saved.is_some();
+}
 
-    ui.label(RichText::new("Template").small().color(cx.palette.muted));
+fn template_inline(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, naming: &mut Naming) {
+    let changed = is_template_changed(state, cx, naming);
+    let exists = state.saved.as_ref().and_then(|(_, t)| t.as_ref()).is_some();
+
     let current = naming.template_name.as_str();
     let mut shown = if current.is_empty() { "None".to_owned() } else { current.to_owned() };
     if changed {
         shown.push_str(" (changed)");
     }
-    let width = ui.available_width();
     let mut picked = None;
-    combo(ui, "template", "Template", &shown, width, |ui| {
+    let mut quick_picked = None;
+    combo(ui, "template", "Template", &shown, 185.0, |ui| {
+        ui.label(RichText::new("Templates").small().color(cx.palette.muted));
         let names = state.names.get(cx.templates);
         for name in std::iter::once(BUILT_IN).chain(names.iter().map(String::as_str)) {
             if ui.selectable_label(name == current, name).clicked() {
                 picked = Some(name.to_owned());
+            }
+        }
+        ui.separator();
+        ui.label(RichText::new("Quick styles").small().color(cx.palette.muted));
+        for preset in ["Clean Numbered", "Kit Pack Caps", "Keep Words, Clean Junk"] {
+            if ui.button(preset).clicked() {
+                quick_picked = Some(preset);
+                ui.close();
             }
         }
     });
@@ -402,25 +506,18 @@ fn template_bar(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, naming
     {
         state.prompt = Some(Prompt::Load(name));
     }
-    ui.horizontal(|ui| {
-        let can_save = changed && exists && !is_built_in(current);
-        let save = ui.add_enabled(can_save, Button::new("Save"));
-        let reason = if changed {
-            "Use “Save as” to keep these rules under a name of their own."
-        } else {
-            "The rules are the same as in the template."
-        };
-        if save
-            .on_hover_text("Save the rules in this template.")
-            .on_disabled_hover_text(reason)
-            .clicked()
-        {
-            state.prompt = Some(Prompt::Overwrite);
-        }
-        if ui.button("Save as…").clicked() {
-            state.prompt = Some(Prompt::SaveAs(NameField::default()));
-        }
-    });
+    if let Some(preset) = quick_picked
+        && let Some(template) = quick_preset_template(preset)
+    {
+        naming.template = template;
+    }
+    let can_save = changed && exists && !is_built_in(current);
+    if can_save && ui.button("Save").on_hover_text("Save the rules in this template.").clicked() {
+        state.prompt = Some(Prompt::Overwrite);
+    }
+    if ui.button("Save as…").clicked() {
+        state.prompt = Some(Prompt::SaveAs(NameField::default()));
+    }
 }
 
 fn preview(
@@ -433,32 +530,119 @@ fn preview(
     let palette = cx.palette;
     ui.horizontal_wrapped(|ui| {
         scope_menu(state, ui, library);
-        let sources =
-            [(NameSource::Original, "Original filenames"), (NameSource::Current, "Current names")];
-        let shown = sources.iter().find(|(source, _)| *source == naming.source);
-        let shown = shown.map_or("", |(_, text)| text);
-        combo(ui, "source", "Start from", shown, 150.0, |ui| {
-            for (source, text) in sources {
-                choice(ui, &mut naming.source, source, text);
+        template_inline(state, ui, cx, naming);
+
+        // Quick global Case & Number style pills (applies cleanly across all rules).
+        let active_case = naming.template.rules.first().map(|r| r.case);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (case, label) in [(Case::Upper, "UPPER"), (Case::Title, "Title"), (Case::Lower, "lower")] {
+                if ui.selectable_label(active_case == Some(case), label).clicked() {
+                    for rule in &mut naming.template.rules {
+                        rule.case = case;
+                    }
+                }
             }
-        })
-        .on_hover_text(
-            "Original filenames are the ones from the import. New names then don't depend on earlier renames.",
-        );
-        checkbox(ui, &mut naming.number_repeats, "Number repeated names").on_hover_text(
-            "When a new name is already taken, adds TWO, THREE and so on. When off, such names are flagged and left alone.",
-        );
-        let references = library
-            .samples()
-            .iter()
-            .any(|sample| matches!(sample.info.location, Location::Reference(_)));
-        if references {
-            checkbox(ui, &mut state.rename_originals, "Also rename my original files")
-                .on_hover_text(
-                    "When off, samples that were not copied get their new name only in this project and in the exported kit.",
+        });
+        let active_num = naming.template.rules.first().map(|r| r.numbers);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (num, label) in [
+                (NumberStyle::Words, "Words"),
+                (NumberStyle::Original, "123"),
+                (NumberStyle::Drop, "Drop #"),
+            ] {
+                if ui.selectable_label(active_num == Some(num), label).clicked() {
+                    for rule in &mut naming.template.rules {
+                        rule.numbers = num;
+                    }
+                }
+            }
+        });
+
+        // Quick Strip / Replace popover for instant cleanup without opening full Rules.
+        let clean_btn = ui.button("Strip / Replace…");
+        Popup::menu(&clean_btn).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_width(250.0);
+            ui.label(RichText::new("Remove word from all names").small().color(palette.muted));
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut state.quick_remove)
+                        .hint_text("e.g. cymatics, @prod")
+                        .desired_width(170.0),
                 );
-        }
+                if ui.button("Add").clicked() {
+                    for part in state.quick_remove.split(',') {
+                        let word = part.trim();
+                        if !word.is_empty()
+                            && !naming.template.words.remove.iter().any(|w| w.eq_ignore_ascii_case(word))
+                        {
+                            naming.template.words.remove.push(word.to_owned());
+                        }
+                    }
+                    state.quick_remove.clear();
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(RichText::new("Replace text across all names").small().color(palette.muted));
+            ui.horizontal(|ui| {
+                ui.add(TextEdit::singleline(&mut state.quick_from).hint_text("Find").desired_width(82.0));
+                ui.label("→");
+                ui.add(TextEdit::singleline(&mut state.quick_to).hint_text("With").desired_width(82.0));
+                if ui.button("Add").clicked() && !state.quick_from.trim().is_empty() {
+                    naming.template.words.replace.push(Replacement {
+                        from: state.quick_from.trim().to_owned(),
+                        to: state.quick_to.trim().to_owned(),
+                    });
+                    state.quick_from.clear();
+                    state.quick_to.clear();
+                }
+            });
+        });
+
+        // Secondary & destructive toggles neatly tucked in Options popover.
+        ui.menu_button("Options", |ui| {
+            ui.set_min_width(220.0);
+            ui.label(RichText::new("Start from").small().color(palette.muted));
+            ui.radio_value(&mut naming.source, NameSource::Original, "Original filenames");
+            ui.radio_value(&mut naming.source, NameSource::Current, "Current names");
+            ui.separator();
+            checkbox(ui, &mut naming.number_repeats, "Number repeated names").on_hover_text(
+                "When a new name is already taken, adds TWO, THREE and so on.",
+            );
+            let references = library
+                .samples()
+                .iter()
+                .any(|sample| matches!(sample.info.location, Location::Reference(_)));
+            if references {
+                ui.separator();
+                checkbox(ui, &mut state.rename_originals, "Also rename my original files")
+                    .on_hover_text(
+                        "When off, referenced samples only rename inside this project and exported kits.",
+                    );
+            }
+        });
     });
+
+    // Proactive 1-click duplicate resolver banner when duplicates exist.
+    let dup_count = state.plan.count(Status::Duplicate);
+    if dup_count > 0 && !naming.number_repeats {
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{} duplicate name{} —",
+                    dup_count,
+                    if dup_count == 1 { "" } else { "s" }
+                ))
+                .small()
+                .color(palette.warning),
+            );
+            if ui.button("Auto-number repeats").clicked() {
+                naming.number_repeats = true;
+            }
+        });
+    }
     ui.add_space(4.0);
     status_filter(state, ui, palette);
     ui.add_space(4.0);
@@ -577,7 +761,7 @@ enum Edit {
 fn table(
     state: &mut State,
     ui: &mut Ui,
-    cx: &PageContext<'_>,
+    cx: &mut PageContext<'_>,
     library: &Library,
     source: NameSource,
 ) {
@@ -599,10 +783,12 @@ fn table(
         .cell_layout(Layout::left_to_right(Align::Center))
         .auto_shrink(false)
         .column(Column::exact(28.0))
-        .column(Column::initial(width * 0.32).at_least(90.0).clip(true))
+        .column(Column::exact(24.0))
+        .column(Column::initial(width * 0.30).at_least(90.0).clip(true))
         .column(Column::initial(width * 0.36).at_least(90.0).clip(true))
         .column(Column::remainder().at_least(70.0).clip(true))
         .header(28.0, |mut header| {
+            header.col(|_| {});
             header.col(|_| {});
             for title in [first, "New filename", "Status"] {
                 header.col(|ui| {
@@ -635,6 +821,23 @@ fn table(
                     });
                     if tick.changed() {
                         edits.push(Edit::Include(row.sample, included));
+                    }
+                });
+                table_row.col(|ui| {
+                    let playing = cx.audio.is_playing(row.sample);
+                    let glyph = if playing { "■" } else { "▶" };
+                    let color = if playing { palette.live } else { palette.muted };
+                    let play_btn =
+                        ui.add(Button::new(RichText::new(glyph).small().color(color)).frame(false));
+                    play_btn.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, format!("Audition {}", row.source))
+                    });
+                    if play_btn.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        if playing {
+                            cx.audio.player.stop();
+                        } else {
+                            cx.audio.play(library, row.sample, 0.0);
+                        }
                     }
                 });
                 table_row.col(|ui| cell(ui, &row.source, palette.text));

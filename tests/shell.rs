@@ -68,22 +68,26 @@ fn shortcuts_open_modules_and_collapse_the_sidebar() {
     let dir = tempfile::tempdir().unwrap();
     let mut harness = launch(dir.path());
     harness.run_steps(3);
+    let ctrl = Modifiers::COMMAND;
+    let ctrl_shift = Modifiers::COMMAND.plus(Modifiers::SHIFT);
     let keys = [
-        Key::Num1,
-        Key::L,
-        Key::K,
-        Key::Num2,
-        Key::Num3,
-        Key::Num4,
-        Key::Num5,
-        Key::Num6,
-        Key::Num7,
-        Key::Num8,
-        Key::Num9,
-        Key::Num0,
+        (ctrl, Key::Num1),
+        (ctrl, Key::L),
+        (ctrl_shift, Key::P),
+        (ctrl_shift, Key::O),
+        (ctrl, Key::K),
+        (ctrl, Key::Num2),
+        (ctrl, Key::Num3),
+        (ctrl, Key::Num4),
+        (ctrl, Key::Num5),
+        (ctrl, Key::Num6),
+        (ctrl, Key::Num7),
+        (ctrl, Key::Num8),
+        (ctrl, Key::Num9),
+        (ctrl, Key::Num0),
     ];
-    for (key, module) in keys.into_iter().zip(Module::ALL).rev() {
-        harness.key_press_modifiers(Modifiers::COMMAND, key);
+    for ((mods, key), module) in keys.into_iter().zip(Module::ALL).rev() {
+        harness.key_press_modifiers(mods, key);
         harness.run_steps(2);
         assert_eq!(harness.state().current(), module);
     }
@@ -393,7 +397,9 @@ fn rules_and_names_can_be_edited() {
     harness.key_press_modifiers(Modifiers::COMMAND, Key::Num3);
     wait(&mut harness);
 
-    // Change the prefix of the clap rule.
+    // Open the progressive-disclosure Rules drawer and change the prefix of the clap rule.
+    harness.get_by_role_and_label(Role::Button, "Rules").click();
+    harness.run_steps(3);
     harness.get_by_role_and_label(Role::Button, "Claps").click();
     harness.run_steps(3);
     harness.get_by_role_and_label(Role::TextInput, "Prefix").scroll_to_me();

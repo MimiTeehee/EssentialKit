@@ -345,6 +345,11 @@ impl RumbleApp {
     }
 
     pub fn navigate(&mut self, module: Module) {
+        if module.is_fl_project() {
+            self.settings.sidebar_fl_open = true;
+        } else if module.is_kit_maker() {
+            self.settings.sidebar_kit_open = true;
+        }
         if self.current != module {
             tracing::debug!(?module, "navigate");
             self.current = module;

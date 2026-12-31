@@ -12,6 +12,8 @@ use crate::core::module::Module;
 pub enum Command {
     Dashboard,
     FlpScanner,
+    FlpPreview,
+    FlpOrganizer,
     Kit,
     Library,
     BulkRenamer,
@@ -39,9 +41,11 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 28] = [
         Self::Dashboard,
         Self::FlpScanner,
+        Self::FlpPreview,
+        Self::FlpOrganizer,
         Self::Kit,
         Self::Library,
         Self::BulkRenamer,
@@ -73,6 +77,8 @@ impl Command {
         match module {
             Module::Dashboard => Self::Dashboard,
             Module::FlpScanner => Self::FlpScanner,
+            Module::FlpPreview => Self::FlpPreview,
+            Module::FlpOrganizer => Self::FlpOrganizer,
             Module::Kit => Self::Kit,
             Module::Library => Self::Library,
             Module::BulkRenamer => Self::BulkRenamer,
@@ -111,9 +117,12 @@ impl Command {
 
     const fn default_chord(self) -> Chord {
         const CTRL: Modifiers = Modifiers::COMMAND;
+        const CTRL_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
         let (modifiers, key) = match self {
             Self::Dashboard => (CTRL, Key::Num1),
             Self::FlpScanner => (CTRL, Key::L),
+            Self::FlpPreview => (CTRL_SHIFT, Key::P),
+            Self::FlpOrganizer => (CTRL_SHIFT, Key::O),
             Self::Kit => (CTRL, Key::K),
             Self::Library => (CTRL, Key::Num2),
             Self::BulkRenamer => (CTRL, Key::Num3),

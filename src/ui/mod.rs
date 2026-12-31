@@ -3,6 +3,8 @@
 
 pub mod backups;
 pub mod clipboard;
+pub mod flp_organizer;
+pub mod flp_preview;
 pub mod flp_scanner;
 mod folder_builder;
 pub mod fonts;
@@ -182,6 +184,8 @@ pub struct PageContext<'a> {
 #[derive(Default)]
 pub struct PageState {
     pub flp_scanner: flp_scanner::State,
+    pub flp_preview: flp_preview::State,
+    pub flp_organizer: flp_organizer::State,
     library: library::State,
     renamer: renamer::State,
     audio_preview: audio_preview::State,
@@ -227,6 +231,8 @@ pub fn show_page(module: Module, state: &mut PageState, ui: &mut Ui, cx: &mut Pa
     match module {
         Module::Dashboard => dashboard::show(ui, cx),
         Module::FlpScanner => flp_scanner::show(&mut state.flp_scanner, ui, cx),
+        Module::FlpPreview => flp_preview::show(&mut state.flp_preview, ui, cx),
+        Module::FlpOrganizer => flp_organizer::show(&mut state.flp_organizer, ui, cx),
         Module::Kit => kit_screen::show(state, ui, cx),
         Module::Library => library::show(&mut state.library, ui, cx),
         Module::BulkRenamer => renamer::show(&mut state.renamer, ui, cx),

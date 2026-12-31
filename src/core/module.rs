@@ -8,6 +8,8 @@ pub enum Module {
     #[default]
     Dashboard,
     FlpScanner,
+    FlpPreview,
+    FlpOrganizer,
     Kit,
     Library,
     BulkRenamer,
@@ -21,9 +23,11 @@ pub enum Module {
 }
 
 impl Module {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::Dashboard,
         Self::FlpScanner,
+        Self::FlpPreview,
+        Self::FlpOrganizer,
         Self::Kit,
         Self::Library,
         Self::BulkRenamer,
@@ -36,10 +40,31 @@ impl Module {
         Self::Settings,
     ];
 
+    pub const fn is_fl_project(self) -> bool {
+        matches!(self, Self::FlpScanner | Self::FlpPreview | Self::FlpOrganizer)
+    }
+
+    pub const fn is_kit_maker(self) -> bool {
+        matches!(
+            self,
+            Self::Library
+                | Self::AudioPreview
+                | Self::BulkRenamer
+                | Self::FolderBuilder
+                | Self::ImageManager
+                | Self::Kit
+                | Self::NfoEditor
+                | Self::Templates
+                | Self::ExportStudio
+        )
+    }
+
     pub const fn title(self) -> &'static str {
         match self {
             Self::Dashboard => "Dashboard",
             Self::FlpScanner => "FLP Scanner",
+            Self::FlpPreview => "FLP Preview",
+            Self::FlpOrganizer => "FLP Organizer",
             Self::Kit => "Kit Studio",
             Self::Library => "Library",
             Self::BulkRenamer => "Bulk Renamer",
@@ -57,16 +82,18 @@ impl Module {
         match self {
             Self::Dashboard => "Where a session starts",
             Self::FlpScanner => "Scan FL Studio projects and rank your most-used samples",
+            Self::FlpPreview => "Audition FL Studio projects in seconds without opening FL Studio",
+            Self::FlpOrganizer => "Analyze your folder layout and sort FLP projects safely",
             Self::Kit => "Style folders and see them as in FL Studio",
             Self::Library => "Import samples and sort them into categories",
-            Self::BulkRenamer => "Rename whole batches with rules you control",
+            Self::BulkRenamer => "Rename batches cleanly with presets or custom rules",
             Self::AudioPreview => "Listen to samples and see their waveforms",
             Self::FolderBuilder => "Design the folder structure of a kit",
             Self::ImageManager => "Give folders their own artwork",
             Self::NfoEditor => "Set how folders look in the FL Studio browser",
             Self::Templates => "Reuse naming, folder and NFO setups",
             Self::ExportStudio => "Write the finished kit to disk",
-            Self::Settings => "Appearance, startup and local storage",
+            Self::Settings => "Appearance, audio, kit defaults and local storage",
         }
     }
 }

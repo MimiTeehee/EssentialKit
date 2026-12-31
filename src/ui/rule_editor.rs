@@ -1,8 +1,8 @@
 //! The naming rules of a project: the list, and the form for one rule.
 
 use eframe::egui::{
-    Align, Align2, Button, DragAndDrop, DragValue, FontId, Grid, Id, Layout, Margin, Rect,
-    Response, RichText, Role, Sense, Stroke, TextEdit, Ui, WidgetInfo, pos2, vec2,
+    Align, Align2, Button, CollapsingHeader, DragAndDrop, DragValue, FontId, Grid, Id, Layout,
+    Margin, Rect, Response, RichText, Role, Sense, Stroke, TextEdit, Ui, WidgetInfo, pos2, vec2,
 };
 
 use super::{
@@ -254,90 +254,128 @@ fn row_background(ui: &Ui, palette: Palette, rect: Rect, response: &Response, se
     }
 }
 
-/// Draws the form. Returns whether to give its style to every rule.
+/// Draws the form in 3 progressive-disclosure sections so beatmakers aren't hit
+/// with a 15-field wall. Returns whether to give its style to every rule.
 fn form(ui: &mut Ui, palette: Palette, rule: &mut Rule, categories: &[Category]) -> bool {
     let mut spread = false;
-    field(ui, palette, "Rule name", "", |ui| text(ui, &mut rule.name, ""));
-    let every = "Every category";
-    field(ui, palette, "Category", "", |ui| {
-        let shown = rule.category.clone().unwrap_or_else(|| every.to_owned());
-        let width = ui.available_width();
-        combo(ui, "category", "Category", &shown, width, |ui| {
-            choice(ui, &mut rule.category, None, every);
-            let known = categories.iter().any(|c| Some(&c.name) == rule.category.as_ref());
-            for category in categories {
-                let value = Some(category.name.clone());
-                choice(ui, &mut rule.category, value, &category.name);
-            }
-            // From a template that was made in another project.
-            if let Some(other) = rule.category.clone().filter(|_| !known) {
-                choice(ui, &mut rule.category, Some(other.clone()), &other);
-            }
-        })
-    });
-    word_list(
-        ui,
-        palette,
-        "Only names with",
-        "Any name, or for example: open",
-        &mut rule.only_with,
-    );
-
-    heading(ui, palette, "Parts of the name");
-    let hint = "Used as typed. {category} becomes the category's name.";
-    field(ui, palette, "Prefix", hint, |ui| text(ui, &mut rule.prefix, "None"));
-    field(ui, palette, "Between prefix and name", "Spaces count.", |ui| {
-        text(ui, &mut rule.separator, "Nothing")
-    });
-    // A field with only a space in it looks empty.
-    let blank = !rule.word_separator.is_empty() && rule.word_separator.trim().is_empty();
-    let label = if blank { "Between words (a space)" } else { "Between words" };
-    field(ui, palette, label, "Spaces count.", |ui| text(ui, &mut rule.word_separator, "Nothing"));
-    let hint = format!("Added at the end as typed. Spaces and {CATEGORY} work here too.");
-    field(ui, palette, "Suffix", &hint, |ui| text(ui, &mut rule.suffix, "None"));
-
-    heading(ui, palette, "Style");
-    options(ui, palette, "Letters", &mut rule.case, &CASES);
-    options(ui, palette, "Numbers", &mut rule.numbers, &NUMBERS);
-    if ui
-        .button("Use this style in every rule")
-        .on_hover_text("Copies letters, numbers and both separators to all rules.")
-        .clicked()
-    {
-        spread = true;
+    // Live rule summary strip at top of the rule inspector.
+    let summary = describe(rule);
+    if !summary.is_empty() {
+        ui.label(RichText::new(summary).small().color(palette.accent));
+        ui.add_space(4.0);
     }
 
-    heading(ui, palette, "Words to keep");
-    checkbox(ui, &mut rule.drop_category_words, "Leave out words that repeat the category")
-        .on_hover_text("“Clap” in a clap's name, for example.");
-    ui.horizontal(|ui| {
-        let mut limited = rule.max_words.is_some();
-        if checkbox(ui, &mut limited, "Keep at most").changed() {
-            rule.max_words = limited.then_some(1);
-        }
-        let mut count = rule.max_words.unwrap_or(1);
-        let drag = DragValue::new(&mut count).range(0..=20).speed(0.05);
-        let drag = ui.add_enabled(limited, drag);
-        drag.widget_info(|| WidgetInfo::labeled(Role::SpinButton, limited, "Word limit"));
-        if drag.changed() {
-            rule.max_words = Some(count);
-        }
-        ui.label(if count == 1 { "word" } else { "words" });
-    });
-    if rule.max_words.is_some() {
-        let ends = [(TakeFrom::Start, "Start of the name"), (TakeFrom::End, "End of the name")];
-        options(ui, palette, "Take them from the", &mut rule.take_from, &ends);
-    }
-    options(ui, palette, "Order", &mut rule.order, &ORDERS);
+    let section_hdr =
+        |title: &str| RichText::new(title).font(theme::strong(13.5)).color(palette.text);
 
-    heading(ui, palette, "Words of this rule");
-    dictionary(ui, palette, &mut rule.words);
+    // Section 1: Match & Format (open by default — covers 90% of edits).
+    CollapsingHeader::new(section_hdr("Match & Format"))
+        .id_salt("rule_match_format")
+        .default_open(true)
+        .show(ui, |ui| {
+            field(ui, palette, "Rule name", "", |ui| text(ui, &mut rule.name, ""));
+            let every = "Every category";
+            field(ui, palette, "Category", "", |ui| {
+                let shown = rule.category.clone().unwrap_or_else(|| every.to_owned());
+                let width = ui.available_width();
+                combo(ui, "category", "Category", &shown, width, |ui| {
+                    choice(ui, &mut rule.category, None, every);
+                    let known = categories.iter().any(|c| Some(&c.name) == rule.category.as_ref());
+                    for category in categories {
+                        let value = Some(category.name.clone());
+                        choice(ui, &mut rule.category, value, &category.name);
+                    }
+                    if let Some(other) = rule.category.clone().filter(|_| !known) {
+                        choice(ui, &mut rule.category, Some(other.clone()), &other);
+                    }
+                })
+            });
+            let hint = "Used as typed. {category} becomes the category's name.";
+            field(ui, palette, "Prefix", hint, |ui| text(ui, &mut rule.prefix, "None"));
+            let hint = format!("Added at the end as typed. Spaces and {CATEGORY} work here too.");
+            field(ui, palette, "Suffix", &hint, |ui| text(ui, &mut rule.suffix, "None"));
+            options(ui, palette, "Letters", &mut rule.case, &CASES);
+            options(ui, palette, "Numbers", &mut rule.numbers, &NUMBERS);
+        });
+
+    ui.add_space(4.0);
+    // Section 2: Separators & Word Limits (collapsed by default).
+    CollapsingHeader::new(section_hdr("Separators & Word Limits"))
+        .id_salt("rule_separators_limits")
+        .default_open(false)
+        .show(ui, |ui| {
+            word_list(
+                ui,
+                palette,
+                "Only names with",
+                "Any name, or for example: open",
+                &mut rule.only_with,
+            );
+            field(ui, palette, "Between prefix and name", "Spaces count.", |ui| {
+                text(ui, &mut rule.separator, "Nothing")
+            });
+            let blank = !rule.word_separator.is_empty() && rule.word_separator.trim().is_empty();
+            let label = if blank { "Between words (a space)" } else { "Between words" };
+            field(ui, palette, label, "Spaces count.", |ui| {
+                text(ui, &mut rule.word_separator, "Nothing")
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Quick:").small().color(palette.muted));
+                for (lbl, val) in [("Space", " "), ("-", "-"), ("_", "_")] {
+                    if ui.selectable_label(rule.word_separator == val, lbl).clicked() {
+                        rule.word_separator = val.to_owned();
+                    }
+                }
+            });
+            checkbox(ui, &mut rule.drop_category_words, "Leave out words that repeat the category")
+                .on_hover_text("“Clap” in a clap's name, for example.");
+            ui.horizontal(|ui| {
+                let mut limited = rule.max_words.is_some();
+                if checkbox(ui, &mut limited, "Keep at most").changed() {
+                    rule.max_words = limited.then_some(1);
+                }
+                let mut count = rule.max_words.unwrap_or(1);
+                let drag = DragValue::new(&mut count).range(0..=20).speed(0.05);
+                let drag = ui.add_enabled(limited, drag);
+                drag.widget_info(|| WidgetInfo::labeled(Role::SpinButton, limited, "Word limit"));
+                if drag.changed() {
+                    rule.max_words = Some(count);
+                }
+                ui.label(if count == 1 { "word" } else { "words" });
+            });
+            if rule.max_words.is_some() {
+                let ends =
+                    [(TakeFrom::Start, "Start of the name"), (TakeFrom::End, "End of the name")];
+                options(ui, palette, "Take them from the", &mut rule.take_from, &ends);
+            }
+            options(ui, palette, "Order", &mut rule.order, &ORDERS);
+            if ui
+                .button("Use this style in every rule")
+                .on_hover_text("Copies letters, numbers and both separators to all rules.")
+                .clicked()
+            {
+                spread = true;
+            }
+        });
+
+    ui.add_space(4.0);
+    // Section 3: Word Cleanup (collapsed by default, with live count badge).
+    let cleanup_count = rule.words.preserve.len()
+        + rule.words.remove.len()
+        + rule.words.priority.len()
+        + rule.words.replace.len();
+    let cleanup_title = if cleanup_count > 0 {
+        format!("Word Cleanup ({cleanup_count})")
+    } else {
+        "Word Cleanup".to_owned()
+    };
+    CollapsingHeader::new(section_hdr(&cleanup_title))
+        .id_salt("rule_word_cleanup")
+        .default_open(false)
+        .show(ui, |ui| {
+            dictionary(ui, palette, &mut rule.words);
+        });
     spread
-}
-
-fn heading(ui: &mut Ui, palette: Palette, title: &str) {
-    ui.add_space(8.0);
-    section_title(ui, palette, title);
 }
 
 /// A small label above a control.

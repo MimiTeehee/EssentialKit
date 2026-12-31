@@ -192,6 +192,10 @@ pub struct Settings {
     pub reopen_last_page: bool,
     pub last_page: Module,
     pub sidebar_collapsed: bool,
+    /// Whether the `FL PROJECTS` sidebar group is expanded.
+    pub sidebar_fl_open: bool,
+    /// Whether the `KIT MAKER` sidebar group is expanded.
+    pub sidebar_kit_open: bool,
     /// Whether things move, or are simply there.
     pub animations: bool,
     pub sidebar_width: f32,
@@ -231,6 +235,8 @@ impl Default for Settings {
             reopen_last_page: true,
             last_page: Module::Dashboard,
             sidebar_collapsed: false,
+            sidebar_fl_open: true,
+            sidebar_kit_open: true,
             animations: true,
             sidebar_width: 224.0,
             reopen_last_project: true,
