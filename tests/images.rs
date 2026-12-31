@@ -252,3 +252,58 @@ fn missing_and_bad_files_are_pointed_out() {
     wait(&mut harness, "no message", |app| app.query_by_label(message).is_some());
     assert_eq!(assigned(library(&harness)), [None, Some("blue.png"), None, None]);
 }
+
+#[test]
+fn dragging_preview_reframes_image_inline() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = project(dir.path());
+    let tall = dir.path().join("tall.png");
+    image::RgbImage::from_pixel(600, 500, image::Rgb([40, 120, 220])).save(&tall).unwrap();
+    let mut harness = launch(dir.path(), file);
+
+    click(&mut harness, "Kicks: No image");
+    add(&mut harness, &[&tall], ImageUse::Folder(Some(1)));
+    // Wait until the preview texture is loaded so the interactive well is drawn.
+    wait(&mut harness, "preview did not become ready", |app| {
+        app.query_by_label_contains("Frame for tall.png").is_some()
+    });
+
+    // Pick Slim (300×50) so a horizontal slice is framed vertically.
+    click(&mut harness, "Layout Slim");
+    let before_crop = library(&harness).image_cut(Some(1)).unwrap().crop;
+    assert_eq!(before_crop.width, 600);
+    assert_eq!(before_crop.height, 100);
+    assert!(before_crop.y > 0);
+
+    // Drag downward directly inside the Image Manager preview box to pan the image down
+    // (moving the crop window upward toward y = 0) without opening the Crop modal.
+    let preview_rect = harness.get_by_label_contains("Frame for tall.png").rect();
+    let from = preview_rect.center();
+    let to = from + eframe::egui::vec2(0.0, 24.0);
+    let button = |pos: Pos2, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    harness.event(Event::PointerMoved(from));
+    harness.event(button(from, true));
+    harness.run_steps(2);
+    for step in 1..=4 {
+        harness.event(Event::PointerMoved(from + (to - from) * (step as f32 / 4.0)));
+        harness.run_steps(1);
+    }
+    harness.event(button(to, false));
+    harness.run_steps(4);
+
+    let after_crop = library(&harness).image_cut(Some(1)).unwrap().crop;
+    assert!(
+        after_crop.y < before_crop.y,
+        "expected downward drag to pull upper part of image into frame: before={before_crop:?} after={after_crop:?}"
+    );
+    assert_eq!(after_crop.size(), before_crop.size(), "panning must preserve layout crop size");
+    assert!(
+        harness.query_by_label("Crop & Resize").is_none(),
+        "inline pan should not open the Crop & Resize modal"
+    );
+}

@@ -17,6 +17,7 @@ use super::{
     widgets::{choice, combo, primary_button},
 };
 use crate::{
+    config::SavedGradient,
     core::{
         folder_engine::Structure,
         gradient::{self, Gradient},
@@ -42,21 +43,26 @@ const PRESETS: [(&str, Color); 12] = [
     ("Gray", Color::new(0x98, 0xA6, 0xAF)),
 ];
 
-pub(super) const GRADIENTS: [(&str, Gradient); 8] = [
+pub(super) const GRADIENTS: [(&str, Gradient); 12] = [
     ("Ember", between(0xFF_C8_57, 0xE5_38_3B)),
-    ("Sunset", between(0xFF_8A_3D, 0xC2_4B_D6)),
-    ("Berry", between(0xFF_6F_A8, 0x7B_5C_F0)),
+    ("FL Amber", between(0xFF_B0_20, 0xFF_5E_3A)),
+    ("808 Crimson", between(0xFF_6B_8B, 0xFF_3B_5C)),
+    ("Trap Neon", between(0x2E_F2_D0, 0xB5_6B_FF)),
+    ("Acid Lime", between(0xD4_FF_4A, 0x2E_D5_73)),
+    ("Gold Plate", between(0xFF_E5_7F, 0xF5_9E_0B)),
     ("Ocean", between(0x4F_E0_D0, 0x3D_6B_F2)),
-    ("Forest", between(0xD6_E8_5A, 0x2F_A3_6B)),
-    ("Ice", between(0xF4_FB_FF, 0x5A_B2_F2)),
-    ("Violet", between(0xE3_C4_FF, 0x7A_45_E0)),
-    ("Smoke", between(0xF5_F1_E8, 0x7D_77_6E)),
+    ("Phonk Violet", between(0xF4_72_B6, 0x9D_6C_FF)),
+    ("PluggnB Cloud", between(0xFF_C2_E2, 0x8A_B4_FF)),
+    ("Drill Chrome", between(0xE2_E8_F0, 0x7E_A1_C4)),
+    ("Tape Warmth", between(0xFD_BA_74, 0xE0_7A_5F)),
+    ("Sunset", between(0xFF_8A_3D, 0xC2_4B_D6)),
 ];
 
 /// Seen with one theme that made every name white.
 const THEMES: &str = "Some FL Studio themes hide these colors. The default theme shows them.";
 
 pub(super) const MAX_SAVED: usize = 24;
+pub(super) const MAX_SAVED_GRADIENTS: usize = 12;
 
 const fn between(start: u32, end: u32) -> Gradient {
     const fn color(rgb: u32) -> Color {
@@ -340,10 +346,25 @@ fn spread(
         *end = picked;
         state.typed = [None, None];
     }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Presets").small().color(palette.muted));
+        if !is_known_gradient(cx.settings, state.gradient)
+            && cx.settings.nfo.gradients.len() < MAX_SAVED_GRADIENTS
+            && ui
+                .add(Button::new(RichText::new("+ Save").small()).frame(false))
+                .on_hover_text("Save this gradient as a preset")
+                .clicked()
+        {
+            add_saved_gradient(cx.settings, state.gradient);
+        }
+    });
+    let mut forget_gradient = None;
+    let saved_gradients = cx.settings.nfo.gradients.clone();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         for (name, preset) in GRADIENTS {
-            let (rect, response) = ui.allocate_exact_size(vec2(54.0, 24.0), Sense::click());
+            let (rect, response) = ui.allocate_exact_size(vec2(54.0, 22.0), Sense::click());
             let chosen = state.gradient == preset;
             response.widget_info(|| {
                 WidgetInfo::selected(Role::Button, true, chosen, format!("{name} gradient"))
@@ -355,7 +376,30 @@ fn spread(
                 state.typed = [None, None];
             }
         }
+        for (idx, saved) in saved_gradients.iter().enumerate() {
+            let preset = Gradient::new(saved.start, saved.end);
+            let name = format!("Saved {} → {}", saved.start.to_hex(), saved.end.to_hex());
+            let (rect, response) = ui.allocate_exact_size(vec2(54.0, 22.0), Sense::click());
+            let chosen = state.gradient == preset;
+            response.widget_info(|| WidgetInfo::selected(Role::Button, true, chosen, &name));
+            fade(ui, rect.shrink(3.0), preset);
+            outline(ui, palette, rect, chosen, response.hovered() || response.has_focus());
+            let clicked = response.clicked();
+            response.on_hover_text(format!("{name}\nRight-click to forget")).context_menu(|ui| {
+                if ui.button("Forget this gradient").clicked() {
+                    forget_gradient = Some(idx);
+                    ui.close();
+                }
+            });
+            if clicked {
+                state.gradient = preset;
+                state.typed = [None, None];
+            }
+        }
     });
+    if let Some(idx) = forget_gradient {
+        cx.settings.nfo.gradients.remove(idx);
+    }
 
     ui.add_space(4.0);
     let (kit, active) = (subject.kit, subject.active);
@@ -529,5 +573,19 @@ pub(super) fn add_saved(settings: &mut crate::config::Settings, color: Color) {
     let saved = &mut settings.nfo.colors;
     if saved.len() < MAX_SAVED && !saved.contains(&color) {
         saved.push(color);
+    }
+}
+
+/// Whether a gradient already appears in built-in presets or saved custom presets.
+pub(super) fn is_known_gradient(settings: &crate::config::Settings, gradient: Gradient) -> bool {
+    GRADIENTS.iter().any(|(_, preset)| *preset == gradient)
+        || settings.nfo.gradients.iter().any(|g| g.start == gradient.start && g.end == gradient.end)
+}
+
+/// Saves a custom gradient preset in settings.
+pub(super) fn add_saved_gradient(settings: &mut crate::config::Settings, gradient: Gradient) {
+    if !is_known_gradient(settings, gradient) && settings.nfo.gradients.len() < MAX_SAVED_GRADIENTS
+    {
+        settings.nfo.gradients.push(SavedGradient { start: gradient.start, end: gradient.end });
     }
 }

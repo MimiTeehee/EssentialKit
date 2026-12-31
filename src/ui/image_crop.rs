@@ -2,7 +2,7 @@
 //! that the Image Manager shows as well.
 
 use eframe::egui::{
-    Align, Button, Color32, CursorIcon, DragValue, Label, Layout, Mesh, Painter, Pos2, Rect,
+    Align, Button, Color32, CursorIcon, DragValue, Key, Label, Layout, Mesh, Painter, Pos2, Rect,
     Response, RichText, Role, Sense, Shape, Stroke, StrokeKind, TextureHandle, Ui, Vec2,
     WidgetInfo, pos2, vec2,
 };
@@ -142,7 +142,34 @@ impl CropWindow {
         };
 
         let current = self.editor.cut().crop;
-        let grip_at = |at: Pos2| grip(on_screen(current), at, shown, zoom);
+        let space_or_middle = ui.input(|i| i.key_down(Key::Space) || i.pointer.middle_down());
+        let grip_at = |at: Pos2| {
+            if space_or_middle { Grip::Inside } else { grip(on_screen(current), at, shown, zoom) }
+        };
+        if response.hovered() {
+            let scroll_y = ui.input_mut(|i| {
+                let delta = i.smooth_scroll_delta.y;
+                if delta.abs() > 0.01 {
+                    i.smooth_scroll_delta.y = 0.0;
+                }
+                delta
+            });
+            if scroll_y.abs() > 0.01 {
+                let [iw, ih] = self.editor.image();
+                let factor = (1.0 - scroll_y * 0.0025).clamp(0.75, 1.35);
+                let new_w = ((current.width as f32 * factor).round() as u32).clamp(16.min(iw), iw);
+                let new_h = ((current.height as f32 * factor).round() as u32).clamp(16.min(ih), ih);
+                let cx = current.x as f32 + current.width as f32 * 0.5;
+                let cy = current.y as f32 + current.height as f32 * 0.5;
+                let nx = (cx - new_w as f32 * 0.5)
+                    .round()
+                    .clamp(0.0, iw.saturating_sub(new_w) as f32) as u32;
+                let ny = (cy - new_h as f32 * 0.5)
+                    .round()
+                    .clamp(0.0, ih.saturating_sub(new_h) as f32) as u32;
+                self.editor.set_crop(Crop { x: nx, y: ny, width: new_w, height: new_h });
+            }
+        }
         if response.drag_started()
             && let Some(at) = ui.input(|input| input.pointer.press_origin())
         {

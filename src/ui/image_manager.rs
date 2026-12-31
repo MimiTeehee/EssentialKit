@@ -1,12 +1,16 @@
 //! The folders of the kit on the left. On the right the image of the selected
 //! folder, and below it every image of the project.
 
-use std::{path::PathBuf, sync::mpsc::TryRecvError};
+use std::{
+    path::PathBuf,
+    sync::mpsc::TryRecvError,
+    time::{Duration, Instant},
+};
 
 use eframe::egui::{
-    self, Align, Align2, Button, Context, DragValue, FontId, Frame, Label, Layout, Margin, Panel,
-    Rect, Response, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder,
-    WidgetInfo, pos2, vec2,
+    self, Align, Align2, Button, Color32, Context, CursorIcon, DragValue, FontId, Frame, Label,
+    Layout, Margin, Panel, Rect, Response, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind,
+    Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
 
 use super::{
@@ -28,7 +32,7 @@ use crate::{
         export_kit::ExportOptions,
         folder_engine::Structure,
         image_engine::{ImageEvent, ImageJob, ImageRequest, KitImage},
-        image_fit::{Cut, Fit, FitEditor, HEIGHT, MAX_SIDE},
+        image_fit::{Crop, Cut, Fit, FitEditor, HEIGHT, MAX_SIDE},
         image_layout::Layout as ImageLayout,
         importer::Problem,
         library::{Library, LibraryError},
@@ -51,6 +55,117 @@ pub enum ImageUse {
     Replace(i64),
 }
 
+const SCROLL_COMMIT: Duration = Duration::from_millis(300);
+const MIN_CROP_SIDE: f32 = 16.0;
+const MAX_REFRAME_ZOOM: f32 = 8.0;
+
+/// Transient floating-point pan & zoom state for inline preview reframing,
+/// preventing integer crop rounding drift during drag/scroll gestures.
+struct Reframe {
+    folder: Option<i64>,
+    image_id: i64,
+    center: [f32; 2],
+    crop_size: [f32; 2],
+    base_size: [f32; 2],
+    editor: FitEditor,
+    dragging: bool,
+    commit_at: Option<Instant>,
+    dirty: bool,
+}
+
+impl Reframe {
+    fn from_library(library: &Library, folder: Option<i64>, image: &Image) -> Self {
+        let editor = editor(library, folder, image);
+        let [iw, ih] = image.info.dimensions().map(|s| s.max(1) as f32);
+        let crop = editor.cut().crop;
+        let crop_size = [crop.width.max(1) as f32, crop.height.max(1) as f32];
+        let center = [crop.x as f32 + crop_size[0] * 0.5, crop.y as f32 + crop_size[1] * 0.5];
+        let scale_to_fit = (iw / crop_size[0]).min(ih / crop_size[1]);
+        let base_size =
+            [(crop_size[0] * scale_to_fit).min(iw), (crop_size[1] * scale_to_fit).min(ih)];
+        Self {
+            folder,
+            image_id: image.id,
+            center,
+            crop_size,
+            base_size,
+            editor,
+            dragging: false,
+            commit_at: None,
+            dirty: false,
+        }
+    }
+
+    fn zoom_level(&self) -> f32 {
+        (self.base_size[0] / self.crop_size[0].max(1.0)).max(1.0)
+    }
+
+    fn max_zoom(&self) -> f32 {
+        (self.base_size[0] / MIN_CROP_SIDE)
+            .min(self.base_size[1] / MIN_CROP_SIDE)
+            .clamp(1.0, MAX_REFRAME_ZOOM)
+    }
+
+    fn is_whole_image(&self) -> bool {
+        let [iw, ih] = self.editor.image().map(|s| s.max(1) as f32);
+        self.crop_size[0] >= iw - 0.5 && self.crop_size[1] >= ih - 0.5
+    }
+
+    fn pan(&mut self, dx: f32, dy: f32) {
+        self.center[0] += dx;
+        self.center[1] += dy;
+        self.sync_crop();
+    }
+
+    fn set_zoom(&mut self, target_zoom: f32, anchor: [f32; 2]) {
+        let zoom = target_zoom.clamp(1.0, self.max_zoom());
+        let new_size = [self.base_size[0] / zoom, self.base_size[1] / zoom];
+        let rx = new_size[0] / self.crop_size[0].max(1.0);
+        let ry = new_size[1] / self.crop_size[1].max(1.0);
+        self.center[0] = anchor[0] + (self.center[0] - anchor[0]) * rx;
+        self.center[1] = anchor[1] + (self.center[1] - anchor[1]) * ry;
+        self.crop_size = new_size;
+        self.sync_crop();
+    }
+
+    fn reset_frame(&mut self) {
+        let [iw, ih] = self.editor.image().map(|s| s.max(1) as f32);
+        if let Some(layout) = self.editor.layout() {
+            let centered = layout.fit(self.editor.image(), None);
+            let crop = centered.crop.unwrap_or(Crop::whole(self.editor.image()));
+            self.crop_size = [crop.width.max(1) as f32, crop.height.max(1) as f32];
+            self.base_size = self.crop_size;
+            self.center = [iw * 0.5, ih * 0.5];
+            self.editor.set_crop(crop);
+        } else {
+            self.crop_size = [iw, ih];
+            self.base_size = [iw, ih];
+            self.center = [iw * 0.5, ih * 0.5];
+            self.editor.set_crop(Crop::whole(self.editor.image()));
+        }
+        self.dirty = true;
+    }
+
+    fn sync_crop(&mut self) {
+        let [iw, ih] = self.editor.image().map(|s| s.max(1) as f32);
+        self.crop_size[0] = self.crop_size[0].clamp(1.0, iw);
+        self.crop_size[1] = self.crop_size[1].clamp(1.0, ih);
+        let half_w = self.crop_size[0] * 0.5;
+        let half_h = self.crop_size[1] * 0.5;
+        self.center[0] = self.center[0].clamp(half_w, (iw - half_w).max(half_w));
+        self.center[1] = self.center[1].clamp(half_h, (ih - half_h).max(half_h));
+
+        let width = self.crop_size[0].round().clamp(1.0, iw) as u32;
+        let height = self.crop_size[1].round().clamp(1.0, ih) as u32;
+        let max_x = (iw as u32).saturating_sub(width);
+        let max_y = (ih as u32).saturating_sub(height);
+        let x = ((self.center[0] - width as f32 * 0.5).round().max(0.0) as u32).min(max_x);
+        let y = ((self.center[1] - height as f32 * 0.5).round().max(0.0) as u32).min(max_y);
+        self.editor.set_crop(Crop { x, y, width, height });
+        self.dirty = true;
+    }
+}
+
 #[derive(Default)]
 pub struct State {
     /// The project this state belongs to.
@@ -65,6 +180,8 @@ pub struct State {
     pub(super) choosing_cover: bool,
     /// The size of a folder's image while it is typed or dragged.
     sizing: Option<(Option<i64>, FitEditor)>,
+    /// Transient inline pan/zoom framing on the preview surface.
+    reframe: Option<Reframe>,
     /// The height for all images while it is typed or dragged.
     height: Option<u32>,
     running: Option<Running>,
@@ -512,9 +629,32 @@ fn page(
     state.image = state.image.filter(|id| library.image(*id).is_some());
     keys(state, ui, library, edits);
     finish_sizing(state, library, edits);
+    finish_reframe(state, ui, library, edits);
     state.with_previews(ui, library, |state, previews, ui| {
         panels(state, previews, ui, cx, library, structure, edits);
     });
+}
+
+/// Flushes an inline pan/zoom reframe when the user switches folders, replaces the
+/// image, or when the scroll-zoom debounce settles.
+fn finish_reframe(state: &mut State, ui: &Ui, library: &Library, edits: &mut Vec<Edit>) {
+    let Some(reframe) = &state.reframe else { return };
+    let still_same = reframe.folder == state.folder
+        && library.image_of(reframe.folder).is_some_and(|image| {
+            image.id == reframe.image_id && image.info.dimensions() == reframe.editor.image()
+        });
+    let due = !reframe.dragging && reframe.commit_at.is_some_and(|when| Instant::now() >= when);
+    if !still_same || due {
+        if let Some(reframe) = state.reframe.take()
+            && reframe.dirty
+            && library.image_of(reframe.folder).is_some_and(|image| image.id == reframe.image_id)
+        {
+            edits.push(Edit::Fit(reframe.folder, reframe.editor.fit()));
+        }
+    } else if let Some(when) = reframe.commit_at {
+        let wait = when.saturating_duration_since(Instant::now());
+        ui.ctx().request_repaint_after(wait);
+    }
 }
 
 /// Stores a size that was typed for a folder which is no longer shown.
@@ -802,13 +942,30 @@ fn selected_folder(
         if let Some(image) = image {
             let path = library.image_path(image);
             let texture = previews.get(&key(image), path, true);
+            let interactive = problem.is_none();
+            let active_cut = state
+                .reframe
+                .as_ref()
+                .filter(|r| r.folder == state.folder && r.image_id == image.id)
+                .map(|r| r.editor.cut())
+                .or_else(|| library.image_cut(state.folder));
+            let shown_cut = shown(image, active_cut);
+            let slot = rect.shrink(8.0);
+            let paint_scale =
+                (slot.width() / shown_cut.size.x).min(slot.height() / shown_cut.size.y).min(1.0);
+            let drawn_rect = Rect::from_center_size(slot.center(), shown_cut.size * paint_scale);
+
             if texture.is_none() && problem.is_none() {
-                // Painted, because a widget would move what is beside it.
                 let middle = Rect::from_center_size(rect.center(), vec2(24.0, 24.0));
                 egui::Spinner::new().paint_at(ui, middle);
             }
-            let shown = shown(image, library.image_cut(state.folder));
-            paint(ui, texture, shown, rect.shrink(8.0), problem.is_some().then_some(palette));
+            paint(ui, texture, shown_cut, slot, problem.is_some().then_some(palette));
+
+            if interactive {
+                reframe_preview(
+                    state, ui, palette, library, image, rect, drawn_rect, active_cut, edits,
+                );
+            }
         } else {
             let font = FontId::proportional(14.0);
             let center = rect.center();
@@ -864,6 +1021,245 @@ fn selected_folder(
             });
         });
     });
+}
+
+/// Direct-manipulation pan & scroll-to-zoom on the Image Manager preview well,
+/// with an uncluttered idle surface and a compact bottom-right hover capsule.
+#[allow(clippy::too_many_arguments, reason = "keeps preview framing helper local and readable")]
+fn reframe_preview(
+    state: &mut State,
+    ui: &mut Ui,
+    palette: Palette,
+    library: &Library,
+    image: &Image,
+    rect: Rect,
+    drawn_rect: Rect,
+    active_cut: Option<Cut>,
+    edits: &mut Vec<Edit>,
+) {
+    let pointer = ui.ctx().pointer_hover_pos();
+    let dragging_now = state
+        .reframe
+        .as_ref()
+        .is_some_and(|r| r.folder == state.folder && r.image_id == image.id && r.dragging);
+    let well_hovered = dragging_now || pointer.is_some_and(|p| rect.contains(p));
+
+    let current_reframe =
+        state.reframe.as_ref().filter(|r| r.folder == state.folder && r.image_id == image.id);
+    let probe = if current_reframe.is_none() {
+        Some(Reframe::from_library(library, state.folder, image))
+    } else {
+        None
+    };
+    let active_ref = current_reframe.or(probe.as_ref()).expect("reframe probe present");
+    let zoom_level = active_ref.zoom_level();
+    let cropped = active_cut.is_some_and(|cut| cut.crop != Crop::whole(image.info.dimensions()));
+
+    // Compact hover/active bottom-right glass capsule: [-] [1.0× / Reset] [+]
+    let capsule_w = 114.0_f32.min((rect.width() - 16.0).max(60.0));
+    let capsule_h = 24.0;
+    let capsule_rect = Rect::from_min_size(
+        pos2(rect.right() - capsule_w - 8.0, rect.bottom() - capsule_h - 8.0),
+        vec2(capsule_w, capsule_h),
+    );
+    let mut capsule_clicked = false;
+    if well_hovered && rect.width() >= 130.0 && rect.height() >= 60.0 {
+        let mut action: Option<i8> = None;
+        let fill = if palette.dark {
+            Color32::from_rgba_unmultiplied(18, 22, 30, 215)
+        } else {
+            Color32::from_rgba_unmultiplied(245, 247, 252, 230)
+        };
+        ui.painter().rect_filled(capsule_rect, 12.0, fill);
+        ui.painter().rect_stroke(
+            capsule_rect,
+            12.0,
+            Stroke::new(1.0, palette.line),
+            StrokeKind::Inside,
+        );
+        let btn_w = 26.0;
+        let mid_w = (capsule_w - btn_w * 2.0).max(36.0);
+        let minus_r = Rect::from_min_size(capsule_rect.min, vec2(btn_w, capsule_h));
+        let mid_r =
+            Rect::from_min_size(pos2(minus_r.right(), capsule_rect.top()), vec2(mid_w, capsule_h));
+        let plus_r =
+            Rect::from_min_size(pos2(mid_r.right(), capsule_rect.top()), vec2(btn_w, capsule_h));
+
+        let draw_cap_btn = |ui: &mut Ui, r: Rect, id_salt: &str, text: &str, tip: &str| -> bool {
+            let resp = ui.interact(r, ui.scope_id().with(("reframe_cap", id_salt)), Sense::click());
+            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, tip));
+            if resp.hovered() {
+                ui.painter().rect_filled(r.shrink(2.0), 9.0, palette.hover);
+            }
+            ui.painter().text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                text,
+                theme::strong(11.5),
+                if resp.hovered() { palette.text } else { palette.muted },
+            );
+            resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip).clicked()
+        };
+
+        if draw_cap_btn(ui, minus_r, "out", "−", "Zoom out") {
+            action = Some(-1);
+        }
+        let mid_label = if zoom_level > 1.03 {
+            format!("{zoom_level:.1}×")
+        } else if cropped {
+            "Reset".to_owned()
+        } else {
+            "1.0×".to_owned()
+        };
+        if draw_cap_btn(ui, mid_r, "reset", &mid_label, "Reset framing") {
+            action = Some(0);
+        }
+        if draw_cap_btn(ui, plus_r, "in", "+", "Zoom in") {
+            action = Some(1);
+        }
+        if let Some(op) = action {
+            capsule_clicked = true;
+            let mut next = state
+                .reframe
+                .take()
+                .filter(|r| r.folder == state.folder && r.image_id == image.id)
+                .unwrap_or_else(|| Reframe::from_library(library, state.folder, image));
+            match op {
+                -1 => next.set_zoom(next.zoom_level() / 1.25, next.center),
+                1 => next.set_zoom(next.zoom_level() * 1.25, next.center),
+                _ => next.reset_frame(),
+            }
+            edits.push(Edit::Fit(state.folder, next.editor.fit()));
+            state.reframe = None;
+        }
+    } else if !well_hovered && zoom_level > 1.03 && rect.width() >= 100.0 {
+        let badge =
+            Rect::from_min_size(pos2(rect.right() - 44.0, rect.bottom() - 24.0), vec2(36.0, 18.0));
+        ui.painter().rect_filled(badge, 9.0, Color32::from_black_alpha(150));
+        ui.painter().text(
+            badge.center(),
+            Align2::CENTER_CENTER,
+            format!("{zoom_level:.1}×"),
+            FontId::proportional(10.5),
+            Color32::from_rgb(0xF5, 0xF5, 0xF7),
+        );
+    }
+
+    let id = ui.scope_id().with(("image_preview_frame", state.folder, image.id));
+    let response = ui.interact(rect, id, Sense::click_and_drag());
+    response.widget_info(|| {
+        WidgetInfo::labeled(
+            Role::Image,
+            true,
+            format!("Frame for {}. Drag to pan, scroll to zoom", image.info.name),
+        )
+    });
+
+    if response.double_clicked() && !capsule_clicked {
+        state.reframe = None;
+        state.start_crop(library, &[state.folder]);
+        return;
+    }
+
+    let press_in_capsule = ui
+        .input(|i| i.pointer.press_origin())
+        .is_some_and(|p| well_hovered && capsule_rect.contains(p));
+
+    if response.drag_started() && !capsule_clicked && !press_in_capsule {
+        let mut reframe = state
+            .reframe
+            .take()
+            .filter(|r| r.folder == state.folder && r.image_id == image.id)
+            .unwrap_or_else(|| Reframe::from_library(library, state.folder, image));
+        if reframe.is_whole_image() {
+            // Engage a gentle 1.25× framing zoom so dragging a fresh image moves immediately.
+            reframe.set_zoom(1.25, reframe.center);
+        }
+        reframe.dragging = true;
+        reframe.commit_at = None;
+        state.reframe = Some(reframe);
+    }
+
+    if response.dragged()
+        && let Some(reframe) = state
+            .reframe
+            .as_mut()
+            .filter(|r| r.folder == state.folder && r.image_id == image.id && r.dragging)
+    {
+        let delta = response.drag_delta();
+        if delta != egui::Vec2::ZERO {
+            let cut = reframe.editor.cut();
+            let px_x = cut.crop.width.max(1) as f32 / drawn_rect.width().max(1.0);
+            let px_y = cut.crop.height.max(1) as f32 / drawn_rect.height().max(1.0);
+            // Natural direct manipulation: dragging image down shifts crop window up.
+            reframe.pan(-delta.x * px_x, -delta.y * px_y);
+        }
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    } else if state
+        .reframe
+        .as_ref()
+        .is_some_and(|r| r.folder == state.folder && r.image_id == image.id && r.dragging)
+    {
+        if let Some(mut reframe) = state.reframe.take() {
+            reframe.dragging = false;
+            if reframe.dirty {
+                edits.push(Edit::Fit(state.folder, reframe.editor.fit()));
+            }
+        }
+    } else if response.hovered() && !pointer.is_some_and(|p| capsule_rect.contains(p)) {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+    }
+
+    // Scroll-to-zoom over the preview well, consuming scroll delta so the gallery does not scroll.
+    if response.hovered() {
+        let scroll_y = ui.input_mut(|i| {
+            let delta = i.smooth_scroll_delta.y;
+            if delta.abs() > 0.01 {
+                i.smooth_scroll_delta.y = 0.0;
+            }
+            delta
+        });
+        if scroll_y.abs() > 0.01 {
+            let reframe = state
+                .reframe
+                .get_or_insert_with(|| Reframe::from_library(library, state.folder, image));
+            if reframe.folder != state.folder || reframe.image_id != image.id {
+                *reframe = Reframe::from_library(library, state.folder, image);
+            }
+            let cut = reframe.editor.cut();
+            let anchor = pointer
+                .map(|p| {
+                    let fx =
+                        ((p.x - drawn_rect.left()) / drawn_rect.width().max(1.0)).clamp(0.0, 1.0);
+                    let fy =
+                        ((p.y - drawn_rect.top()) / drawn_rect.height().max(1.0)).clamp(0.0, 1.0);
+                    [
+                        cut.crop.x as f32 + fx * cut.crop.width as f32,
+                        cut.crop.y as f32 + fy * cut.crop.height as f32,
+                    ]
+                })
+                .unwrap_or(reframe.center);
+            let factor = (1.0 + scroll_y * 0.0025).clamp(0.75, 1.35);
+            reframe.set_zoom(reframe.zoom_level() * factor, anchor);
+            reframe.commit_at = Some(Instant::now() + SCROLL_COMMIT);
+            ui.ctx().request_repaint_after(SCROLL_COMMIT);
+        }
+    }
+
+    if well_hovered && rect.width() >= 250.0 && rect.height() >= 80.0 {
+        let hint_rect =
+            Rect::from_min_size(pos2(rect.left() + 8.0, rect.bottom() - 24.0), vec2(142.0, 18.0));
+        if hint_rect.right() + 6.0 < capsule_rect.left() {
+            ui.painter().rect_filled(hint_rect, 9.0, Color32::from_black_alpha(135));
+            ui.painter().text(
+                hint_rect.center(),
+                Align2::CENTER_CENTER,
+                "Drag to pan · Scroll zoom",
+                FontId::proportional(10.5),
+                Color32::from_rgb(0xE2, 0xE8, 0xF0),
+            );
+        }
+    }
 }
 
 /// The size of the selected folder's image in FL Studio. Stored once a change is
