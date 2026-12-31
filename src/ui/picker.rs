@@ -43,6 +43,10 @@ pub enum Pick {
     FlpFolders,
     /// Single `.flp` project file to audition in FLP Preview.
     FlpFile,
+    /// Destination library root folder for FLP Organizer.
+    FlpOrganizerRoot,
+    /// Separate inbox folder to sort into FLP Organizer's root.
+    FlpOrganizerInbox,
     /// Extra sample/drum search folder for resolving moved `.flp` samples.
     FlpSearchFolder,
     /// Default destination folder for backup archives.
@@ -176,6 +180,16 @@ fn show(dialog: FileDialog, pick: &Pick) -> Vec<PathBuf> {
             .set_title("Open FL Studio project (.flp) to preview")
             .add_filter("FL Studio Project", &["flp"])
             .pick_file()
+            .into_iter()
+            .collect(),
+        Pick::FlpOrganizerRoot => dialog
+            .set_title("Choose FL Studio projects root folder to organize")
+            .pick_folder()
+            .into_iter()
+            .collect(),
+        Pick::FlpOrganizerInbox => dialog
+            .set_title("Choose inbox folder of unsorted .flp files")
+            .pick_folder()
             .into_iter()
             .collect(),
         Pick::FlpSearchFolder => {

@@ -1075,7 +1075,7 @@ pub fn parse_flp_bytes_with_mode(data: &[u8], project: &mut FlpProject, mode: Pa
     }
 }
 
-fn is_backup_flp(path: &Path) -> bool {
+pub fn is_backup_flp(path: &Path) -> bool {
     let lower = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
     lower.contains("(autosaved") || lower.contains("(overwritten")
 }

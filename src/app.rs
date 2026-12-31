@@ -270,6 +270,10 @@ impl RumbleApp {
         &mut self.pages.flp_preview
     }
 
+    pub fn flp_organizer_mut(&mut self) -> &mut ui::flp_organizer::State {
+        &mut self.pages.flp_organizer
+    }
+
     pub fn preview_flp(&mut self, path: PathBuf, ctx: &Context) {
         self.pages.flp_preview.open_file(path, &self.settings.flp_scanner, ctx, true);
         self.navigate(Module::FlpPreview);
@@ -277,6 +281,10 @@ impl RumbleApp {
 
     pub fn is_scanning_flps(&self) -> bool {
         self.pages.flp_scanner.is_scanning()
+    }
+
+    pub fn is_organizing_flps(&self) -> bool {
+        self.pages.flp_organizer.is_analyzing()
     }
 
     pub fn is_backing_up(&self) -> bool {
@@ -676,6 +684,8 @@ impl RumbleApp {
                 self.pages.flp_preview.open_file(path, &self.settings.flp_scanner, ctx, true);
                 self.navigate(Module::FlpPreview);
             }
+            Action::ChooseFlpOrganizerRoot => self.pick = Some(Pick::FlpOrganizerRoot),
+            Action::ChooseFlpOrganizerInbox => self.pick = Some(Pick::FlpOrganizerInbox),
             Action::ChooseFlpSearchFolder => self.pick = Some(Pick::FlpSearchFolder),
             Action::ImportFlpSamples(paths) => {
                 if !paths.is_empty() {
@@ -1708,6 +1718,7 @@ impl RumbleApp {
         self.poll_backup(ctx);
         self.pages.flp_scanner.poll(self.settings.flp_scanner.min_projects);
         self.pages.flp_preview.poll(&mut self.audio);
+        self.pages.flp_organizer.poll();
         if let Some(check) = &self.missing_check {
             match check.try_recv() {
                 Ok(missing) => {
@@ -1769,6 +1780,12 @@ impl RumbleApp {
                         true,
                     );
                     self.navigate(Module::FlpPreview);
+                }
+                (Pick::FlpOrganizerRoot, Some(folder)) => {
+                    self.pages.flp_organizer.set_root_dir(folder.clone());
+                }
+                (Pick::FlpOrganizerInbox, Some(folder)) => {
+                    self.pages.flp_organizer.set_inbox_dir(folder.clone());
                 }
                 (Pick::FlpSearchFolder, Some(folder)) => {
                     if folder.is_dir()
@@ -2145,6 +2162,7 @@ impl eframe::App for RumbleApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.pages.flp_scanner.stop();
+        self.pages.flp_organizer.stop();
         self.finish_backup(&Context::default());
         self.finish_import();
         self.finish_export();

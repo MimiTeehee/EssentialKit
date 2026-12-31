@@ -16,6 +16,8 @@ pub struct AppPaths {
     pub templates_dir: PathBuf,
     /// Where the user can put custom fonts.
     pub fonts_dir: PathBuf,
+    /// Persistent undo journals for FLP Organizer batches.
+    pub history_dir: PathBuf,
     /// Waveforms that can be made again at any time.
     pub waveforms_dir: PathBuf,
 }
@@ -35,6 +37,7 @@ impl AppPaths {
                 waveforms_dir: dirs.data_local_dir().join("waveforms"),
                 templates_dir: dirs.data_dir().join("templates"),
                 fonts_dir: dirs.data_dir().join("fonts"),
+                history_dir: dirs.data_dir().join("history"),
                 exports_dir: UserDirs::new()
                     .and_then(|user| user.document_dir().map(|dir| dir.join("EssentialKit Kits")))
                     .unwrap_or_else(|| dirs.data_local_dir().join("kits")),
@@ -60,6 +63,7 @@ impl AppPaths {
             waveforms_dir: root.join("waveforms"),
             templates_dir: root.join("templates"),
             fonts_dir: root.join("fonts"),
+            history_dir: root.join("history"),
             projects_dir: root.join("projects"),
             exports_dir: root.join("kits"),
             backups_dir: root.join("backups"),

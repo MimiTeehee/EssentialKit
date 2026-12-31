@@ -13,6 +13,7 @@ pub mod duplicates;
 pub mod export_engine;
 pub mod export_kit;
 pub mod flp_analyzer;
+pub mod flp_organizer;
 pub mod flp_parser;
 pub mod flp_resolver;
 pub mod flp_synth;

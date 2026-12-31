@@ -137,6 +137,10 @@ pub enum Action {
     ChooseFlpFile,
     /// Jump to FLP Preview and audition a specific `.flp` project immediately.
     PreviewFlp(PathBuf),
+    /// Choose the root FLP folder for FLP Organizer.
+    ChooseFlpOrganizerRoot,
+    /// Choose a separate inbox folder for FLP Organizer.
+    ChooseFlpOrganizerInbox,
     /// Add an extra sample search folder to the FLP Scanner.
     ChooseFlpSearchFolder,
     /// Import selected resolved samples from the FLP Scanner into the project.
