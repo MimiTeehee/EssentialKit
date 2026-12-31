@@ -890,6 +890,7 @@ pub fn draw_search_pill(
             .id(id)
             .frame(egui::Frame::NONE)
             .desired_width(edit_r.width())
+            .align(egui::Align2::LEFT_CENTER)
             .hint_text(egui::RichText::new(hint).size(12.0).color(palette.muted)),
     );
 
