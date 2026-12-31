@@ -75,6 +75,7 @@ fn shortcuts_open_modules_and_collapse_the_sidebar() {
         (ctrl, Key::L),
         (ctrl_shift, Key::P),
         (ctrl_shift, Key::O),
+        (ctrl_shift, Key::M),
         (ctrl, Key::K),
         (ctrl, Key::Num2),
         (ctrl, Key::Num3),

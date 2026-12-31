@@ -10,6 +10,7 @@ pub enum Module {
     FlpScanner,
     FlpPreview,
     FlpOrganizer,
+    FlpManager,
     Kit,
     Library,
     BulkRenamer,
@@ -23,11 +24,12 @@ pub enum Module {
 }
 
 impl Module {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Dashboard,
         Self::FlpScanner,
         Self::FlpPreview,
         Self::FlpOrganizer,
+        Self::FlpManager,
         Self::Kit,
         Self::Library,
         Self::BulkRenamer,
@@ -41,7 +43,10 @@ impl Module {
     ];
 
     pub const fn is_fl_project(self) -> bool {
-        matches!(self, Self::FlpScanner | Self::FlpPreview | Self::FlpOrganizer)
+        matches!(
+            self,
+            Self::FlpScanner | Self::FlpPreview | Self::FlpOrganizer | Self::FlpManager
+        )
     }
 
     pub const fn is_kit_maker(self) -> bool {
@@ -65,6 +70,7 @@ impl Module {
             Self::FlpScanner => "FLP Scanner",
             Self::FlpPreview => "FLP Preview",
             Self::FlpOrganizer => "FLP Organizer",
+            Self::FlpManager => "FLP Manager",
             Self::Kit => "Kit Studio",
             Self::Library => "Library",
             Self::BulkRenamer => "Bulk Renamer",
@@ -84,6 +90,7 @@ impl Module {
             Self::FlpScanner => "Rank samples across .flp projects",
             Self::FlpPreview => "Audition .flp projects",
             Self::FlpOrganizer => "Organize .flp projects by folder layout",
+            Self::FlpManager => "Track how far along your projects are, from any DAW",
             Self::Kit => "Style folders and see them as in FL Studio",
             Self::Library => "Import samples and sort them into categories",
             Self::BulkRenamer => "Rename batches cleanly with presets or custom rules",

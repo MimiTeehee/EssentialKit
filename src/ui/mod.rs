@@ -4,6 +4,7 @@
 pub mod backups;
 pub mod clipboard;
 pub mod dnd;
+pub mod flp_manager;
 pub mod flp_organizer;
 pub mod flp_preview;
 pub mod flp_scanner;
@@ -151,6 +152,8 @@ pub enum Action {
     ChooseFlpOrganizerInbox,
     /// Pick an additional subfolder to exclude from FLP Organizer.
     ChooseFlpOrganizerExclude,
+    /// Add folders with projects of any DAW to the FLP Manager.
+    ChooseProjectFolders,
     /// Add an extra sample search folder to the FLP Scanner.
     ChooseFlpSearchFolder,
     /// Import selected resolved samples from the FLP Scanner into the project.
@@ -204,6 +207,7 @@ pub struct PageState {
     pub flp_scanner: flp_scanner::State,
     pub flp_preview: flp_preview::State,
     pub flp_organizer: flp_organizer::State,
+    pub flp_manager: flp_manager::State,
     library: library::State,
     renamer: renamer::State,
     audio_preview: audio_preview::State,
@@ -251,6 +255,7 @@ pub fn show_page(module: Module, state: &mut PageState, ui: &mut Ui, cx: &mut Pa
         Module::FlpScanner => flp_scanner::show(&mut state.flp_scanner, ui, cx),
         Module::FlpPreview => flp_preview::show(&mut state.flp_preview, ui, cx),
         Module::FlpOrganizer => flp_organizer::show(&mut state.flp_organizer, ui, cx),
+        Module::FlpManager => flp_manager::show(&mut state.flp_manager, ui, cx),
         Module::Kit => kit_screen::show(state, ui, cx),
         Module::Library => library::show(&mut state.library, ui, cx),
         Module::BulkRenamer => renamer::show(&mut state.renamer, ui, cx),

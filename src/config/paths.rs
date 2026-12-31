@@ -18,12 +18,15 @@ pub struct AppPaths {
     pub fonts_dir: PathBuf,
     /// Persistent undo journals for FLP Organizer batches.
     pub history_dir: PathBuf,
+    /// What the user keeps track of in the FLP Manager.
+    pub flp_manager_file: PathBuf,
     /// Waveforms that can be made again at any time.
     pub waveforms_dir: PathBuf,
 }
 
 impl AppPaths {
     /// On Windows: `%APPDATA%\EssentialKit\config`, `%APPDATA%\EssentialKit\data\templates`,
+    /// `%APPDATA%\EssentialKit\data\flp-manager.toml`,
     /// `%LOCALAPPDATA%\EssentialKit\data\logs` and `waveforms`, and
     /// `Documents\EssentialKit Projects`, `Documents\EssentialKit Kits`,
     /// `Documents\EssentialKit Backups`.
@@ -38,6 +41,7 @@ impl AppPaths {
                 templates_dir: dirs.data_dir().join("templates"),
                 fonts_dir: dirs.data_dir().join("fonts"),
                 history_dir: dirs.data_dir().join("history"),
+                flp_manager_file: dirs.data_dir().join("flp-manager.toml"),
                 exports_dir: UserDirs::new()
                     .and_then(|user| user.document_dir().map(|dir| dir.join("EssentialKit Kits")))
                     .unwrap_or_else(|| dirs.data_local_dir().join("kits")),
@@ -64,6 +68,7 @@ impl AppPaths {
             templates_dir: root.join("templates"),
             fonts_dir: root.join("fonts"),
             history_dir: root.join("history"),
+            flp_manager_file: root.join("flp-manager.toml"),
             projects_dir: root.join("projects"),
             exports_dir: root.join("kits"),
             backups_dir: root.join("backups"),

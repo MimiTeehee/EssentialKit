@@ -16,6 +16,7 @@ integration tests can use the engines and the shell without opening a window.
         flp_analyzer.rs cancellable multi-folder .flp usage ranking, date filter, and EDM/Trap style
         flp_synth.rs    pure-Rust 4-timbre synth + sample-locked resolved WAV playback engine (`FlpPlayer`)
         flp_organizer.rs hierarchy inference, 3-stage recording detector, safe mover & persistent undo journal
+        flp_manager.rs  finds projects of any DAW, and keeps phase, notes, to-dos and deadline of each
         library.rs      an open project: samples and categories (images in library/)
         importer.rs     finds, checks and copies audio on a worker thread
         audio_file.rs   duration, validity and decoding of one audio file
@@ -59,6 +60,7 @@ integration tests can use the engines and the shell without opening a window.
         flp_scanner.rs  dedicated FLP Scanner page with ranked table, waveforms, ambiguity resolver
         flp_preview.rs  instant FLP Preview deck with timeline/piano-roll, transport pill & channel mixer
         flp_organizer.rs guided 4-step FLP Organizer with convention inference, diff preview & 1-click undo
+        flp_manager.rs  FLP Manager: list of projects by phase, with an inspector for notes and to-dos
         backups.rs      Backups & Restore dialog for projects, drumkits, settings & templates
         widgets.rs      shared building blocks
         glass.rs        Tahoe backdrop, Liquid Glass panels, cards and rows
@@ -95,6 +97,7 @@ integration tests can use the engines and the shell without opening a window.
     tests/flp_scanner.rs scans synthetic .flp projects and imports selected drums in the real shell
     tests/flp_preview.rs auditions synthetic .flp beats with synth + real WAV drums & sibling bounce
     tests/flp_organizer.rs infers hierarchy, moves beats/recordings safely, and verifies 1-click undo
+    tests/flp_manager.rs tracks projects of several DAWs in the real shell, and finds the notes again
     tests/shell.rs  drives the real shell: clicks, shortcuts, persistence
     tests/import.rs imports real audio into real projects
     tests/rename.rs renames real files, with clashes, undo and crashes

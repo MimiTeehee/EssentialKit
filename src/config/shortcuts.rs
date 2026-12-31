@@ -14,6 +14,7 @@ pub enum Command {
     FlpScanner,
     FlpPreview,
     FlpOrganizer,
+    FlpManager,
     Kit,
     Library,
     BulkRenamer,
@@ -41,11 +42,12 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::Dashboard,
         Self::FlpScanner,
         Self::FlpPreview,
         Self::FlpOrganizer,
+        Self::FlpManager,
         Self::Kit,
         Self::Library,
         Self::BulkRenamer,
@@ -79,6 +81,7 @@ impl Command {
             Module::FlpScanner => Self::FlpScanner,
             Module::FlpPreview => Self::FlpPreview,
             Module::FlpOrganizer => Self::FlpOrganizer,
+            Module::FlpManager => Self::FlpManager,
             Module::Kit => Self::Kit,
             Module::Library => Self::Library,
             Module::BulkRenamer => Self::BulkRenamer,
@@ -123,6 +126,7 @@ impl Command {
             Self::FlpScanner => (CTRL, Key::L),
             Self::FlpPreview => (CTRL_SHIFT, Key::P),
             Self::FlpOrganizer => (CTRL_SHIFT, Key::O),
+            Self::FlpManager => (CTRL_SHIFT, Key::M),
             Self::Kit => (CTRL, Key::K),
             Self::Library => (CTRL, Key::Num2),
             Self::BulkRenamer => (CTRL, Key::Num3),

@@ -175,6 +175,15 @@ impl Default for FlpScannerSettings {
     }
 }
 
+/// Where the FLP Manager looks for projects.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlpManagerSettings {
+    pub folders: Vec<PathBuf>,
+    /// File endings without a dot that count as projects too.
+    pub types: Vec<String>,
+}
+
 /// User preferences, stored as TOML. Missing keys take their default, so older
 /// files keep working as settings are added.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -217,6 +226,7 @@ pub struct Settings {
     /// Where manual backup ZIPs go. `None` is [`AppPaths::backups_dir`](super::AppPaths).
     pub backup_folder: Option<PathBuf>,
     pub flp_scanner: FlpScannerSettings,
+    pub flp_manager: FlpManagerSettings,
     pub nfo: NfoSettings,
     pub images: ImageSettings,
     pub preview: PreviewSettings,
@@ -250,6 +260,7 @@ impl Default for Settings {
             export_folder: None,
             backup_folder: None,
             flp_scanner: FlpScannerSettings::default(),
+            flp_manager: FlpManagerSettings::default(),
             nfo: NfoSettings::default(),
             images: ImageSettings::default(),
             preview: PreviewSettings::default(),

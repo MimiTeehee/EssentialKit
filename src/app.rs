@@ -201,6 +201,8 @@ impl RumbleApp {
         };
         let system_output = matches!(output, Output::System);
         let audio = Audio::new(ctx, output, &paths.waveforms_dir, settings.audio.volume);
+        let (flp_manager, unread) = ui::flp_manager::State::load(&paths.flp_manager_file);
+        let problems: Vec<_> = loaded.problem.into_iter().chain(unread).collect();
         let mut app = Self {
             audio,
             paths,
@@ -228,7 +230,7 @@ impl RumbleApp {
             current,
             pages: PageState::default(),
             font,
-            notice: loaded.problem.map(Notice::from),
+            notice: (!problems.is_empty()).then(|| Notice::from(problems.join(" "))),
             library: None,
             import: None,
             missing_check: None,
@@ -245,6 +247,7 @@ impl RumbleApp {
             wallpaper_rx: None,
             last_wp_check: None,
         };
+        app.pages.flp_manager = flp_manager;
         app.apply_look(ctx);
         if let Some(file) = app.settings.open_project.take()
             && app.settings.reopen_last_project
@@ -285,6 +288,10 @@ impl RumbleApp {
     pub fn preview_flp(&mut self, path: PathBuf, ctx: &Context) {
         self.pages.flp_preview.open_file(path, &self.settings.flp_scanner, ctx, true);
         self.navigate(Module::FlpPreview);
+    }
+
+    pub fn flp_manager(&self) -> &ui::flp_manager::State {
+        &self.pages.flp_manager
     }
 
     pub fn is_scanning_flps(&self) -> bool {
@@ -706,6 +713,7 @@ impl RumbleApp {
                 let start = self.pages.flp_organizer.root_dir().map(Path::to_path_buf);
                 self.pick = Some(Pick::FlpOrganizerExclude(start));
             }
+            Action::ChooseProjectFolders => self.pick = Some(Pick::ProjectFolders),
             Action::ChooseFlpSearchFolder => self.pick = Some(Pick::FlpSearchFolder),
             Action::ImportFlpSamples(paths) => {
                 if !paths.is_empty() {
@@ -1700,6 +1708,22 @@ impl RumbleApp {
         }
     }
 
+    /// Stores what the FLP Manager keeps track of, once the user has stopped
+    /// changing it.
+    fn store_projects(&mut self, ctx: &Context) {
+        match self.pages.flp_manager.store(false) {
+            Ok(Some(wait)) => ctx.request_repaint_after(wait),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::error!(%error, "project notes were not stored");
+                self.report(format!(
+                    "Your project notes were not saved: {error}. The app will try again."
+                ));
+                ctx.request_repaint();
+            }
+        }
+    }
+
     fn poll_audio(&mut self, ctx: &Context) {
         self.audio.poll(ctx, self.library.as_ref());
         let Some(id) = self.audio.player.sample() else { return };
@@ -1739,6 +1763,7 @@ impl RumbleApp {
         self.pages.flp_scanner.poll(self.settings.flp_scanner.min_projects);
         self.pages.flp_preview.poll(&mut self.audio);
         self.pages.flp_organizer.poll();
+        self.pages.flp_manager.poll();
         if let Some(check) = &self.missing_check {
             match check.try_recv() {
                 Ok(missing) => {
@@ -1833,6 +1858,9 @@ impl RumbleApp {
                 (Pick::FlpOrganizerExclude(_), Some(folder)) => {
                     self.pages.flp_organizer.exclude_dir(folder.clone());
                 }
+                (Pick::ProjectFolders, _) => {
+                    self.pages.flp_manager.add_folders(paths, &mut self.settings.flp_manager, ctx);
+                }
                 (Pick::FlpSearchFolder, Some(folder)) => {
                     if folder.is_dir()
                         && !self.settings.flp_scanner.search_dirs.iter().any(|d| d == folder)
@@ -1892,6 +1920,11 @@ impl RumbleApp {
                     self.settings.flp_scanner.flp_dirs.push(dir);
                 }
             }
+        } else if self.current == Module::FlpManager
+            && !dropped.is_empty()
+            && dropped.iter().all(|p| p.is_dir())
+        {
+            self.pages.flp_manager.add_folders(dropped, &mut self.settings.flp_manager, ctx);
         } else if self.library.is_some() && !spots.is_empty() && only_images(&dropped) {
             if let Some((_, folder)) = spot {
                 self.add_images(dropped, ImageUse::Folder(folder), ctx);
@@ -2186,6 +2219,7 @@ impl RumbleApp {
         self.save_when_settled(&ctx);
         self.store_naming(&ctx);
         self.store_nfos(&ctx);
+        self.store_projects(&ctx);
         self.schedule_live_sync(&ctx);
     }
 }
@@ -2209,6 +2243,10 @@ impl eframe::App for RumbleApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.pages.flp_scanner.stop();
         self.pages.flp_organizer.stop();
+        self.pages.flp_manager.stop();
+        if let Err(error) = self.pages.flp_manager.store(true) {
+            tracing::error!(%error, "project notes were not stored");
+        }
         self.finish_backup(&Context::default());
         self.finish_import();
         self.finish_export();

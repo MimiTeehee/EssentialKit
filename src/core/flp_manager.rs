@@ -30,6 +30,8 @@ const BACKUP_FOLDERS: [&str; 6] =
     ["backup", "auto-backups", "session file backups", "history", "autosave", "auto save"];
 /// How long notes must stay unchanged before they are written.
 const SAVE_DELAY: Duration = Duration::from_millis(600);
+/// How long to wait after they could not be written.
+const RETRY_DELAY: Duration = Duration::from_secs(30);
 const UPDATE_EVERY: Duration = Duration::from_millis(80);
 
 /// How far along a song is.
@@ -230,10 +232,14 @@ impl Projects {
         }
         self.changed = None;
         let Some(file) = &self.file else { return Ok(None) };
-        let text = toml::to_string(&Stored { projects: self.list.clone() })
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        write_atomic(file, text.as_bytes())?;
-        Ok(None)
+        let written = toml::to_string(&Stored { projects: self.list.clone() })
+            .map_err(|error| io::Error::other(error.to_string()))
+            .and_then(|text| write_atomic(file, text.as_bytes()));
+        if written.is_err() {
+            // Tried again later, or sooner if there are more changes.
+            self.changed = Some(Instant::now() + RETRY_DELAY);
+        }
+        written.map(|()| None)
     }
 
     /// What a scan has to know about the projects that are there already.

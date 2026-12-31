@@ -54,6 +54,8 @@ pub enum Pick {
     FlpOrganizerInbox,
     /// Subfolder to exclude from FLP Organizer scanning & moves.
     FlpOrganizerExclude(Option<PathBuf>),
+    /// Folders with projects of any DAW for the FLP Manager.
+    ProjectFolders,
     /// Extra sample/drum search folder for resolving moved `.flp` samples.
     FlpSearchFolder,
     /// Default destination folder for backup archives.
@@ -211,6 +213,9 @@ fn show(dialog: FileDialog, pick: &Pick) -> Vec<PathBuf> {
             .pick_folder()
             .into_iter()
             .collect(),
+        Pick::ProjectFolders => {
+            dialog.set_title("Add project folders").pick_folders().unwrap_or_default()
+        }
         Pick::FlpSearchFolder => {
             dialog.set_title("Add sample search folder").pick_folder().into_iter().collect()
         }

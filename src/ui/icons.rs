@@ -12,6 +12,7 @@ pub const fn symbol_for(module: Module) -> SfSymbol {
         Module::FlpScanner => SfSymbol::MagnifyingGlass,
         Module::FlpPreview => SfSymbol::Eye,
         Module::FlpOrganizer => SfSymbol::Rectangle3Group,
+        Module::FlpManager => SfSymbol::CheckmarkCircle,
         Module::Kit => SfSymbol::RectangleSplit3x1,
         Module::Library => SfSymbol::MusicNote,
         Module::BulkRenamer => SfSymbol::TextDocument,
