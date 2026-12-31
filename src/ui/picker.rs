@@ -47,6 +47,8 @@ pub enum Pick {
     FlpOrganizerRoot,
     /// Separate inbox folder to sort into FLP Organizer's root.
     FlpOrganizerInbox,
+    /// Subfolder to exclude from FLP Organizer scanning & moves.
+    FlpOrganizerExclude(Option<PathBuf>),
     /// Extra sample/drum search folder for resolving moved `.flp` samples.
     FlpSearchFolder,
     /// Default destination folder for backup archives.
@@ -189,6 +191,11 @@ fn show(dialog: FileDialog, pick: &Pick) -> Vec<PathBuf> {
             .collect(),
         Pick::FlpOrganizerInbox => dialog
             .set_title("Choose inbox folder of unsorted .flp files")
+            .pick_folder()
+            .into_iter()
+            .collect(),
+        Pick::FlpOrganizerExclude(start) => starting(dialog, start.as_deref())
+            .set_title("Choose subfolder to exclude")
             .pick_folder()
             .into_iter()
             .collect(),

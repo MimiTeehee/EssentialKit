@@ -810,12 +810,13 @@ fn table(
                 };
                 table_row.col(|ui| {
                     let mut included = row.included && row.status.can_include();
-                    let tick = ui.add_enabled(
-                        row.status.can_include(),
-                        egui::Checkbox::without_text(&mut included),
-                    );
-                    let label = format!("Rename {}", row.source);
                     let enabled = row.status.can_include();
+                    let tick = ui
+                        .add_enabled_ui(enabled, |ui| {
+                            super::widgets::checkbox_box(ui, &mut included)
+                        })
+                        .inner;
+                    let label = format!("Rename {}", row.source);
                     tick.widget_info(|| {
                         WidgetInfo::selected(Role::CheckBox, enabled, included, &label)
                     });
@@ -825,14 +826,29 @@ fn table(
                 });
                 table_row.col(|ui| {
                     let playing = cx.audio.is_playing(row.sample);
-                    let glyph = if playing { "■" } else { "▶" };
-                    let color = if playing { palette.live } else { palette.muted };
-                    let play_btn =
-                        ui.add(Button::new(RichText::new(glyph).small().color(color)).frame(false));
+                    let (btn_r, play_btn) =
+                        ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
                     play_btn.widget_info(|| {
                         WidgetInfo::labeled(Role::Button, true, format!("Audition {}", row.source))
                     });
-                    if play_btn.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    if play_btn.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        ui.painter().circle_filled(btn_r.center(), 10.0, palette.hover);
+                    }
+                    if playing {
+                        let sq =
+                            eframe::egui::Rect::from_center_size(btn_r.center(), vec2(8.0, 8.0));
+                        theme::paint_squircle_filled(ui.painter(), sq, 2.0, palette.live);
+                    } else {
+                        theme::draw_sf(
+                            ui.painter(),
+                            super::sf_svg::SfSymbol::PlayFill,
+                            btn_r,
+                            11.5,
+                            if play_btn.hovered() { palette.accent } else { palette.muted },
+                        );
+                    }
+                    if play_btn.clicked() {
                         if playing {
                             cx.audio.player.stop();
                         } else {

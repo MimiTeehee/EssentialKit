@@ -686,6 +686,10 @@ impl RumbleApp {
             }
             Action::ChooseFlpOrganizerRoot => self.pick = Some(Pick::FlpOrganizerRoot),
             Action::ChooseFlpOrganizerInbox => self.pick = Some(Pick::FlpOrganizerInbox),
+            Action::ChooseFlpOrganizerExclude => {
+                let start = self.pages.flp_organizer.root_dir().map(Path::to_path_buf);
+                self.pick = Some(Pick::FlpOrganizerExclude(start));
+            }
             Action::ChooseFlpSearchFolder => self.pick = Some(Pick::FlpSearchFolder),
             Action::ImportFlpSamples(paths) => {
                 if !paths.is_empty() {
@@ -1786,6 +1790,9 @@ impl RumbleApp {
                 }
                 (Pick::FlpOrganizerInbox, Some(folder)) => {
                     self.pages.flp_organizer.set_inbox_dir(folder.clone());
+                }
+                (Pick::FlpOrganizerExclude(_), Some(folder)) => {
+                    self.pages.flp_organizer.exclude_dir(folder.clone());
                 }
                 (Pick::FlpSearchFolder, Some(folder)) => {
                     if folder.is_dir()

@@ -143,6 +143,31 @@ const VOCAL_FX_PLUGINS: &[&str] = &[
 
 const FL_PROJECT_SUBDIRS: &[&str] = &["audio", "recorded", "samples", "rendered", "sliced audio"];
 
+const DEFAULT_EXCLUDED_SUBFOLDERS: &[&str] = &[
+    "drums",
+    "drumkits",
+    "drum kits",
+    "kits",
+    "samples",
+    "sample packs",
+    "packs",
+    "one shots",
+    "oneshots",
+    "loops",
+    "presets",
+    "soundfonts",
+    "vsts",
+    "plugins",
+    "backup",
+    "backups",
+    "trash",
+    "autosave",
+    "exports",
+    "renders",
+    "bounces",
+    "stems",
+];
+
 /// High-level organizer destination bucket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -228,10 +253,10 @@ impl YearSource {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::ExistingFolderOrModified => "Existing year folder / Modified",
+            Self::ExistingFolderOrModified => "Keep existing year",
             Self::Modified => "Modified date",
             Self::Created => "Created date",
-            Self::FlpOrEarliest => "FLP creation / Earliest",
+            Self::FlpOrEarliest => "Earliest date",
         }
     }
 }
@@ -260,9 +285,9 @@ pub struct FolderConvention {
 impl FolderConvention {
     pub fn starter_templates() -> [(&'static str, &'static str, &'static str); 3] {
         [
-            ("Year → Beats / Recordings → FLPs", "{year}/beats/flps", "{year}/recordings/flps"),
-            ("Year → FLPs + Recordings/FLPs", "{year}/flps", "{year}/recordings/flps"),
-            ("Beats / Recordings → Year", "Beats/{year}", "Recordings/{year}"),
+            ("Year / Type / FLPs", "{year}/beats/flps", "{year}/recordings/flps"),
+            ("Year / FLPs", "{year}/flps", "{year}/recordings/flps"),
+            ("Type / Year", "Beats/{year}", "Recordings/{year}"),
         ]
     }
 
@@ -300,6 +325,8 @@ pub struct OrganizeOptions {
     pub root_dir: PathBuf,
     /// Optional separate inbox folder to sort INTO `root_dir`. If `None`, organizes `root_dir` itself.
     pub inbox_dir: Option<PathBuf>,
+    /// Subfolders skipped completely during scanning, convention inference, and moves (e.g. `Drums`).
+    pub excluded_dirs: Vec<PathBuf>,
     pub skip_backups: bool,
     pub preserve_project_folders: bool,
     pub move_companion_demos: bool,
@@ -307,6 +334,32 @@ pub struct OrganizeOptions {
     pub search_dirs: Vec<PathBuf>,
     pub auto_discover_fl: bool,
     pub extra_recording_keywords: Vec<String>,
+}
+
+/// Lists immediate non-hidden subfolders of `root`, flagging common non-project folders
+/// (like `Drums`, `Kits`, `Samples`, `Backups`) as excluded by default.
+pub fn list_root_subfolders(root: &Path) -> Vec<(PathBuf, String, bool)> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let low = name.to_ascii_lowercase();
+        let default_excluded = DEFAULT_EXCLUDED_SUBFOLDERS.iter().any(|k| low == *k);
+        out.push((clean_abs_path(&p), name, default_excluded));
+    }
+    out.sort_by_key(|(_, name, _)| name.to_lowercase());
+    out
 }
 
 /// Analyzed `.flp` project record produced by background analysis.
@@ -729,14 +782,14 @@ pub fn infer_hierarchy(
 
     match (best_beat, best_rec, best_neutral) {
         (Some(beats), Some(recs), _) => FolderConvention {
-            summary: format!("Detected your layout: Beats → {beats} · Recordings → {recs}"),
+            summary: "Matched".to_owned(),
             beats_pattern: beats,
             recordings_pattern: recs,
             confidence: ConventionConfidence::High,
             observed_patterns: observed,
         },
         (None, Some(recs), Some(neutral)) => FolderConvention {
-            summary: format!("Detected your layout: Beats → {neutral} · Recordings → {recs}"),
+            summary: "Matched".to_owned(),
             beats_pattern: neutral,
             recordings_pattern: recs,
             confidence: ConventionConfidence::High,
@@ -745,9 +798,7 @@ pub fn infer_hierarchy(
         (None, Some(recs), None) => {
             let mirrored_beats = replace_bucket_segment(&recs, "beats", extra_recording_keywords);
             FolderConvention {
-                summary: format!(
-                    "Detected Recordings ({recs}) and mirrored Beats ({mirrored_beats})"
-                ),
+                summary: "Mirrored".to_owned(),
                 beats_pattern: mirrored_beats,
                 recordings_pattern: recs,
                 confidence: ConventionConfidence::Mirrored,
@@ -758,9 +809,7 @@ pub fn infer_hierarchy(
             let mirrored_recs =
                 replace_bucket_segment(&beats, "recordings", extra_recording_keywords);
             FolderConvention {
-                summary: format!(
-                    "Detected Beats ({beats}) and mirrored Recordings ({mirrored_recs})"
-                ),
+                summary: "Mirrored".to_owned(),
                 beats_pattern: beats,
                 recordings_pattern: mirrored_recs,
                 confidence: ConventionConfidence::Mirrored,
@@ -768,12 +817,9 @@ pub fn infer_hierarchy(
             }
         }
         (None, None, Some(neutral)) => {
-            // E.g. user has `{year}/flps` or `{year}` -> insert `recordings` after `{year}`!
             let recs = insert_recordings_into_neutral(&neutral);
             FolderConvention {
-                summary: format!(
-                    "Detected year layout ({neutral}) and suggested {recs} for recordings"
-                ),
+                summary: "Mirrored".to_owned(),
                 beats_pattern: neutral,
                 recordings_pattern: recs,
                 confidence: ConventionConfidence::Mirrored,
@@ -784,8 +830,7 @@ pub fn infer_hierarchy(
             beats_pattern: "{year}/beats/flps".to_owned(),
             recordings_pattern: "{year}/recordings/flps".to_owned(),
             confidence: ConventionConfidence::FlatStarter,
-            summary: "Folder looks flat — starting from a clean year + beats/recordings template."
-                .to_owned(),
+            summary: "Suggested".to_owned(),
             observed_patterns: observed,
         },
     }
@@ -1167,11 +1212,21 @@ pub fn analyze_library(
     let root = clean_abs_path(&options.root_dir);
     let scan_target =
         options.inbox_dir.as_deref().map(clean_abs_path).unwrap_or_else(|| root.clone());
+    let excluded: Vec<PathBuf> = options.excluded_dirs.iter().map(|p| clean_abs_path(p)).collect();
+    let is_excluded = |path: &Path| -> bool {
+        if excluded.is_empty() {
+            return false;
+        }
+        let cleaned = clean_abs_path(path);
+        excluded.iter().any(|ex| same_path(&cleaned, ex) || path_is_inside(&cleaned, ex))
+    };
 
     // 1. Discover existing `.flp` files under `root` to infer the user's convention.
     let mut root_flps = Vec::new();
     let mut skipped_backups = 0usize;
-    for entry in WalkDir::new(&root).into_iter().flatten() {
+    let root_walk =
+        WalkDir::new(&root).into_iter().filter_entry(|e| e.depth() == 0 || !is_excluded(e.path()));
+    for entry in root_walk.flatten() {
         if cancel.load(Ordering::Relaxed) {
             return cancelled_result(root, options.inbox_dir.clone());
         }
@@ -1194,7 +1249,10 @@ pub fn analyze_library(
     // 2. Discover target `.flp` files to organize (either `root` itself or `inbox_dir`).
     let target_flps = if options.inbox_dir.is_some() {
         let mut inbox_flps = Vec::new();
-        for entry in WalkDir::new(&scan_target).into_iter().flatten() {
+        let inbox_walk = WalkDir::new(&scan_target)
+            .into_iter()
+            .filter_entry(|e| e.depth() == 0 || !is_excluded(e.path()));
+        for entry in inbox_walk.flatten() {
             if cancel.load(Ordering::Relaxed) {
                 return cancelled_result(root, options.inbox_dir.clone());
             }
@@ -1892,6 +1950,15 @@ fn same_path(a: &Path, b: &Path) -> bool {
     na.trim_end_matches('\\') == nb.trim_end_matches('\\')
 }
 
+fn path_is_inside(path: &Path, dir: &Path) -> bool {
+    let np = clean_abs_path(path).to_string_lossy().replace('/', "\\").to_lowercase();
+    let mut nd = clean_abs_path(dir).to_string_lossy().replace('/', "\\").to_lowercase();
+    if !nd.ends_with('\\') {
+        nd.push('\\');
+    }
+    np.starts_with(&nd)
+}
+
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -2156,9 +2223,16 @@ mod tests {
         fs::write(&colliding, make_flp(&[(CHANNEL_TYPE_GENERATOR, "Collision", "")], None))
             .unwrap();
 
+        // Excluded subfolder (`Drums/`) containing an `.flp` must never be touched!
+        let drums_dir = root.join("Drums");
+        fs::create_dir_all(&drums_dir).unwrap();
+        let drums_flp = drums_dir.join("DrumTemplate.flp");
+        fs::write(&drums_flp, make_flp(&[(CHANNEL_TYPE_GENERATOR, "Drums", "")], None)).unwrap();
+
         let opts = OrganizeOptions {
             root_dir: root.clone(),
             inbox_dir: None,
+            excluded_dirs: vec![drums_dir.clone()],
             skip_backups: true,
             preserve_project_folders: true,
             move_companion_demos: true,
@@ -2169,6 +2243,10 @@ mod tests {
         };
         let (tx, _rx) = channel();
         let res = analyze_library(&opts, &AtomicBool::new(false), &tx, &|| ());
+        assert!(
+            !res.projects.iter().any(|p| same_path(&p.flp_path, &drums_flp)),
+            "excluded Drums subfolder must be skipped completely"
+        );
         assert_eq!(res.convention.beats_pattern, "{year}/beats/flps");
         assert_eq!(res.convention.recordings_pattern, "{year}/recordings/flps");
 

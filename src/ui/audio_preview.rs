@@ -1,8 +1,8 @@
 //! The player: a large waveform, transport, and the samples the library shows.
 
 use eframe::egui::{
-    Align, Align2, FontId, Label, Layout, Margin, Rect, RichText, Role, ScrollArea, Sense, Slider,
-    Stroke, Ui, UiBuilder, WidgetInfo, pos2, vec2,
+    Align, Align2, FontId, Label, Layout, Margin, Rect, RichText, Role, ScrollArea, Sense, Stroke,
+    Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
 
 use super::{
@@ -275,17 +275,25 @@ fn transport(
             }
         });
         player::clock(ui, palette, cx.audio, sample);
-        ui.add_space(12.0);
-        let label = ui.label("Volume");
+        ui.add_space(10.0);
         let mut volume = cx.audio.volume();
-        if ui.max_rect().width() < 560.0 {
-            ui.spacing_mut().slider_width = 60.0;
+        let mut muted = volume == 0;
+        let vol_w = if ui.max_rect().width() < 560.0 { 104.0 } else { 142.0 };
+        let vr = theme::draw_tahoe_volume_pill(
+            ui,
+            eframe::egui::Id::unique("audio_preview_vol"),
+            &mut volume,
+            &mut muted,
+            vol_w,
+            ui.max_rect().width() >= 560.0,
+            palette,
+        );
+        if vr.volume_changed || vr.mute_toggled {
+            let eff = if muted { 0 } else { volume.max(if vr.mute_toggled { 75 } else { 0 }) };
+            cx.audio.set_volume(eff);
+            cx.settings.audio.volume = eff;
         }
-        let slider = Slider::new(&mut volume, 0..=100).suffix("%");
-        if ui.add(slider).labelled_by(label.id).changed() {
-            cx.audio.set_volume(volume);
-        }
-        ui.add_space(12.0);
+        ui.add_space(10.0);
         checkbox(ui, &mut cx.settings.audio.play_on_select, "Play when selected");
     });
 }

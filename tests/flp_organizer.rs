@@ -156,6 +156,12 @@ fn infers_hierarchy_moves_beats_and_recordings_and_undoes_cleanly() {
     )
     .unwrap();
 
+    // Subfolder `Drums/` inside root should be excluded by default and left untouched!
+    let drums_dir = root.join("Drums");
+    fs::create_dir_all(&drums_dir).unwrap();
+    let drums_flp = drums_dir.join("KitTemplate.flp");
+    fs::write(&drums_flp, make_flp(&[(CHANNEL_TYPE_GENERATOR, "Drums", "")], None)).unwrap();
+
     let mut harness = launch(&app_data);
     harness.run_steps(3);
     harness.state_mut().settings_mut().flp_scanner.auto_discover_fl = false;
@@ -168,7 +174,7 @@ fn infers_hierarchy_moves_beats_and_recordings_and_undoes_cleanly() {
     // Choose root and analyze
     harness.state_mut().flp_organizer_mut().set_root_dir(root.clone());
     harness.run_steps(2);
-    harness.get_by_role_and_label(Role::Button, "Analyze Folder Structure").click();
+    harness.get_by_role_and_label(Role::Button, "Analyze").click();
     harness.run_steps(2);
     wait_until(&mut harness, |app| !app.is_organizing_flps());
 
@@ -179,26 +185,28 @@ fn infers_hierarchy_moves_beats_and_recordings_and_undoes_cleanly() {
         assert_eq!(conv.recordings_pattern, "{year}/recordings/flps");
     }
 
-    // Advance: Convention -> Preview -> Apply
-    harness.get_by_role_and_label(Role::Button, "Preview Proposed Moves →").click();
+    // Advance: Layout -> Preview -> Apply
+    harness.get_by_role_and_label(Role::Button, "Continue").click();
     harness.run_steps(3);
-    harness.get_by_role_and_label(Role::Button, "Continue to Apply (2) →").click();
+    harness.get_by_role_and_label(Role::Button, "Apply (2)").click();
     harness.run_steps(3);
-    harness.get_by_role_and_label(Role::Button, "Move 2 Project(s)").click();
+    harness.get_by_role_and_label(Role::Button, "Move 2 Projects").click();
     harness.run_steps(4);
 
     let moved_beat = root.join(format!("{year}/beats/flps/FreshTrap.flp"));
     let moved_rec = root.join(format!("{year}/recordings/flps/LateNightVocals.flp"));
     assert!(moved_beat.is_file(), "beat should move into {year}/beats/flps/");
     assert!(moved_rec.is_file(), "recording should move into {year}/recordings/flps/");
+    assert!(drums_flp.is_file(), "excluded Drums subfolder must stay completely untouched");
     assert!(!loose_beat.exists());
     assert!(!loose_rec.exists());
 
     // 1-Click Undo restores both files cleanly!
-    harness.get_by_role_and_label(Role::Button, "Undo All Moves").click();
+    harness.get_by_role_and_label(Role::Button, "Undo").click();
     harness.run_steps(4);
     assert!(loose_beat.is_file(), "beat should be restored to root");
     assert!(loose_rec.is_file(), "recording should be restored to root");
+    assert!(drums_flp.is_file());
     assert!(!moved_beat.exists());
     assert!(!moved_rec.exists());
 }

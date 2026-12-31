@@ -7,15 +7,15 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
-    Align, Button, ComboBox, Frame, Label, Layout, Margin, Panel, ProgressBar, RichText,
-    ScrollArea, Sense, Slider, TextEdit, Ui, vec2,
+    Align, ComboBox, Frame, Label, Layout, Margin, Panel, ProgressBar, RichText, ScrollArea, Sense,
+    TextEdit, Ui, vec2,
 };
 
 use super::{
     Action, PageContext, glass, player,
     sf_svg::{SfSymbol, paint_sf},
     theme,
-    widgets::{checkbox, empty_state, page_header, primary_button, section_title},
+    widgets::{checkbox, choice, empty_state, page_header, primary_button, section_title},
 };
 use crate::{
     config::FlpScannerSettings,
@@ -367,9 +367,24 @@ fn top_controls(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     let palette = cx.palette;
     let scanning = state.is_scanning();
 
-    // Row 1: Primary scan actions & options toggle (fits comfortably even in 880px windows).
+    // Row 1: Primary scan actions & options toggle.
     ui.horizontal_wrapped(|ui| {
-        if ui.add_enabled(!scanning, Button::new("+ Add FLP folders…")).clicked() {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if ui
+            .add_enabled_ui(!scanning, |ui| {
+                theme::draw_glass_capsule_button(
+                    ui,
+                    Some(SfSymbol::Plus),
+                    "Add FLP folders…",
+                    28.0,
+                    false,
+                    false,
+                    palette,
+                )
+            })
+            .inner
+            .clicked()
+        {
             cx.actions.push(Action::ChooseFlpFolders);
         }
         let can_scan = !scanning && !cx.settings.flp_scanner.flp_dirs.is_empty();
@@ -380,23 +395,31 @@ fn top_controls(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
         {
             state.start_scan(&cx.settings.flp_scanner, ui.ctx());
         }
-        let label = if state.show_options { "Hide options" } else { "Options" };
-        if ui.selectable_label(state.show_options, label).clicked() {
+        if theme::draw_glass_capsule_button(
+            ui,
+            Some(SfSymbol::SliderHorizontal3),
+            "Options",
+            28.0,
+            state.show_options,
+            false,
+            palette,
+        )
+        .clicked()
+        {
             state.show_options = !state.show_options;
         }
     });
 
     // Row 2: Date range & minimum project count threshold.
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().slider_width = 90.0;
-        ui.label(RichText::new("Date:").color(palette.muted));
+        ui.label(RichText::new("Date").color(palette.muted));
         let preset = &mut cx.settings.flp_scanner.date_preset;
         ComboBox::from_id_salt("flp_date_preset")
             .selected_text(preset.label())
             .width(120.0)
             .show_ui(ui, |ui| {
                 for opt in DatePreset::ALL {
-                    ui.selectable_value(preset, opt, opt.label());
+                    choice(ui, preset, opt, opt.label());
                 }
             });
         if *preset == DatePreset::Custom {
@@ -419,33 +442,66 @@ fn top_controls(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             .and_then(|r| r.samples.iter().map(|s| s.project_count).max())
             .unwrap_or(10)
             .clamp(2, 100);
-        ui.label(RichText::new("Min projects:").color(palette.muted));
-        ui.add(
-            Slider::new(&mut cx.settings.flp_scanner.min_projects, 1..=max_proj)
-                .clamping(eframe::egui::SliderClamping::Never),
+        ui.label(RichText::new("Min projects").color(palette.muted));
+        let mut min_f = cx.settings.flp_scanner.min_projects as f32;
+        if theme::draw_tahoe_slider(ui, &mut min_f, 1.0..=(max_proj as f32), 92.0, palette)
+            .changed()
+        {
+            cx.settings.flp_scanner.min_projects = min_f.round().max(1.0) as usize;
+        }
+        ui.label(
+            RichText::new(format!("{}", cx.settings.flp_scanner.min_projects))
+                .small()
+                .color(palette.text),
         );
     });
 
-    // Row 2: FLP folder chips.
+    // Row 3: FLP folder chips.
     if !cx.settings.flp_scanner.flp_dirs.is_empty() {
         let mut remove_idx = None;
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("FLP folders:").small().color(palette.muted));
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new("Folders").small().color(palette.muted));
             for (idx, dir) in cx.settings.flp_scanner.flp_dirs.iter().enumerate() {
                 let short = dir
                     .file_name()
                     .and_then(|n| n.to_str())
                     .map(str::to_owned)
                     .unwrap_or_else(|| dir.display().to_string());
-                let chip = ui
-                    .button(format!("{short}  ×"))
-                    .on_hover_text(format!("{} (click to remove)", dir.display()));
-                if chip.clicked() && !scanning {
+                if ui
+                    .add_enabled_ui(!scanning, |ui| {
+                        theme::draw_glass_capsule_button(
+                            ui,
+                            Some(SfSymbol::Xmark),
+                            &short,
+                            24.0,
+                            false,
+                            false,
+                            palette,
+                        )
+                    })
+                    .inner
+                    .on_hover_text(format!("{} (click to remove)", dir.display()))
+                    .clicked()
+                {
                     remove_idx = Some(idx);
                 }
             }
             if cx.settings.flp_scanner.flp_dirs.len() > 1
-                && ui.add_enabled(!scanning, Button::new("Clear all")).clicked()
+                && ui
+                    .add_enabled_ui(!scanning, |ui| {
+                        theme::draw_glass_capsule_button(
+                            ui,
+                            None,
+                            "Clear all",
+                            24.0,
+                            false,
+                            false,
+                            palette,
+                        )
+                    })
+                    .inner
+                    .clicked()
             {
                 cx.settings.flp_scanner.flp_dirs.clear();
             }
@@ -571,18 +627,39 @@ fn results_panel(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, split
 
     // Filter toolbar
     ui.horizontal_wrapped(|ui| {
-        ui.add(
-            TextEdit::singleline(&mut state.search)
-                .hint_text("Filter samples or project names…")
-                .desired_width(190.0),
+        ui.spacing_mut().item_spacing.x = 6.0;
+        theme::draw_search_pill(
+            ui,
+            eframe::egui::Id::unique("flp_scanner_search"),
+            &mut state.search,
+            "Filter samples or projects",
+            185.0,
+            palette,
         );
 
         checkbox(ui, &mut state.drums_only, "Drums only");
 
         if split_edm_trap {
-            ui.selectable_value(&mut state.style_filter, None, "All styles");
-            ui.selectable_value(&mut state.style_filter, Some(DrumStyle::Trap), "Trap");
-            ui.selectable_value(&mut state.style_filter, Some(DrumStyle::Edm), "EDM");
+            let st_idx = match state.style_filter {
+                None => 0,
+                Some(DrumStyle::Trap) => 1,
+                Some(DrumStyle::Edm) => 2,
+            };
+            if let Some(clicked) = theme::draw_segmented_glass_tabs(
+                ui,
+                eframe::egui::Id::unique("flp_scanner_style_tabs"),
+                &["All", "Trap", "EDM"],
+                st_idx,
+                160.0,
+                26.0,
+                palette,
+            ) {
+                state.style_filter = match clicked {
+                    1 => Some(DrumStyle::Trap),
+                    2 => Some(DrumStyle::Edm),
+                    _ => None,
+                };
+            }
         }
 
         ComboBox::from_id_salt("flp_status_filter")
@@ -590,7 +667,7 @@ fn results_panel(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, split
             .width(120.0)
             .show_ui(ui, |ui| {
                 for st in StatusFilter::ALL {
-                    ui.selectable_value(&mut state.status_filter, st, st.label());
+                    choice(ui, &mut state.status_filter, st, st.label());
                 }
             });
 
@@ -598,9 +675,9 @@ fn results_panel(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, split
         ComboBox::from_id_salt("flp_cat_filter").selected_text(cat_label).width(130.0).show_ui(
             ui,
             |ui| {
-                ui.selectable_value(&mut state.category_filter, None, "All categories");
+                choice(ui, &mut state.category_filter, None, "All categories");
                 for cat in &categories {
-                    ui.selectable_value(&mut state.category_filter, Some(cat.clone()), cat);
+                    choice(ui, &mut state.category_filter, Some(cat.clone()), cat);
                 }
             },
         );
@@ -717,10 +794,10 @@ fn results_panel(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, split
                             // Selection checkbox
                             let mut checked = state.selected.contains(&sample.key);
                             if ui
-                                .add_enabled(
-                                    resolved_path.is_some(),
-                                    eframe::egui::Checkbox::without_text(&mut checked),
-                                )
+                                .add_enabled_ui(resolved_path.is_some(), |ui| {
+                                    super::widgets::checkbox_box(ui, &mut checked)
+                                })
+                                .inner
                                 .changed()
                             {
                                 if checked {

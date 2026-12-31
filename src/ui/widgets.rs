@@ -3,13 +3,14 @@
 use std::path::Path;
 
 use eframe::egui::{
-    Align, Button, Color32, ComboBox, CornerRadius, Frame, Id, IntoAtoms, LayerId, Layout, Margin,
-    Modal, Order, Rect, Response, RichText, Role, ScrollArea, Sense, Shadow, Shape, Stroke, Ui,
-    UiBuilder, WidgetInfo, vec2,
+    Align, Align2, Button, Color32, ComboBox, CornerRadius, CursorIcon, FontId, Frame, Id, Key,
+    LayerId, Layout, Margin, Modal, Order, Pos2, Rect, Response, RichText, Role, ScrollArea, Sense,
+    Shadow, Shape, Stroke, Ui, UiBuilder, Vec2, WidgetInfo, vec2,
 };
 
 use super::{
     Action, PageContext, glass, motion,
+    sf_svg::SfSymbol,
     theme::{self, Palette},
 };
 use crate::{
@@ -81,18 +82,76 @@ pub fn card(ui: &mut Ui, palette: Palette, contents: impl FnOnce(&mut Ui)) {
     });
 }
 
-/// The one button on a page or window that moves the work forward.
+/// Authentic Apple macOS 26 Tahoe primary action button (vibrant Apple blue continuous squircle,
+/// subtle elevation shadow, SF Pro Semibold white label, zero boxy egui border).
 pub fn primary_button(ui: &mut Ui, palette: Palette, text: &str) -> Response {
-    let text = RichText::new(text).font(theme::strong(14.0)).color(palette.on_accent);
-    let place = ui.painter().add(Shape::Noop);
-    let response = ui.add(Button::new(text).fill(palette.accent));
-    // Glows under the pointer.
-    let light = ui.ctx().animate_bool(response.id.with("glow"), response.hovered());
-    if light > 0.0 {
-        let color = palette.accent.gamma_multiply(0.45 * light);
-        let glow = Shadow { offset: [0, 2], blur: 18, spread: 1, color };
-        ui.painter().set(place, glow.as_shape(response.rect, CornerRadius::same(10)));
+    let enabled = ui.is_enabled();
+    let font = theme::strong(13.0);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), palette.on_accent);
+    let pad = vec2(14.0, 6.0);
+    let size =
+        vec2((galley.size().x + pad.x * 2.0).max(64.0), (galley.size().y + pad.y * 2.0).max(28.0));
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, text));
+    if enabled && response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
+
+    let radius = 8.0f32;
+    let painter = ui.painter();
+    if enabled {
+        let light = ui.ctx().animate_bool(response.id.with("glow"), response.hovered());
+        let sh_a = if palette.dark { 46 } else { 22 };
+        theme::paint_squircle_filled(
+            painter,
+            rect.translate(vec2(0.0, 1.4)),
+            radius,
+            Color32::from_black_alpha(sh_a),
+        );
+        if light > 0.01 {
+            let glow = Shadow {
+                offset: [0, 2],
+                blur: 14,
+                spread: 0,
+                color: palette.accent.gamma_multiply(0.32 * light),
+            };
+            painter.add(glow.as_shape(rect, CornerRadius::same(8)));
+        }
+        let fill = if response.is_pointer_button_down_on() {
+            Color32::from_rgb(
+                palette.accent.r().saturating_sub(14),
+                palette.accent.g().saturating_sub(14),
+                palette.accent.b().saturating_sub(14),
+            )
+        } else if response.hovered() {
+            Color32::from_rgb(
+                palette.accent.r().saturating_add(18),
+                palette.accent.g().saturating_add(18),
+                palette.accent.b().saturating_add(12),
+            )
+        } else {
+            palette.accent
+        };
+        theme::paint_squircle_filled(painter, rect, radius, fill);
+        if response.has_focus() {
+            theme::paint_squircle_stroke(
+                painter,
+                rect.expand(1.5),
+                radius + 1.0,
+                Stroke::new(1.5, palette.text),
+            );
+        }
+    } else {
+        let fill = if palette.dark {
+            Color32::from_white_alpha(18)
+        } else {
+            Color32::from_black_alpha(14)
+        };
+        theme::paint_squircle_filled(painter, rect, radius, fill);
+    }
+
+    let fg = if enabled { palette.on_accent } else { palette.muted };
+    painter.text(rect.center(), Align2::CENTER_CENTER, text, font, fg);
     response
 }
 
@@ -164,24 +223,136 @@ pub fn drag_label(ui: &Ui, palette: Palette, text: String) {
     painter.galley(rect.min + vec2(8.0, 4.0), galley, palette.on_accent);
 }
 
-/// A checkbox. Its corners are tighter than those of a button, which would turn
-/// something this small into a circle.
-pub fn checkbox<'a>(ui: &mut Ui, on: &'a mut bool, text: impl IntoAtoms<'a>) -> Response {
-    // Not in a scope of its own, which would not move to the next line of a
-    // toolbar that wraps.
-    let before = ui.style().clone();
-    let widgets = &mut ui.visuals_mut().widgets;
-    for look in [
-        &mut widgets.noninteractive,
-        &mut widgets.inactive,
-        &mut widgets.hovered,
-        &mut widgets.active,
-    ] {
-        look.corner_radius = CornerRadius::same(5);
+fn paint_macos_check_box(
+    ui: &Ui,
+    box_rect: Rect,
+    checked: bool,
+    hovered: bool,
+    focused: bool,
+    enabled: bool,
+    palette: Palette,
+) {
+    let painter = ui.painter();
+    let r = 4.5f32;
+    if checked {
+        let fill = if !enabled {
+            palette.accent.gamma_multiply(0.45)
+        } else if hovered {
+            Color32::from_rgb(
+                palette.accent.r().saturating_add(18),
+                palette.accent.g().saturating_add(18),
+                palette.accent.b().saturating_add(12),
+            )
+        } else {
+            palette.accent
+        };
+        theme::paint_squircle_filled(painter, box_rect, r, fill);
+        theme::draw_sf(
+            painter,
+            SfSymbol::Checkmark,
+            box_rect.shrink(2.2),
+            10.5,
+            if enabled { palette.on_accent } else { palette.on_accent.gamma_multiply(0.7) },
+        );
+    } else {
+        let (fill, rim) = if palette.dark {
+            (
+                if hovered && enabled {
+                    Color32::from_white_alpha(28)
+                } else {
+                    Color32::from_white_alpha(15)
+                },
+                if hovered && enabled {
+                    Color32::from_white_alpha(70)
+                } else {
+                    Color32::from_white_alpha(44)
+                },
+            )
+        } else {
+            (
+                if hovered && enabled {
+                    Color32::from_black_alpha(14)
+                } else {
+                    Color32::from_black_alpha(7)
+                },
+                if hovered && enabled {
+                    Color32::from_black_alpha(64)
+                } else {
+                    Color32::from_black_alpha(42)
+                },
+            )
+        };
+        theme::paint_squircle_filled(painter, box_rect, r, fill);
+        theme::paint_squircle_stroke(painter, box_rect, r, Stroke::new(1.0, rim));
     }
-    let response = ui.checkbox(on, text);
-    ui.set_style(before);
+    if focused {
+        theme::paint_squircle_stroke(
+            painter,
+            box_rect.expand(1.5),
+            r + 1.0,
+            Stroke::new(1.5, palette.accent),
+        );
+    }
+}
+
+/// Authentic Apple macOS 26 Tahoe checkbox (16×16 continuous squircle with Apple blue fill
+/// and crisp SF Symbol checkmark, full keyboard + accessibility support).
+pub fn checkbox(ui: &mut Ui, on: &mut bool, text: impl AsRef<str>) -> Response {
+    let label = text.as_ref();
+    let palette = if ui.visuals().dark_mode { Palette::DARK } else { Palette::LIGHT };
+    let enabled = ui.is_enabled();
+    let box_sz = 16.0f32;
+    let font = FontId::proportional(13.0);
+    let text_col = if enabled { palette.text } else { palette.muted };
+    let galley = if label.is_empty() {
+        None
+    } else {
+        Some(ui.painter().layout_no_wrap(label.to_owned(), font, text_col))
+    };
+    let gap = if galley.is_some() { 7.0 } else { 0.0 };
+    let total_w = box_sz + gap + galley.as_ref().map_or(0.0, |g| g.size().x);
+    let total_h = galley.as_ref().map_or(box_sz, |g| g.size().y.max(box_sz)).max(20.0);
+
+    let (rect, mut response) = ui.allocate_exact_size(vec2(total_w, total_h), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, *on, label));
+    if enabled && response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let key_toggle = enabled
+        && response.has_focus()
+        && ui.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::Enter));
+    if (enabled && response.clicked()) || key_toggle {
+        *on = !*on;
+        response.mark_changed();
+    }
+
+    let box_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + box_sz * 0.5, rect.center().y),
+        Vec2::splat(box_sz),
+    );
+    paint_macos_check_box(
+        ui,
+        box_rect,
+        *on,
+        response.hovered(),
+        response.has_focus(),
+        enabled,
+        palette,
+    );
+
+    if let Some(g) = galley {
+        ui.painter().galley(
+            Pos2::new(box_rect.right() + gap, rect.center().y - g.size().y * 0.5),
+            g,
+            text_col,
+        );
+    }
     response
+}
+
+/// Compact Apple macOS 26 Tahoe checkbox without label text (for tables & row lists).
+pub fn checkbox_box(ui: &mut Ui, on: &mut bool) -> Response {
+    checkbox(ui, on, "")
 }
 
 /// A drop-down that screen readers can name.
@@ -203,9 +374,40 @@ pub fn combo(
     response
 }
 
-/// One value of a drop-down. Returns whether the user picked it.
+/// One value of a drop-down menu, styled like a native macOS Tahoe menu row with an SF checkmark.
 pub fn choice<T: PartialEq>(ui: &mut Ui, current: &mut T, value: T, text: &str) -> bool {
-    ui.selectable_value(current, value, text).clicked()
+    let palette = if ui.visuals().dark_mode { Palette::DARK } else { Palette::LIGHT };
+    let selected = *current == value;
+    let font = FontId::proportional(13.0);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, palette.text);
+    let w = ui.available_width().max(galley.size().x + 34.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 25.0), Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, text));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter().rect_filled(rect, CornerRadius::same(6), palette.accent);
+    }
+    let fg = if resp.hovered() { palette.on_accent } else { palette.text };
+    if selected {
+        let chk_r = Rect::from_center_size(
+            Pos2::new(rect.left() + 12.0, rect.center().y),
+            Vec2::splat(11.0),
+        );
+        theme::draw_sf(ui.painter(), SfSymbol::Checkmark, chk_r, 10.5, fg);
+    }
+    ui.painter().text(
+        Pos2::new(rect.left() + 24.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(13.0),
+        fg,
+    );
+    if resp.clicked() {
+        *current = value;
+        ui.close();
+        return true;
+    }
+    false
 }
 
 /// Says why a place is empty and offers the way out of it.

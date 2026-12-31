@@ -73,7 +73,8 @@ pub fn install(ctx: &Context, places: &[PathBuf]) -> Found {
     }
 
     let mut found = Found::default();
-    // Prefer Apple SF Pro (matching OpenSound & OpenExplorer) when installed on this PC.
+    // Prefer Apple SF Pro everywhere (matching OpenSound & OpenExplorer), including Monospace
+    // so numbers, timers, and paths never fall back to egui's bundled Hack font.
     let sf_regular = [
         "SF-Pro-Text-Regular.otf",
         "SF-Pro.ttf",
@@ -89,9 +90,19 @@ pub fn install(ctx: &Context, places: &[PathBuf]) -> Found {
         "SF-Pro.ttf",
         "SF-PRO.TTF",
     ];
+    let sf_mono = [
+        "SF-Mono-Regular.otf",
+        "SFMono-Regular.otf",
+        "SF-Pro-Text-Regular.otf",
+        "SF-Pro.ttf",
+        "SF-PRO.TTF",
+        "SF-Pro-Display-Regular.otf",
+    ];
+    let mut mono_found = None;
     for (family, candidates, slot) in [
         (FontFamily::Proportional, &sf_regular[..], &mut found.text),
         (strong_family(), &sf_strong[..], &mut found.strong),
+        (FontFamily::Monospace, &sf_mono[..], &mut mono_found),
     ] {
         'sf: for cand in candidates {
             for place in places {

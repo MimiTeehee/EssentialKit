@@ -141,6 +141,8 @@ pub enum Action {
     ChooseFlpOrganizerRoot,
     /// Choose a separate inbox folder for FLP Organizer.
     ChooseFlpOrganizerInbox,
+    /// Pick an additional subfolder to exclude from FLP Organizer.
+    ChooseFlpOrganizerExclude,
     /// Add an extra sample search folder to the FLP Scanner.
     ChooseFlpSearchFolder,
     /// Import selected resolved samples from the FLP Scanner into the project.

@@ -81,9 +81,9 @@ impl Module {
     pub const fn summary(self) -> &'static str {
         match self {
             Self::Dashboard => "Where a session starts",
-            Self::FlpScanner => "Scan FL Studio projects and rank your most-used samples",
-            Self::FlpPreview => "Audition FL Studio projects in seconds without opening FL Studio",
-            Self::FlpOrganizer => "Analyze your folder layout and sort FLP projects safely",
+            Self::FlpScanner => "Rank samples across .flp projects",
+            Self::FlpPreview => "Audition .flp projects",
+            Self::FlpOrganizer => "Organize .flp projects by folder layout",
             Self::Kit => "Style folders and see them as in FL Studio",
             Self::Library => "Import samples and sort them into categories",
             Self::BulkRenamer => "Rename batches cleanly with presets or custom rules",

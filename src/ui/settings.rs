@@ -2,9 +2,7 @@
 //! Shortcuts & Data), each keeping everyday producer controls up front and tucking
 //! rarely changed plumbing into an `Advanced` disclosure.
 
-use eframe::egui::{
-    CollapsingHeader, ComboBox, Grid, Label, Margin, RichText, Slider, TextEdit, Ui,
-};
+use eframe::egui::{CollapsingHeader, ComboBox, Grid, Id, Label, Margin, RichText, TextEdit, Ui};
 
 use super::{
     Action, PageContext, glass, shortcuts,
@@ -139,10 +137,19 @@ fn appearance_and_startup(ui: &mut Ui, cx: &mut PageContext<'_>) {
         section_title(ui, cx.palette, "Appearance & Startup");
         Grid::new("appearance_essentials").num_columns(2).spacing([24.0, 10.0]).show(ui, |ui| {
             ui.label("Theme");
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut cx.settings.theme, ThemeChoice::Dark, "Dark");
-                ui.selectable_value(&mut cx.settings.theme, ThemeChoice::Light, "Light");
-            });
+            let active = usize::from(cx.settings.theme == ThemeChoice::Light);
+            if let Some(clicked) = theme::draw_segmented_glass_tabs(
+                ui,
+                Id::unique("settings_theme_tabs"),
+                &["Dark", "Light"],
+                active,
+                160.0,
+                26.0,
+                cx.palette,
+            ) {
+                cx.settings.theme =
+                    if clicked == 0 { ThemeChoice::Dark } else { ThemeChoice::Light };
+            }
             ui.end_row();
 
             let scale_label = ui.label("Interface scale");
@@ -151,7 +158,7 @@ fn appearance_and_startup(ui: &mut Ui, cx: &mut PageContext<'_>) {
                 .show_ui(ui, |ui| {
                     for scale in Settings::SCALES {
                         let label = format!("{scale}%");
-                        ui.selectable_value(&mut cx.settings.scale_percent, scale, label);
+                        choice(ui, &mut cx.settings.scale_percent, scale, &label);
                     }
                 })
                 .response
@@ -159,9 +166,21 @@ fn appearance_and_startup(ui: &mut Ui, cx: &mut PageContext<'_>) {
             ui.end_row();
         });
         ui.add_space(4.0);
-        checkbox(ui, &mut cx.settings.reopen_last_project, "Reopen the project I had open");
-        checkbox(ui, &mut cx.settings.reopen_last_page, "Open on the page I used last")
-            .on_hover_text("When off, EssentialKit always opens on the Dashboard.");
+        theme::draw_pill_toggle(
+            ui,
+            Id::unique("set_reopen_proj"),
+            "Reopen last project",
+            &mut cx.settings.reopen_last_project,
+            cx.palette,
+        );
+        theme::draw_pill_toggle(
+            ui,
+            Id::unique("set_reopen_page"),
+            "Reopen last page",
+            &mut cx.settings.reopen_last_page,
+            cx.palette,
+        )
+        .on_hover_text("When off, EssentialKit opens on the Dashboard.");
     });
 }
 
@@ -169,25 +188,47 @@ fn audio(ui: &mut Ui, cx: &mut PageContext<'_>) {
     card(ui, cx.palette, |ui| {
         section_title(ui, cx.palette, "Audio");
         ui.horizontal(|ui| {
-            let label = ui.label("Volume when EssentialKit starts");
-            let slider = Slider::new(&mut cx.settings.audio.volume, 0..=100).suffix("%");
-            if ui.add(slider).labelled_by(label.id).changed() {
+            ui.label("Startup volume");
+            let mut muted = cx.settings.audio.volume == 0;
+            let vr = theme::draw_tahoe_volume_pill(
+                ui,
+                Id::unique("settings_startup_vol"),
+                &mut cx.settings.audio.volume,
+                &mut muted,
+                156.0,
+                true,
+                cx.palette,
+            );
+            if vr.volume_changed || vr.mute_toggled {
+                if muted {
+                    cx.settings.audio.volume = 0;
+                } else if vr.mute_toggled && cx.settings.audio.volume == 0 {
+                    cx.settings.audio.volume = 80;
+                }
                 cx.audio.set_volume(cx.settings.audio.volume);
             }
         });
-        checkbox(ui, &mut cx.settings.audio.play_on_select, "Play a sample when I select it");
+        theme::draw_pill_toggle(
+            ui,
+            Id::unique("set_play_sel"),
+            "Play sample on select",
+            &mut cx.settings.audio.play_on_select,
+            cx.palette,
+        );
     });
 }
 
 fn drumkits_and_export(ui: &mut Ui, cx: &mut PageContext<'_>) {
     card(ui, cx.palette, |ui| {
         section_title(ui, cx.palette, "Drumkits & Export");
-        checkbox(ui, &mut cx.settings.live_kit_sync, "Live sync edits directly to opened drumkits")
-            .on_hover_text(
-                "Automatically writes color, icon, cover, and folder changes to an opened drumkit \
-             folder with an automatic backup. Pauses and asks before deleting samples or if \
-             files changed outside EssentialKit.",
-            );
+        theme::draw_pill_toggle(
+            ui,
+            Id::unique("set_live_sync"),
+            "Live sync edits to opened drumkits",
+            &mut cx.settings.live_kit_sync,
+            cx.palette,
+        )
+        .on_hover_text("Writes style, cover, and folder edits to disk with automatic backups.");
         ui.add_space(6.0);
         ui.label(RichText::new("Default export folder").font(theme::strong(13.5)));
         let folder = cx.settings.export_folder.as_ref().unwrap_or(&cx.paths.exports_dir);
@@ -213,33 +254,64 @@ fn liquid_glass_and_window(ui: &mut Ui, cx: &mut PageContext<'_>) {
         section_title(ui, cx.palette, "Liquid Glass & Window");
         Grid::new("liquid_glass").num_columns(2).spacing([24.0, 10.0]).show(ui, |ui| {
             ui.label("Liquid Glass");
-            checkbox(ui, &mut cx.settings.liquid_glass, "macOS 26 Tahoe GPU Liquid Glass");
+            theme::draw_pill_toggle(
+                ui,
+                Id::unique("set_lg"),
+                "GPU Liquid Glass",
+                &mut cx.settings.liquid_glass,
+                cx.palette,
+            );
             ui.end_row();
 
             if cx.settings.liquid_glass {
-                let opacity_label = ui.label("Glass opacity");
-                let mut pct = (cx.settings.glass_opacity * 100.0).round() as u8;
-                let slider = Slider::new(&mut pct, 20..=100).suffix("%");
-                if ui.add(slider).labelled_by(opacity_label.id).changed() {
-                    cx.settings.glass_opacity = f32::from(pct) / 100.0;
-                }
+                ui.label("Glass opacity");
+                ui.horizontal(|ui| {
+                    let mut op = cx.settings.glass_opacity;
+                    if theme::draw_tahoe_slider(ui, &mut op, 0.20..=1.00, 130.0, cx.palette)
+                        .changed()
+                    {
+                        cx.settings.glass_opacity = op;
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "{}%",
+                            (cx.settings.glass_opacity * 100.0).round() as u8
+                        ))
+                        .small()
+                        .color(cx.palette.muted),
+                    );
+                });
                 ui.end_row();
             }
 
             ui.label("OpenExplorer");
-            checkbox(
+            theme::draw_pill_toggle(
                 ui,
+                Id::unique("set_oe_sync"),
+                "Sync theme & opacity",
                 &mut cx.settings.sync_openexplorer_theme,
-                "Sync theme & glass opacity with OpenExplorer",
+                cx.palette,
             );
             ui.end_row();
 
             ui.label("Sidebar");
-            checkbox(ui, &mut cx.settings.sidebar_collapsed, "Show icons only");
+            theme::draw_pill_toggle(
+                ui,
+                Id::unique("set_sb_icons"),
+                "Compact icons only",
+                &mut cx.settings.sidebar_collapsed,
+                cx.palette,
+            );
             ui.end_row();
 
-            ui.label("Movement");
-            checkbox(ui, &mut cx.settings.animations, "Smooth animations");
+            ui.label("Motion");
+            theme::draw_pill_toggle(
+                ui,
+                Id::unique("set_anim"),
+                "Smooth animations",
+                &mut cx.settings.animations,
+                cx.palette,
+            );
             ui.end_row();
         });
     });

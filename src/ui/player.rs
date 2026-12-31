@@ -7,7 +7,10 @@ use eframe::egui::{
     Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2,
 };
 
-use super::theme::Palette;
+use super::{
+    sf_svg::{SfSymbol, paint_sf_rotated},
+    theme::{self, Palette},
+};
 use crate::{
     core::{
         audio_engine::{Output, Player, Status},
@@ -149,59 +152,61 @@ pub enum Glyph {
     Next,
 }
 
-/// A button with a drawn symbol, because not every font has these.
+/// Authentic Apple macOS 26 Tahoe circular SF Symbol transport button (matching OpenSound 1:1).
 pub fn button(ui: &mut Ui, palette: Palette, glyph: Glyph, name: &str, keys: &str) -> Response {
     let main = matches!(glyph, Glyph::Play | Glyph::Pause);
-    let size = if main { vec2(44.0, 30.0) } else { vec2(34.0, 30.0) };
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let size = if main { 32.0 } else { 28.0 };
     let enabled = ui.is_enabled();
+    let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, name));
-    let (fill, color) = match (enabled, main) {
-        (true, true) => (palette.accent, palette.on_accent),
-        (true, false) => (palette.raised, palette.text),
-        (false, _) => (palette.raised, palette.muted),
-    };
-    let painter = ui.painter();
-    painter.rect_filled(rect, 10.0, fill);
-    if response.hovered() || response.has_focus() {
-        painter.rect_stroke(rect, 10.0, Stroke::new(1.5, palette.text), StrokeKind::Inside);
+    if enabled && response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let center = rect.center();
-    let bar = |x: f32, width: f32| {
-        let rect = Rect::from_center_size(center + vec2(x, 0.0), vec2(width, 12.0));
-        painter.rect_filled(rect, 0.5, color);
+
+    theme::paint_tahoe_glass_capsule(
+        ui.painter(),
+        rect,
+        enabled && response.hovered(),
+        false,
+        main && enabled,
+        palette,
+    );
+    if response.has_focus() {
+        ui.painter().circle_stroke(
+            rect.center(),
+            size * 0.5 + 1.0,
+            Stroke::new(1.5, palette.accent),
+        );
+    }
+
+    let color = if !enabled {
+        palette.muted
+    } else if main {
+        palette.on_accent
+    } else if response.hovered() {
+        palette.text
+    } else {
+        palette.text.gamma_multiply(0.88)
     };
-    let triangle = |x: f32, width: f32| {
-        let half = width / 2.0;
-        let tip = center + vec2(x + half, 0.0);
-        let back = center.x + x - half;
-        // Clockwise, whichever way it points.
-        let up = if width > 0.0 { -6.5 } else { 6.5 };
-        let points = vec![tip, pos2(back, center.y - up), pos2(back, center.y + up)];
-        painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
-    };
+
+    let painter = ui.painter();
     match glyph {
-        Glyph::Play => triangle(1.0, 11.0),
-        Glyph::Pause => {
-            bar(-3.0, 3.5);
-            bar(3.0, 3.5);
-        }
+        Glyph::Play => theme::draw_sf(painter, SfSymbol::PlayFill, rect, 13.5, color),
+        Glyph::Pause => theme::draw_sf(painter, SfSymbol::PauseFill, rect, 13.5, color),
         Glyph::Stop => {
-            painter.rect_filled(Rect::from_center_size(center, vec2(11.0, 11.0)), 0.5, color);
+            let sq = Rect::from_center_size(rect.center(), vec2(9.0, 9.0));
+            theme::paint_squircle_filled(painter, sq, 2.2, color);
         }
-        Glyph::Previous => {
-            bar(-5.0, 2.0);
-            triangle(1.5, -9.0);
-        }
+        Glyph::Previous => theme::draw_sf(painter, SfSymbol::BackwardEndFill, rect, 13.0, color),
         Glyph::Next => {
-            triangle(-1.5, 9.0);
-            bar(5.0, 2.0);
+            let ic_r = Rect::from_center_size(rect.center(), vec2(13.0, 13.0));
+            paint_sf_rotated(painter, SfSymbol::BackwardEndFill, ic_r, color, std::f32::consts::PI);
         }
     }
     response.on_hover_text(format!("{name} ({keys})"))
 }
 
-/// Time played and total length.
+/// Time played and total length (SF Pro).
 pub fn clock(ui: &mut Ui, palette: Palette, audio: &Audio, sample: &Sample) {
     let total = sample.info.duration_ms;
     let now = audio.position(sample.id).unwrap_or(0.0) * 1000.0;
@@ -212,9 +217,8 @@ pub fn clock(ui: &mut Ui, palette: Palette, audio: &Audio, sample: &Sample) {
     } else {
         format::duration(Some(now))
     };
-    // Always as wide as at the end, so that nothing beside it moves.
-    let text = format!("{now:>width$} / {end}", width = end.len());
-    ui.label(RichText::new(text).monospace().color(palette.muted));
+    let text = format!("{now} / {end}");
+    ui.label(RichText::new(text).font(FontId::proportional(12.5)).color(palette.muted));
 }
 
 /// One pixel wide bars from the lowest to the highest point. What was played

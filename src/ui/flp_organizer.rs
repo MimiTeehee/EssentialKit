@@ -1,23 +1,22 @@
-//! FLP Organizer page: infer the user's existing FL Studio folder convention
-//! (e.g. `<year>/recordings/flps` & `<year>/beats/flps`), detect vocal/audio
-//! recordings inside `.flp` files with 3-stage precision, preview every proposed
-//! move with inline FLP auditioning, and execute safely with 1-click Undo.
+//! FLP Organizer page: native macOS 26 Tahoe 4-step organizer with automatic folder
+//! convention inference, subfolder exclusions (e.g. skip `Drums`), 3-stage recording
+//! detection, diff preview, and 1-click Undo.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
 use eframe::egui::{
-    Align, Button, ComboBox, Context, CornerRadius, Frame, Id, Label, Layout, Margin, ProgressBar,
-    RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, vec2,
+    Align, ComboBox, Context, CornerRadius, CursorIcon, FontId, Frame, Id, Label, Layout, Margin,
+    ProgressBar, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, vec2,
 };
 
 use super::{
     Action, PageContext, glass,
     sf_svg::{SfSymbol, paint_sf},
     theme,
-    widgets::{checkbox, page_header, primary_button, section_title},
+    widgets::{checkbox, checkbox_box, choice, page_header, primary_button, section_title},
 };
 use crate::{
     config::FlpScannerSettings,
@@ -26,7 +25,7 @@ use crate::{
             AnalyzeEvent, AnalyzeJob, AnalyzeResult, ApplyMode, ApplyResult, ConventionConfidence,
             FolderConvention, OrganizeJournal, OrganizeOptions, PlanStatus, PlannedMove,
             ProjectBucket, RecordingClass, UndoResult, UnitKind, YearSource, build_move_plan,
-            execute_plan, list_batches, render_pattern, undo_batch,
+            execute_plan, list_batches, list_root_subfolders, render_pattern, undo_batch,
         },
         module::Module,
     },
@@ -43,7 +42,7 @@ enum Step {
 }
 
 impl Step {
-    const LABELS: [&'static str; 4] = ["1 Folder", "2 Convention", "3 Preview", "4 Apply"];
+    const LABELS: [&'static str; 4] = ["Folder", "Layout", "Preview", "Apply"];
 
     fn from_index(idx: usize) -> Self {
         match idx {
@@ -79,9 +78,9 @@ impl PreviewFilter {
     const fn label(self) -> &'static str {
         match self {
             Self::All => "All",
-            Self::ToBeats => "To Beats",
-            Self::ToRecordings => "To Recordings",
-            Self::NeedsReview => "Needs Review",
+            Self::ToBeats => "Beats",
+            Self::ToRecordings => "Recordings",
+            Self::NeedsReview => "Review",
             Self::Conflicts => "Conflicts",
         }
     }
@@ -92,6 +91,13 @@ pub struct State {
     show_history: bool,
     root_dir: Option<PathBuf>,
     inbox_dir: Option<PathBuf>,
+    /// Immediate subfolders discovered under `root_dir`: `(path, name)`.
+    root_subfolders: Vec<(PathBuf, String)>,
+    subfolders_loaded_for: Option<PathBuf>,
+    /// Normalized lowercase paths excluded from scanning, layout inference, and moves.
+    excluded_keys: HashSet<String>,
+    /// Custom excluded paths (including deeper subfolders added via folder picker).
+    excluded_paths: Vec<PathBuf>,
     scope_mode: ScopeMode,
     skip_backups: bool,
     preserve_project_folders: bool,
@@ -129,6 +135,10 @@ impl Default for State {
             show_history: false,
             root_dir: None,
             inbox_dir: None,
+            root_subfolders: Vec::new(),
+            subfolders_loaded_for: None,
+            excluded_keys: HashSet::new(),
+            excluded_paths: Vec::new(),
             scope_mode: ScopeMode::OrganizeRoot,
             skip_backups: true,
             preserve_project_folders: true,
@@ -158,16 +168,67 @@ impl Default for State {
     }
 }
 
+fn norm_key(p: &Path) -> String {
+    p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
 impl State {
+    pub fn root_dir(&self) -> Option<&Path> {
+        self.root_dir.as_deref()
+    }
+
     pub fn set_root_dir(&mut self, dir: PathBuf) {
         self.root_dir = Some(dir);
+        self.subfolders_loaded_for = None;
         self.error = None;
+        self.refresh_subfolders();
     }
 
     pub fn set_inbox_dir(&mut self, dir: PathBuf) {
         self.inbox_dir = Some(dir);
         self.scope_mode = ScopeMode::SortInboxIntoRoot;
         self.error = None;
+    }
+
+    pub fn exclude_dir(&mut self, dir: PathBuf) {
+        let key = norm_key(&dir);
+        if self.excluded_keys.insert(key) {
+            self.excluded_paths.push(dir);
+        }
+    }
+
+    fn toggle_subfolder(&mut self, dir: &Path) {
+        let key = norm_key(dir);
+        if self.excluded_keys.contains(&key) {
+            self.excluded_keys.remove(&key);
+            self.excluded_paths.retain(|p| norm_key(p) != key);
+        } else {
+            self.excluded_keys.insert(key);
+            self.excluded_paths.push(dir.to_path_buf());
+        }
+    }
+
+    fn refresh_subfolders(&mut self) {
+        let Some(root) = self.root_dir.clone() else {
+            self.root_subfolders.clear();
+            self.subfolders_loaded_for = None;
+            return;
+        };
+        if self.subfolders_loaded_for.as_ref() == Some(&root) {
+            return;
+        }
+        self.subfolders_loaded_for = Some(root.clone());
+        self.root_subfolders.clear();
+        self.excluded_keys.clear();
+        self.excluded_paths.clear();
+        for (path, name, default_excluded) in list_root_subfolders(&root) {
+            if default_excluded {
+                let key = norm_key(&path);
+                self.excluded_keys.insert(key);
+                self.excluded_paths.push(path.clone());
+            }
+            self.root_subfolders.push((path, name));
+        }
     }
 
     pub fn is_analyzing(&self) -> bool {
@@ -198,20 +259,20 @@ impl State {
         self.last_apply = None;
         self.last_undo = None;
         let Some(root_dir) = self.root_dir.clone() else {
-            self.error = Some("Choose a root FL Studio projects folder first.".to_owned());
+            self.error = Some("Choose a projects folder first.".to_owned());
             return;
         };
         if !root_dir.is_dir() {
-            self.error = Some(format!("Folder does not exist: {}", root_dir.display()));
+            self.error = Some(format!("Folder not found: {}", root_dir.display()));
             return;
         }
         let inbox_dir = if self.scope_mode == ScopeMode::SortInboxIntoRoot {
             let Some(inbox) = self.inbox_dir.clone() else {
-                self.error = Some("Choose an inbox folder to sort into your root.".to_owned());
+                self.error = Some("Choose an inbox folder first.".to_owned());
                 return;
             };
             if !inbox.is_dir() {
-                self.error = Some(format!("Inbox folder does not exist: {}", inbox.display()));
+                self.error = Some(format!("Folder not found: {}", inbox.display()));
                 return;
             }
             Some(inbox)
@@ -222,6 +283,7 @@ impl State {
         let opts = OrganizeOptions {
             root_dir,
             inbox_dir,
+            excluded_dirs: self.excluded_paths.clone(),
             skip_backups: self.skip_backups,
             preserve_project_folders: self.preserve_project_folders,
             move_companion_demos: self.move_companion_demos,
@@ -239,11 +301,11 @@ impl State {
             Ok(job) => {
                 self.stop();
                 self.analyze_job = Some(job);
-                self.analyze_phase = "Scanning folder hierarchy & .flp files…".to_owned();
+                self.analyze_phase = "Scanning…".to_owned();
                 self.analyze_progress = None;
             }
             Err(err) => {
-                self.error = Some(format!("Could not start organizer analysis: {err}"));
+                self.error = Some(format!("Could not start analysis: {err}"));
             }
         }
     }
@@ -256,11 +318,11 @@ impl State {
         while let Ok(ev) = job.events.try_recv() {
             match ev {
                 AnalyzeEvent::Discovering => {
-                    self.analyze_phase = "Discovering .flp files and folder layout…".to_owned();
+                    self.analyze_phase = "Scanning…".to_owned();
                 }
                 AnalyzeEvent::Progress { done, total, current } => {
                     self.analyze_progress = Some((done, total));
-                    self.analyze_phase = format!("Inspecting {done} / {total}: {current}");
+                    self.analyze_phase = format!("{done} / {total} · {current}");
                 }
                 AnalyzeEvent::Finished(res) => {
                     finished = Some(*res);
@@ -313,25 +375,25 @@ pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
         state.refresh_history(&cx.paths.history_dir);
     }
 
-    // Default root_dir to the first configured FLP folder if none chosen yet.
     if state.root_dir.is_none()
         && let Some(first) = cx.settings.flp_scanner.flp_dirs.first()
     {
-        state.root_dir = Some(first.clone());
+        state.set_root_dir(first.clone());
+    } else if state.root_dir.is_some() {
+        state.refresh_subfolders();
     }
 
     glass::main_sheet(ui, palette, Margin::ZERO, |ui| {
-        // Top stepper + Move History button
         ui.horizontal_wrapped(|ui| {
             let max_step = if state.analysis.is_some() { 3 } else { 0 };
-            let tab_w = (ui.available_width() - 150.0).clamp(280.0, 460.0);
+            let tab_w = (ui.available_width() - 140.0).clamp(260.0, 420.0);
             if let Some(clicked) = theme::draw_segmented_glass_tabs(
                 ui,
                 Id::unique("flp_org_stepper"),
                 &Step::LABELS,
                 state.step as usize,
                 tab_w,
-                30.0,
+                28.0,
                 palette,
             ) && clicked <= max_step
             {
@@ -342,11 +404,21 @@ pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let hist_count = state.history_cache.iter().filter(|(_, j)| !j.undone).count();
                 let hist_label = if hist_count > 0 {
-                    format!("Move History ({hist_count})")
+                    format!("History ({hist_count})")
                 } else {
-                    "Move History".to_owned()
+                    "History".to_owned()
                 };
-                if ui.selectable_label(state.show_history, hist_label).clicked() {
+                if theme::draw_glass_capsule_button(
+                    ui,
+                    Some(SfSymbol::Clock),
+                    &hist_label,
+                    28.0,
+                    state.show_history,
+                    false,
+                    palette,
+                )
+                .clicked()
+                {
                     state.show_history = !state.show_history;
                     if state.show_history {
                         state.refresh_history(&cx.paths.history_dir);
@@ -357,7 +429,7 @@ pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
 
         ui.add_space(6.0);
         ui.separator();
-        ui.add_space(6.0);
+        ui.add_space(8.0);
 
         if let Some(err) = &state.error {
             ui.label(RichText::new(err).color(palette.error));
@@ -385,59 +457,77 @@ fn step_folder(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     ScrollArea::vertical().id_salt("flp_org_step1").auto_shrink(false).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 10.0;
 
-        section_title(ui, palette, "Choose your FL Studio projects folder");
-        ui.label(
-            RichText::new(
-                "EssentialKit inspects your existing subfolders (for example 2025/recordings/flps \
-                 and 2025/beats/flps), checks every .flp for live vocal/audio recordings, and \
-                 builds a safe preview before moving anything.",
-            )
-            .color(palette.muted),
-        );
+        // Folder selection card
+        section_title(ui, palette, "Projects folder");
 
-        // Quick chips from configured FLP Scanner folders
         if !cx.settings.flp_scanner.flp_dirs.is_empty() {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Known FLP folders:").small().color(palette.muted));
+                ui.spacing_mut().item_spacing.x = 6.0;
                 for dir in &cx.settings.flp_scanner.flp_dirs {
                     let selected = state.root_dir.as_ref() == Some(dir);
                     let short = dir.file_name().and_then(|n| n.to_str()).unwrap_or("Folder");
                     if ui
-                        .selectable_label(selected, short)
+                        .add_enabled_ui(!analyzing, |ui| {
+                            theme::draw_glass_capsule_button(
+                                ui,
+                                Some(SfSymbol::Folder),
+                                short,
+                                26.0,
+                                selected,
+                                false,
+                                palette,
+                            )
+                        })
+                        .inner
                         .on_hover_text(dir.display().to_string())
                         .clicked()
-                        && !analyzing
                     {
-                        state.root_dir = Some(dir.clone());
+                        state.set_root_dir(dir.clone());
                     }
                 }
             });
         }
 
-        // Root folder row
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Root folder:").font(theme::strong(13.0)).color(palette.text));
             let root_txt = state
                 .root_dir
                 .as_ref()
-                .map_or_else(|| "None chosen".to_owned(), |p| p.display().to_string());
-            ui.label(RichText::new(root_txt).monospace().color(palette.accent));
-            if ui.add_enabled(!analyzing, Button::new("Choose Root Folder…")).clicked() {
+                .map_or_else(|| "No folder selected".to_owned(), |p| p.display().to_string());
+            ui.label(
+                RichText::new(root_txt)
+                    .font(FontId::proportional(13.0))
+                    .color(if state.root_dir.is_some() { palette.text } else { palette.muted }),
+            );
+            if ui
+                .add_enabled_ui(!analyzing, |ui| {
+                    theme::draw_glass_capsule_button(
+                        ui,
+                        Some(SfSymbol::Folder),
+                        "Choose…",
+                        26.0,
+                        false,
+                        false,
+                        palette,
+                    )
+                })
+                .inner
+                .clicked()
+            {
                 cx.actions.push(Action::ChooseFlpOrganizerRoot);
             }
         });
 
-        // Scope mode segmented tabs
+        // Mode toggle
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Mode:").color(palette.muted));
+            ui.label(RichText::new("Mode").color(palette.muted));
             let idx = usize::from(state.scope_mode == ScopeMode::SortInboxIntoRoot);
             if let Some(clicked) = theme::draw_segmented_glass_tabs(
                 ui,
                 Id::unique("flp_org_scope"),
-                &["Organize this folder", "Sort inbox into root"],
+                &["Organize in place", "Sort inbox"],
                 idx,
-                310.0,
-                28.0,
+                250.0,
+                26.0,
                 palette,
             ) && !analyzing
             {
@@ -451,33 +541,158 @@ fn step_folder(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
 
         if state.scope_mode == ScopeMode::SortInboxIntoRoot {
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Inbox folder:").font(theme::strong(13.0)).color(palette.text),
-                );
+                ui.label(RichText::new("Inbox").color(palette.muted));
                 let inbox_txt = state
                     .inbox_dir
                     .as_ref()
-                    .map_or_else(|| "None chosen".to_owned(), |p| p.display().to_string());
-                ui.label(RichText::new(inbox_txt).monospace().color(palette.text));
-                if ui.add_enabled(!analyzing, Button::new("Choose Inbox Folder…")).clicked() {
+                    .map_or_else(|| "None".to_owned(), |p| p.display().to_string());
+                ui.label(RichText::new(inbox_txt).color(palette.text));
+                if ui
+                    .add_enabled_ui(!analyzing, |ui| {
+                        theme::draw_glass_capsule_button(
+                            ui,
+                            Some(SfSymbol::Folder),
+                            "Choose Inbox…",
+                            26.0,
+                            false,
+                            false,
+                            palette,
+                        )
+                    })
+                    .inner
+                    .clicked()
+                {
                     cx.actions.push(Action::ChooseFlpOrganizerInbox);
                 }
             });
         }
 
+        // Subfolder include/exclude pills (e.g. uncheck `Drums` so it stays untouched!)
+        if state.root_dir.is_some() {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Subfolders").font(theme::strong(13.0)).color(palette.text));
+                ui.label(
+                    RichText::new("Click to skip folders like Drums or Kits")
+                        .small()
+                        .color(palette.muted),
+                );
+            });
+
+            let mut toggle_target: Option<PathBuf> = None;
+            let mut remove_custom: Option<PathBuf> = None;
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.y = 6.0;
+                for (path, name) in &state.root_subfolders {
+                    let excluded = state.excluded_keys.contains(&norm_key(path));
+                    let sym = if excluded { SfSymbol::Xmark } else { SfSymbol::Checkmark };
+                    if ui
+                        .add_enabled_ui(!analyzing, |ui| {
+                            theme::draw_glass_capsule_button(
+                                ui,
+                                Some(sym),
+                                name,
+                                26.0,
+                                !excluded,
+                                false,
+                                palette,
+                            )
+                        })
+                        .inner
+                        .on_hover_text(if excluded {
+                            "Skipped — click to include"
+                        } else {
+                            "Included — click to skip"
+                        })
+                        .clicked()
+                    {
+                        toggle_target = Some(path.clone());
+                    }
+                }
+
+                // Show any deeper custom-excluded subfolders as removable chips
+                let root_keys: HashSet<String> =
+                    state.root_subfolders.iter().map(|(p, _)| norm_key(p)).collect();
+                for custom in &state.excluded_paths {
+                    if !root_keys.contains(&norm_key(custom)) {
+                        let label = state
+                            .root_dir
+                            .as_deref()
+                            .map_or_else(|| custom.display().to_string(), |r| short_rel(r, custom));
+                        if ui
+                            .add_enabled_ui(!analyzing, |ui| {
+                                theme::draw_glass_capsule_button(
+                                    ui,
+                                    Some(SfSymbol::Xmark),
+                                    &label,
+                                    26.0,
+                                    false,
+                                    false,
+                                    palette,
+                                )
+                            })
+                            .inner
+                            .on_hover_text("Skipped — click to remove")
+                            .clicked()
+                        {
+                            remove_custom = Some(custom.clone());
+                        }
+                    }
+                }
+
+                if ui
+                    .add_enabled_ui(!analyzing, |ui| {
+                        theme::draw_glass_capsule_button(
+                            ui,
+                            Some(SfSymbol::Plus),
+                            "Exclude…",
+                            26.0,
+                            false,
+                            false,
+                            palette,
+                        )
+                    })
+                    .inner
+                    .on_hover_text("Exclude any nested subfolder")
+                    .clicked()
+                {
+                    cx.actions.push(Action::ChooseFlpOrganizerExclude);
+                }
+            });
+
+            if let Some(p) = toggle_target {
+                state.toggle_subfolder(&p);
+            }
+            if let Some(p) = remove_custom {
+                state.toggle_subfolder(&p);
+            }
+        }
+
         ui.separator();
 
-        // Safety & bundling toggles
-        checkbox(ui, &mut state.skip_backups, "Skip FL Studio Backup / Autosave .flp files");
-        checkbox(
+        // Clean Apple pill toggles
+        theme::draw_pill_toggle(
             ui,
-            &mut state.preserve_project_folders,
-            "Keep FL 21+ project folders intact (moves project folder + Audio/Recorded together)",
+            Id::unique("flp_org_skip_bak"),
+            "Skip FL backups",
+            &mut state.skip_backups,
+            palette,
         );
-        checkbox(
+        theme::draw_pill_toggle(
             ui,
+            Id::unique("flp_org_keep_folders"),
+            "Keep FL project folders together",
+            &mut state.preserve_project_folders,
+            palette,
+        );
+        theme::draw_pill_toggle(
+            ui,
+            Id::unique("flp_org_move_demos"),
+            "Move matching audio bounces",
             &mut state.move_companion_demos,
-            "Move matching .mp3 / .wav bounce demos alongside their .flp",
+            palette,
         );
 
         ui.add_space(6.0);
@@ -492,7 +707,8 @@ fn step_folder(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                         .desired_width((ui.available_width() - 95.0).max(160.0))
                         .text(&state.analyze_phase),
                 );
-                if ui.button("Cancel").clicked()
+                if theme::draw_glass_capsule_button(ui, None, "Cancel", 26.0, false, false, palette)
+                    .clicked()
                     && let Some(job) = &state.analyze_job
                 {
                     job.cancel();
@@ -501,9 +717,7 @@ fn step_folder(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
         } else {
             let can_analyze = state.root_dir.is_some();
             if ui
-                .add_enabled_ui(can_analyze, |ui| {
-                    primary_button(ui, palette, "Analyze Folder Structure")
-                })
+                .add_enabled_ui(can_analyze, |ui| primary_button(ui, palette, "Analyze"))
                 .inner
                 .clicked()
             {
@@ -540,133 +754,128 @@ fn step_convention(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             .count();
         let beat_count = analysis.projects.len().saturating_sub(rec_count + review_count);
 
-        section_title(ui, palette, "Detected Hierarchy & Convention");
-        ui.label(
-            RichText::new(format!(
-                "Analyzed {} project(s): {} Beat(s) · {} Recording(s) · {} Needs Review{}",
-                analysis.projects.len(),
-                beat_count,
-                rec_count,
-                review_count,
-                if analysis.skipped_backups > 0 {
-                    format!(" ({} backups skipped)", analysis.skipped_backups)
-                } else {
-                    String::new()
-                }
-            ))
-            .color(palette.muted),
-        );
+        // Clean macOS header row: Title + quiet status pill + counts
+        ui.horizontal_wrapped(|ui| {
+            section_title(ui, palette, "Folder layout");
+            let badge_col = match conv.confidence {
+                ConventionConfidence::High => palette.live,
+                ConventionConfidence::Mirrored => palette.accent,
+                ConventionConfidence::FlatStarter => palette.warning,
+            };
+            Frame::new()
+                .fill(badge_col.gamma_multiply(0.14))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(&conv.summary).small().color(badge_col));
+                });
 
-        // Inference summary banner
-        let badge_col = match conv.confidence {
-            ConventionConfidence::High => palette.live,
-            ConventionConfidence::Mirrored => palette.accent,
-            ConventionConfidence::FlatStarter => palette.warning,
-        };
+            let mut stats = format!("{beat_count} beats · {rec_count} recordings");
+            if review_count > 0 {
+                stats.push_str(&format!(" · {review_count} review"));
+            }
+            ui.label(RichText::new(stats).small().color(palette.muted));
+        });
+
+        // Grouped macOS form card for Beats / Recordings / Year
         Frame::new()
             .fill(palette.rail)
-            .stroke(Stroke::new(1.0, badge_col.gamma_multiply(0.55)))
+            .stroke(Stroke::new(0.85, palette.surface_border))
             .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 10))
+            .inner_margin(Margin::symmetric(14, 12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(&conv.summary).font(theme::strong(13.0)).color(badge_col));
-                if !conv.observed_patterns.is_empty() {
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new("Seen in your folder:").small().color(palette.muted),
-                        );
-                        for (pat, count) in &conv.observed_patterns {
-                            ui.label(
-                                RichText::new(format!("{pat} ({count})"))
-                                    .small()
-                                    .monospace()
-                                    .color(palette.text),
-                            );
-                        }
-                    });
-                }
+                ui.spacing_mut().item_spacing.y = 10.0;
+                let sample_year = 2025u16;
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_sized(
+                        vec2(96.0, 22.0),
+                        Label::new(RichText::new("Beats").font(theme::strong(13.0))),
+                    );
+                    ui.add(
+                        TextEdit::singleline(&mut conv.beats_pattern)
+                            .hint_text("{year}/beats/flps")
+                            .desired_width(220.0),
+                    );
+                    let preview = render_pattern(&conv.beats_pattern, sample_year);
+                    ui.label(
+                        RichText::new(format!("{}/Beat.flp", preview.display()))
+                            .small()
+                            .color(palette.muted),
+                    );
+                });
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_sized(
+                        vec2(96.0, 22.0),
+                        Label::new(RichText::new("Recordings").font(theme::strong(13.0))),
+                    );
+                    ui.add(
+                        TextEdit::singleline(&mut conv.recordings_pattern)
+                            .hint_text("{year}/recordings/flps")
+                            .desired_width(220.0),
+                    );
+                    let preview = render_pattern(&conv.recordings_pattern, sample_year);
+                    ui.label(
+                        RichText::new(format!("{}/Song.flp", preview.display()))
+                            .small()
+                            .color(palette.muted),
+                    );
+                });
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_sized(
+                        vec2(96.0, 22.0),
+                        Label::new(RichText::new("Year").color(palette.muted)),
+                    );
+                    ComboBox::from_id_salt("flp_org_year_source")
+                        .selected_text(state.year_source.label())
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            for src in YearSource::ALL {
+                                choice(ui, &mut state.year_source, src, src.label());
+                            }
+                        });
+                });
             });
 
-        // Quick starter templates
+        // Presets row
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Presets:").small().color(palette.muted));
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new("Presets").small().color(palette.muted));
             for (name, beats_p, recs_p) in FolderConvention::starter_templates() {
-                if ui.small_button(name).clicked() {
+                let is_cur = conv.beats_pattern == beats_p && conv.recordings_pattern == recs_p;
+                if theme::draw_glass_capsule_button(ui, None, name, 24.0, is_cur, false, palette)
+                    .clicked()
+                {
                     conv.beats_pattern = beats_p.to_owned();
                     conv.recordings_pattern = recs_p.to_owned();
                 }
             }
         });
 
-        ui.separator();
-
-        // Editable patterns with live path preview
-        let sample_year = 2025u16;
-        ui.horizontal_wrapped(|ui| {
-            ui.add_sized(
-                vec2(145.0, 22.0),
-                Label::new(RichText::new("Beats pattern:").font(theme::strong(13.0))),
-            );
-            ui.add(
-                TextEdit::singleline(&mut conv.beats_pattern)
-                    .hint_text("{year}/beats/flps")
-                    .desired_width(240.0),
-            );
-            let preview = render_pattern(&conv.beats_pattern, sample_year);
-            ui.label(
-                RichText::new(format!("→ {}/MyBeat.flp", preview.display()))
-                    .small()
-                    .monospace()
-                    .color(palette.muted),
-            );
-        });
-
-        ui.horizontal_wrapped(|ui| {
-            ui.add_sized(
-                vec2(145.0, 22.0),
-                Label::new(RichText::new("Recordings pattern:").font(theme::strong(13.0))),
-            );
-            ui.add(
-                TextEdit::singleline(&mut conv.recordings_pattern)
-                    .hint_text("{year}/recordings/flps")
-                    .desired_width(240.0),
-            );
-            let preview = render_pattern(&conv.recordings_pattern, sample_year);
-            ui.label(
-                RichText::new(format!("→ {}/MySong.flp", preview.display()))
-                    .small()
-                    .monospace()
-                    .color(palette.muted),
-            );
-        });
-
-        ui.horizontal_wrapped(|ui| {
-            ui.add_sized(
-                vec2(145.0, 22.0),
-                Label::new(RichText::new("Year source:").color(palette.muted)),
-            );
-            ComboBox::from_id_salt("flp_org_year_source")
-                .selected_text(state.year_source.label())
-                .width(240.0)
-                .show_ui(ui, |ui| {
-                    for src in YearSource::ALL {
-                        ui.selectable_value(&mut state.year_source, src, src.label());
-                    }
-                });
-        });
-
-        // Custom recording keywords (optional)
+        // Optional recording keywords
         let mut remove_kw = None;
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Extra recording keywords:").small().color(palette.muted));
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new("Keywords").small().color(palette.muted));
             let resp = ui.add(
                 TextEdit::singleline(&mut state.keyword_draft)
-                    .hint_text("e.g. studio, session")
-                    .desired_width(150.0),
+                    .hint_text("studio, freestyle…")
+                    .desired_width(140.0),
             );
-            if ui.small_button("Add").clicked()
+            if theme::draw_glass_capsule_button(
+                ui,
+                Some(SfSymbol::Plus),
+                "",
+                24.0,
+                false,
+                false,
+                palette,
+            )
+            .on_hover_text("Add keyword")
+            .clicked()
                 || (resp.lost_focus() && ui.input(|i| i.key_pressed(eframe::egui::Key::Enter)))
             {
                 let kw = state.keyword_draft.trim().to_owned();
@@ -678,7 +887,17 @@ fn step_convention(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                 state.keyword_draft.clear();
             }
             for (i, kw) in state.extra_keywords.iter().enumerate() {
-                if ui.small_button(format!("{kw} ×")).clicked() {
+                if theme::draw_glass_capsule_button(
+                    ui,
+                    Some(SfSymbol::Xmark),
+                    kw,
+                    24.0,
+                    false,
+                    false,
+                    palette,
+                )
+                .clicked()
+                {
                     remove_kw = Some(i);
                 }
             }
@@ -687,21 +906,43 @@ fn step_convention(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             state.extra_keywords.remove(i);
         }
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if ui.button("← Back").clicked() {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if theme::draw_glass_capsule_button(
+                ui,
+                Some(SfSymbol::ArrowLeft),
+                "Back",
+                28.0,
+                false,
+                false,
+                palette,
+            )
+            .clicked()
+            {
                 state.step = Step::Folder;
             }
-            if ui.button("Re-analyze").clicked() {
+            if theme::draw_glass_capsule_button(
+                ui,
+                Some(SfSymbol::ArrowCounterclockwise),
+                "Re-analyze",
+                28.0,
+                false,
+                false,
+                palette,
+            )
+            .clicked()
+            {
                 reanalyze = true;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if primary_button(ui, palette, "Preview Proposed Moves →").clicked() {
+                if primary_button(ui, palette, "Continue").clicked() {
                     state.step = Step::Preview;
                 }
             });
         });
     });
+
     state.convention = Some(conv);
     if reanalyze {
         state.start_analysis(&cx.settings.flp_scanner, ui.ctx());
@@ -728,30 +969,32 @@ fn step_preview(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     let conflicts = plan.iter().filter(|m| matches!(m.status, PlanStatus::Conflict(_))).count();
     let in_place = plan.iter().filter(|m| m.status == PlanStatus::AlreadyInPlace).count();
 
-    // Summary & filter toolbar
     ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(format!(
-                "{ready_enabled} selected to organize · {to_beats} → Beats · {to_recs} → Recordings · \
-                 {in_place} already in place{}",
-                if conflicts > 0 { format!(" · {conflicts} conflict(s)") } else { String::new() }
-            ))
-            .small()
-            .color(palette.muted),
-        );
-    });
-
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.add(
-            TextEdit::singleline(&mut state.preview_search)
-                .hint_text("Filter projects…")
-                .desired_width(170.0),
+        ui.spacing_mut().item_spacing.x = 6.0;
+        theme::draw_search_pill(
+            ui,
+            Id::unique("flp_org_preview_search"),
+            &mut state.preview_search,
+            "Filter",
+            165.0,
+            palette,
         );
         for f in PreviewFilter::ALL {
-            ui.selectable_value(&mut state.preview_filter, f, f.label());
+            if theme::draw_glass_capsule_button(
+                ui,
+                None,
+                f.label(),
+                26.0,
+                state.preview_filter == f,
+                false,
+                palette,
+            )
+            .clicked()
+            {
+                state.preview_filter = f;
+            }
         }
-        checkbox(ui, &mut state.hide_in_place, "Hide already in place");
+        checkbox(ui, &mut state.hide_in_place, "Hide in place");
     });
 
     let query = state.preview_search.trim().to_lowercase();
@@ -781,110 +1024,130 @@ fn step_preview(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
         .map(|(i, _)| i)
         .collect();
 
-    // Bulk selection controls
+    ui.add_space(2.0);
     ui.horizontal_wrapped(|ui| {
-        if ui.small_button("Select all ready").clicked() {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let mut counts = format!("{ready_enabled} ready · {to_beats} beats · {to_recs} recordings");
+        if conflicts > 0 {
+            counts.push_str(&format!(" · {conflicts} conflicts"));
+        }
+        ui.label(RichText::new(counts).small().color(palette.muted));
+
+        if theme::draw_glass_capsule_button(ui, None, "Select all", 24.0, false, false, palette)
+            .clicked()
+        {
             for &idx in &visible {
                 if plan[idx].status == PlanStatus::Ready {
                     state.enabled_overrides.insert(plan[idx].project_idx, true);
                 }
             }
         }
-        if ui.small_button("Unselect visible").clicked() {
+        if theme::draw_glass_capsule_button(ui, None, "Clear", 24.0, false, false, palette)
+            .clicked()
+        {
             for &idx in &visible {
                 state.enabled_overrides.insert(plan[idx].project_idx, false);
             }
         }
-        if ui.small_button("Mark visible as Beat").clicked() {
-            for &idx in &visible {
-                state.bucket_overrides.insert(plan[idx].project_idx, ProjectBucket::Beats);
-            }
-        }
-        if ui.small_button("Mark visible as Recording").clicked() {
-            for &idx in &visible {
-                state.bucket_overrides.insert(plan[idx].project_idx, ProjectBucket::Recordings);
-            }
-        }
+
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
                 .add_enabled_ui(ready_enabled > 0, |ui| {
-                    primary_button(ui, palette, &format!("Continue to Apply ({ready_enabled}) →"))
+                    primary_button(ui, palette, &format!("Apply ({ready_enabled})"))
                 })
                 .inner
                 .clicked()
             {
                 state.step = Step::Apply;
             }
-            if ui.button("← Convention").clicked() {
+            if theme::draw_glass_capsule_button(
+                ui,
+                Some(SfSymbol::ArrowLeft),
+                "Layout",
+                28.0,
+                false,
+                false,
+                palette,
+            )
+            .clicked()
+            {
                 state.step = Step::Convention;
             }
         });
     });
 
+    ui.add_space(2.0);
     ui.separator();
 
     if visible.is_empty() {
         ui.add_space(24.0);
         ui.vertical_centered(|ui| {
-            ui.label(
-                RichText::new("Everything matching this filter is already organized in place!")
-                    .color(palette.live),
-            );
-            if state.hide_in_place && in_place > 0 && ui.button("Show already in place").clicked() {
+            ui.label(RichText::new("Everything is in place.").color(palette.muted));
+            if state.hide_in_place
+                && in_place > 0
+                && theme::draw_glass_capsule_button(
+                    ui,
+                    None,
+                    "Show in place",
+                    26.0,
+                    false,
+                    false,
+                    palette,
+                )
+                .clicked()
+            {
                 state.hide_in_place = false;
             }
         });
         return;
     }
 
-    let row_height = 46.0;
+    let row_height = 48.0;
     ScrollArea::vertical().id_salt("flp_org_preview_rows").auto_shrink(false).show_rows(
         ui,
         row_height,
         visible.len(),
         |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             for pos in range {
                 let m = &plan[visible[pos]];
                 let proj = &analysis.projects[m.project_idx];
                 let (rect, resp) =
                     ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::hover());
-                glass::row(ui.painter(), palette, rect, &resp, false);
+                glass::row(ui.painter(), palette, rect.shrink2(vec2(0.0, 1.5)), &resp, false);
 
                 ui.scope_builder(
-                    eframe::egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 3.0))),
+                    eframe::egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 4.0))),
                     |ui| {
                         ui.horizontal_centered(|ui| {
-                            // Enable toggle
+                            ui.spacing_mut().item_spacing.x = 7.0;
                             let mut enabled = m.enabled;
                             let can_enable = m.status == PlanStatus::Ready;
                             if ui
-                                .add_enabled(
-                                    can_enable,
-                                    eframe::egui::Checkbox::without_text(&mut enabled),
-                                )
+                                .add_enabled_ui(can_enable, |ui| checkbox_box(ui, &mut enabled))
+                                .inner
                                 .changed()
                             {
                                 state.enabled_overrides.insert(m.project_idx, enabled);
                             }
 
-                            // Inline FLP Preview audition button
                             let (play_rect, play_resp) =
                                 ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                            if play_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                ui.painter().circle_filled(play_rect.center(), 10.0, palette.hover);
+                            }
                             paint_sf(
                                 ui.painter(),
                                 SfSymbol::PlayFill,
-                                play_rect.shrink(3.0),
-                                if play_resp.hovered() { palette.accent } else { palette.text },
+                                play_rect.shrink(4.0),
+                                if play_resp.hovered() { palette.accent } else { palette.muted },
                             );
-                            if play_resp
-                                .on_hover_text("Audition this .flp in FLP Preview")
-                                .clicked()
-                            {
+                            if play_resp.on_hover_text("Preview in FLP Preview").clicked() {
                                 cx.actions.push(Action::PreviewFlp(proj.flp_path.clone()));
                             }
 
-                            // Name + current → destination path
-                            let name_w = (ui.available_width() - 290.0).clamp(140.0, 480.0);
+                            let name_w = (ui.available_width() - 255.0).clamp(130.0, 480.0);
                             ui.allocate_ui(vec2(name_w, 38.0), |ui| {
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 1.0;
@@ -899,7 +1162,7 @@ fn step_preview(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                                         );
                                         if proj.unit_kind == UnitKind::ProjectFolder {
                                             ui.label(
-                                                RichText::new("FL Folder")
+                                                RichText::new("Folder")
                                                     .small()
                                                     .color(palette.accent),
                                             );
@@ -907,7 +1170,7 @@ fn step_preview(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                                         if !m.companion_moves.is_empty() {
                                             ui.label(
                                                 RichText::new(format!(
-                                                    "+{} demo",
+                                                    "+{} audio",
                                                     m.companion_moves.len()
                                                 ))
                                                 .small()
@@ -918,18 +1181,16 @@ fn step_preview(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                                     let from_rel = short_rel(&analysis.root_dir, &m.source_unit);
                                     let to_rel = short_rel(&analysis.root_dir, &m.destination_unit);
                                     let path_txt = match &m.status {
-                                        PlanStatus::AlreadyInPlace => {
-                                            format!("{from_rel} (already in place)")
-                                        }
-                                        PlanStatus::Conflict(reason) => {
-                                            format!("{from_rel} — Conflict: {reason}")
+                                        PlanStatus::AlreadyInPlace => from_rel,
+                                        PlanStatus::Conflict(_) => {
+                                            format!("{from_rel} · Name exists")
                                         }
                                         PlanStatus::Ready => format!("{from_rel}  →  {to_rel}"),
                                     };
-                                    let path_col = match &m.status {
-                                        PlanStatus::Conflict(_) => palette.error,
-                                        PlanStatus::AlreadyInPlace => palette.muted,
-                                        PlanStatus::Ready => palette.muted,
+                                    let path_col = if matches!(m.status, PlanStatus::Conflict(_)) {
+                                        palette.error
+                                    } else {
+                                        palette.muted
                                     };
                                     ui.add(
                                         Label::new(RichText::new(path_txt).small().color(path_col))
@@ -939,39 +1200,67 @@ fn step_preview(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                             });
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                // Year stepper
-                                if ui.small_button("+").on_hover_text("Next year").clicked() {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if theme::draw_glass_icon_circle(
+                                    ui,
+                                    SfSymbol::ArrowUp,
+                                    "Next year",
+                                    20.0,
+                                    false,
+                                    false,
+                                    palette,
+                                )
+                                .clicked()
+                                {
                                     state
                                         .year_overrides
                                         .insert(m.project_idx, m.year.saturating_add(1).min(2099));
                                 }
-                                ui.label(RichText::new(format!("{}", m.year)).monospace().small());
-                                if ui.small_button("-").on_hover_text("Previous year").clicked() {
+                                ui.label(
+                                    RichText::new(format!("{}", m.year))
+                                        .font(FontId::proportional(12.0))
+                                        .color(palette.text),
+                                );
+                                if theme::draw_glass_icon_circle(
+                                    ui,
+                                    SfSymbol::ArrowDown,
+                                    "Previous year",
+                                    20.0,
+                                    false,
+                                    false,
+                                    palette,
+                                )
+                                .clicked()
+                                {
                                     state
                                         .year_overrides
                                         .insert(m.project_idx, m.year.saturating_sub(1).max(2000));
                                 }
 
-                                // Clickable Beat ↔ Recording badge with detection evidence tooltip
-                                let (badge_txt, badge_col) = match (proj.classification, m.bucket) {
-                                    (RecordingClass::NeedsReview, _)
-                                        if !state.bucket_overrides.contains_key(&m.project_idx) =>
-                                    {
-                                        ("Review ?", palette.warning)
-                                    }
-                                    (_, ProjectBucket::Recordings) => ("Recording", palette.accent),
-                                    (_, ProjectBucket::Beats) => ("Beat", palette.live),
+                                ui.add_space(4.0);
+                                let is_rec = m.bucket == ProjectBucket::Recordings;
+                                let is_review = proj.classification == RecordingClass::NeedsReview
+                                    && !state.bucket_overrides.contains_key(&m.project_idx);
+                                let badge_txt = if is_review {
+                                    "Review"
+                                } else if is_rec {
+                                    "Recording"
+                                } else {
+                                    "Beat"
                                 };
-                                let evidence_tip = format!(
-                                    "{} (score {})\n{}\n\nClick to switch between Beat & Recording",
-                                    proj.classification.label(),
-                                    proj.score,
-                                    proj.evidence.join("\n• ")
-                                );
-                                let badge_btn =
-                                    Button::new(RichText::new(badge_txt).small().color(badge_col))
-                                        .fill(palette.rail);
-                                if ui.add(badge_btn).on_hover_text(evidence_tip).clicked() {
+                                let evidence_tip = proj.evidence.join("\n");
+                                if theme::draw_glass_capsule_button(
+                                    ui,
+                                    None,
+                                    badge_txt,
+                                    23.0,
+                                    is_rec && !is_review,
+                                    false,
+                                    palette,
+                                )
+                                .on_hover_text(evidence_tip)
+                                .clicked()
+                                {
                                     let next = m.bucket.toggled();
                                     state.bucket_overrides.insert(m.project_idx, next);
                                     if m.status == PlanStatus::Ready {
@@ -999,33 +1288,45 @@ fn step_apply(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     ScrollArea::vertical().id_salt("flp_org_step4").auto_shrink(false).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 10.0;
 
-        section_title(ui, palette, "Apply Organization Safely");
-
         if let Some(applied) = state.last_apply.clone() {
             let undone = state.last_undo.is_some() || applied.journal.undone;
             Frame::new()
                 .fill(palette.rail)
-                .stroke(Stroke::new(1.0, palette.live.gamma_multiply(0.6)))
+                .stroke(Stroke::new(0.85, palette.surface_border))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(14, 12))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    let verb =
+                        if applied.journal.mode == ApplyMode::Move { "Moved" } else { "Copied" };
                     ui.label(
-                        RichText::new(format!(
-                            "Organized {} project(s) safely!",
-                            applied.succeeded
-                        ))
-                        .font(theme::strong(15.0))
-                        .color(palette.live),
+                        RichText::new(format!("{verb} {} projects.", applied.succeeded))
+                            .font(theme::strong(15.0))
+                            .color(palette.live),
                     );
                     if let Some(zip) = &applied.journal.backup_zip {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new(format!("Backup ZIP saved: {}", zip.display()))
-                                    .small()
-                                    .color(palette.muted),
+                                RichText::new(
+                                    zip.file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("Backup ZIP"),
+                                )
+                                .small()
+                                .color(palette.muted),
                             );
-                            if ui.small_button("Reveal ZIP").clicked() {
+                            if theme::draw_glass_capsule_button(
+                                ui,
+                                Some(SfSymbol::Folder),
+                                "Reveal Backup",
+                                24.0,
+                                false,
+                                false,
+                                palette,
+                            )
+                            .clicked()
+                            {
                                 let _ = filesystem::reveal(zip);
                             }
                         });
@@ -1034,18 +1335,25 @@ fn step_apply(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                         ui.label(RichText::new(err).small().color(palette.warning));
                     }
                     if let Some(undo_res) = &state.last_undo {
-                        ui.add_space(4.0);
                         ui.label(
-                            RichText::new(format!(
-                                "Undone: restored {} project(s) and cleaned up {} empty folder(s).",
-                                undo_res.restored, undo_res.pruned_dirs
-                            ))
-                            .color(palette.accent),
+                            RichText::new(format!("Restored {} projects.", undo_res.restored))
+                                .color(palette.accent),
                         );
                     }
-                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if !undone && ui.button("Undo All Moves").clicked() {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if !undone
+                            && theme::draw_glass_capsule_button(
+                                ui,
+                                Some(SfSymbol::ArrowUturnBackward),
+                                "Undo",
+                                28.0,
+                                false,
+                                false,
+                                palette,
+                            )
+                            .clicked()
+                        {
                             match undo_batch(&applied.journal_path) {
                                 Ok(res) => {
                                     state.last_undo = Some(res);
@@ -1056,10 +1364,30 @@ fn step_apply(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                                 }
                             }
                         }
-                        if ui.button("Open Root Folder").clicked() {
+                        if theme::draw_glass_capsule_button(
+                            ui,
+                            Some(SfSymbol::Folder),
+                            "Reveal Folder",
+                            28.0,
+                            false,
+                            false,
+                            palette,
+                        )
+                        .clicked()
+                        {
                             let _ = filesystem::open_folder(&analysis.root_dir);
                         }
-                        if ui.button("Analyze Again").clicked() {
+                        if theme::draw_glass_capsule_button(
+                            ui,
+                            Some(SfSymbol::ArrowCounterclockwise),
+                            "Re-analyze",
+                            28.0,
+                            false,
+                            false,
+                            palette,
+                        )
+                        .clicked()
+                        {
                             state.start_analysis(&cx.settings.flp_scanner, ui.ctx());
                         }
                     });
@@ -1067,15 +1395,17 @@ fn step_apply(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             return;
         }
 
+        section_title(ui, palette, "Apply changes");
+
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Action:").color(palette.muted));
+            ui.label(RichText::new("Action").color(palette.muted));
             let idx = usize::from(state.apply_mode == ApplyMode::Copy);
             if let Some(clicked) = theme::draw_segmented_glass_tabs(
                 ui,
                 Id::unique("flp_org_apply_mode"),
-                &["Move files", "Copy files"],
+                &["Move", "Copy"],
                 idx,
-                220.0,
+                160.0,
                 28.0,
                 palette,
             ) {
@@ -1083,34 +1413,41 @@ fn step_apply(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             }
         });
 
-        checkbox(
+        theme::draw_pill_toggle(
             ui,
+            Id::unique("flp_org_backup_zip"),
+            "Back up .flp files to ZIP first",
             &mut state.backup_before_move,
-            "Back up affected .flp files to a ZIP archive before organizing",
+            palette,
         );
 
-        Frame::new()
-            .fill(palette.rail)
-            .stroke(Stroke::new(1.0, palette.line))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("Safety Guarantees").font(theme::strong(13.0)));
-                ui.label(RichText::new("• .flp project bytes are never modified.").small().color(palette.muted));
-                ui.label(RichText::new("• Existing files at destination paths are never overwritten.").small().color(palette.muted));
-                ui.label(RichText::new("• FL 21+ project folders stay bundled with their Audio/Recorded folders.").small().color(palette.muted));
-                ui.label(RichText::new("• A persistent Undo Journal is written so you can revert with 1 click anytime.").small().color(palette.muted));
-            });
+        ui.label(
+            RichText::new(
+                "Existing files are never overwritten. Moves can be undone from History.",
+            )
+            .small()
+            .color(palette.muted),
+        );
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if ui.button("← Back to Preview").clicked() {
+            if theme::draw_glass_capsule_button(
+                ui,
+                Some(SfSymbol::ArrowLeft),
+                "Preview",
+                28.0,
+                false,
+                false,
+                palette,
+            )
+            .clicked()
+            {
                 state.step = Step::Preview;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let verb = if state.apply_mode == ApplyMode::Move { "Move" } else { "Copy" };
-                let label = format!("{verb} {ready_count} Project(s)");
+                let noun = if ready_count == 1 { "Project" } else { "Projects" };
+                let label = format!("{verb} {ready_count} {noun}");
                 if ui
                     .add_enabled_ui(ready_count > 0, |ui| primary_button(ui, palette, &label))
                     .inner
@@ -1149,9 +1486,19 @@ fn step_apply(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
 fn history_view(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     let palette = cx.palette;
     ui.horizontal(|ui| {
-        section_title(ui, palette, "Organize Move History & 1-Click Undo");
+        section_title(ui, palette, "History");
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("Back to Organizer").clicked() {
+            if theme::draw_glass_capsule_button(
+                ui,
+                Some(SfSymbol::ArrowLeft),
+                "Back",
+                26.0,
+                false,
+                false,
+                palette,
+            )
+            .clicked()
+            {
                 state.show_history = false;
             }
         });
@@ -1159,10 +1506,7 @@ fn history_view(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
 
     if state.history_cache.is_empty() {
         ui.add_space(16.0);
-        ui.label(
-            RichText::new("No organize batches have been run yet. Every applied run is saved here for 1-click Undo.")
-                .color(palette.muted),
-        );
+        ui.label(RichText::new("No moves yet.").color(palette.muted));
         return;
     }
 
@@ -1172,7 +1516,7 @@ fn history_view(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
         for (path, journal) in &state.history_cache {
             Frame::new()
                 .fill(palette.rail)
-                .stroke(Stroke::new(1.0, palette.line))
+                .stroke(Stroke::new(0.85, palette.surface_border))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
@@ -1183,24 +1527,40 @@ fn history_view(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                                 if journal.mode == ApplyMode::Move { "Moved" } else { "Copied" };
                             ui.label(
                                 RichText::new(format!(
-                                    "{verb} {} project(s) in {}",
+                                    "{verb} {} projects · {}",
                                     journal.entries.len(),
-                                    journal.root_dir.display()
+                                    journal
+                                        .root_dir
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("Folder")
                                 ))
                                 .font(theme::strong(13.0)),
                             );
                             if let Some(zip) = &journal.backup_zip {
                                 ui.label(
-                                    RichText::new(format!("Backup ZIP: {}", zip.display()))
-                                        .small()
-                                        .color(palette.muted),
+                                    RichText::new(
+                                        zip.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                                    )
+                                    .small()
+                                    .color(palette.muted),
                                 );
                             }
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if journal.undone {
                                 ui.label(RichText::new("Undone").small().color(palette.muted));
-                            } else if ui.button("Undo Batch").clicked() {
+                            } else if theme::draw_glass_capsule_button(
+                                ui,
+                                Some(SfSymbol::ArrowUturnBackward),
+                                "Undo",
+                                26.0,
+                                false,
+                                false,
+                                palette,
+                            )
+                            .clicked()
+                            {
                                 undo_target = Some(path.clone());
                             }
                         });
@@ -1212,10 +1572,7 @@ fn history_view(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     if let Some(journal_path) = undo_target {
         match undo_batch(&journal_path) {
             Ok(res) => {
-                cx.actions.push(Action::Report(format!(
-                    "Undo complete: restored {} project(s) and pruned {} empty folder(s).",
-                    res.restored, res.pruned_dirs
-                )));
+                cx.actions.push(Action::Report(format!("Restored {} projects.", res.restored)));
                 state.refresh_history(&cx.paths.history_dir);
             }
             Err(err) => {

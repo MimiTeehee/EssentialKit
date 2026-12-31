@@ -1,8 +1,5 @@
-//! FLP Preview page: audition FL Studio `.flp` projects in seconds without opening FL Studio.
-//!
-//! Plays back full MIDI patterns & playlist arrangements using the built-in pure-Rust
-//! 4-timbre synth (`Keys` / `Pluck` / `Bass` / `Bell`) sample-locked with real resolved
-//! `.wav`/`.mp3`/`.flac` drums & audio clips, plus automatic sibling audio bounce toggling.
+//! FLP Preview page: instant FL Studio `.flp` auditioning with OpenSound-style
+//! macOS 26 Tahoe Liquid Glass UI, pure-Rust 4-timbre synth + resolved WAV playback.
 
 use std::{
     collections::BTreeMap,
@@ -15,25 +12,23 @@ use std::{
 };
 
 use eframe::egui::{
-    Align, Align2, Button, Color32, ComboBox, Context, CornerRadius, CursorIcon, FontId, Frame, Id,
-    Key, Label, Layout, Margin, Panel, Rect, RichText, ScrollArea, Sense, Slider, Stroke,
-    StrokeKind, TextEdit, Ui, pos2, vec2,
+    Align, Align2, Color32, ComboBox, Context, CornerRadius, CursorIcon, FontId, Frame, Id, Key,
+    Label, Layout, Margin, Panel, Rect, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, Ui,
+    Vec2, WidgetInfo, pos2, vec2,
 };
 
 use super::{
     Action, PageContext, glass, player,
-    sf_svg::{SfSymbol, paint_sf},
+    sf_svg::{SfSymbol, paint_sf, paint_sf_rotated},
     theme,
-    widgets::{empty_state, page_header, primary_button},
+    widgets::{checkbox, choice, empty_state, page_header, primary_button},
 };
 use crate::{
     config::FlpScannerSettings,
     core::{
         audio_engine::Status,
         flp_parser::{PlaylistClipKind, find_flp_files},
-        flp_synth::{
-            ChannelSourceKind, FlpLoadJob, PreparedFlp, PreviewMode, StemMacro, find_sibling_bounce,
-        },
+        flp_synth::{ChannelSourceKind, FlpLoadJob, PreparedFlp, PreviewMode, StemMacro},
         module::Module,
     },
     utils::filesystem,
@@ -48,7 +43,6 @@ struct FlpEntry {
     name: String,
     folder_hint: String,
     modified_secs: u64,
-    has_bounce: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,13 +50,6 @@ enum AudioSourceTab {
     #[default]
     MidiSynth,
     AudioBounce,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum ListFilter {
-    #[default]
-    All,
-    HasBounce,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -84,12 +71,12 @@ pub struct State {
     load_error: Option<String>,
     pending_autoplay: bool,
     search: String,
-    list_filter: ListFilter,
     autoplay_on_select: bool,
     smart_start_drop: bool,
     source_tab: AudioSourceTab,
     show_unused_channels: bool,
     narrow_tab: NarrowTab,
+    muted: bool,
 }
 
 impl Default for State {
@@ -106,19 +93,17 @@ impl Default for State {
             load_error: None,
             pending_autoplay: false,
             search: String::new(),
-            list_filter: ListFilter::All,
             autoplay_on_select: true,
             smart_start_drop: false,
             source_tab: AudioSourceTab::MidiSynth,
             show_unused_channels: false,
             narrow_tab: NarrowTab::List,
+            muted: false,
         }
     }
 }
 
 impl State {
-    /// Open and immediately audition a specific `.flp` file (e.g. from drag-and-drop,
-    /// file picker, or FLP Organizer's inline preview button).
     pub fn open_file(
         &mut self,
         path: PathBuf,
@@ -130,7 +115,7 @@ impl State {
             self.pinned_files.insert(0, path.clone());
         }
         if !self.entries.iter().any(|e| e.path == path) {
-            self.entries.insert(0, build_entry(&path));
+            self.entries.insert(0, build_entry(&path, &cfg.flp_dirs));
         }
         self.narrow_tab = NarrowTab::Deck;
         self.select_and_load(path, cfg, ctx, autoplay);
@@ -159,7 +144,7 @@ impl State {
                     found.push(p);
                 }
             }
-            let mut entries: Vec<FlpEntry> = found.iter().map(|p| build_entry(p)).collect();
+            let mut entries: Vec<FlpEntry> = found.iter().map(|p| build_entry(p, &dirs)).collect();
             entries.sort_by(|a, b| {
                 b.modified_secs.cmp(&a.modified_secs).then_with(|| a.name.cmp(&b.name))
             });
@@ -190,7 +175,6 @@ impl State {
         }
     }
 
-    /// Poll background directory scan and `.flp` project load jobs.
     pub fn poll(&mut self, audio: &mut player::Audio) {
         if let Some(rx) = &self.dir_scan_rx
             && let Ok(entries) = rx.try_recv()
@@ -236,24 +220,46 @@ impl State {
     }
 }
 
-fn build_entry(path: &Path) -> FlpEntry {
+/// Builds a concise, meaningful folder subtitle (e.g. `2025 · Recordings` instead of repeating `FLPS`).
+fn compact_folder_hint(path: &Path, roots: &[PathBuf]) -> String {
+    let Some(parent) = path.parent() else {
+        return String::new();
+    };
+    let rel = roots.iter().find_map(|r| parent.strip_prefix(r).ok()).unwrap_or(parent);
+    let mut parts: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(os) => os.to_str().map(str::to_owned),
+            _ => None,
+        })
+        .collect();
+    // Drop redundant trailing "flps"/"flp" folders when there is richer context above them.
+    while parts.len() > 1
+        && parts
+            .last()
+            .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "flps" | "flp" | "projects"))
+    {
+        parts.pop();
+    }
+    let start = parts.len().saturating_sub(2);
+    parts[start..].join(" · ")
+}
+
+fn build_entry(path: &Path, roots: &[PathBuf]) -> FlpEntry {
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Untitled").to_owned();
-    let folder_hint =
-        path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or("").to_owned();
+    let folder_hint = compact_folder_hint(path, roots);
     let modified_secs = std::fs::metadata(path)
         .ok()
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs());
-    let has_bounce = find_sibling_bounce(path).is_some();
-    FlpEntry { path: path.to_path_buf(), name, folder_hint, modified_secs, has_bounce }
+    FlpEntry { path: path.to_path_buf(), name, folder_hint, modified_secs }
 }
 
 pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     page_header(ui, cx.palette, Module::FlpPreview);
     let palette = cx.palette;
 
-    // Auto-refresh list whenever watched FLP folders change.
     if state.dir_scan_rx.is_none()
         && (state.scanned_dirs != cx.settings.flp_scanner.flp_dirs
             || state.scanned_backups != cx.settings.flp_scanner.include_backups)
@@ -261,20 +267,28 @@ pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
         state.refresh_list(&cx.settings.flp_scanner, ui.ctx());
     }
 
-    // Show clean empty state when no folders or files are loaded yet.
     if state.entries.is_empty() && state.selected_path.is_none() && state.dir_scan_rx.is_none() {
         glass::main_sheet(ui, palette, Margin::ZERO, |ui| {
             empty_state(
                 ui,
                 palette,
-                "Instant FLP Audition — no 2-minute FL Studio load",
-                "Open any .flp file, drop one onto the window, or add your FL Studio project \
-                 folders to browse and hear melodies + real drums immediately.",
+                "No FL Studio projects",
+                "Open a .flp file, drop one here, or add a projects folder.",
                 |ui| {
-                    if primary_button(ui, palette, "Open .flp file…").clicked() {
+                    if primary_button(ui, palette, "Open .flp…").clicked() {
                         cx.actions.push(Action::ChooseFlpFile);
                     }
-                    if ui.button("Add FLP folders…").clicked() {
+                    if theme::draw_glass_capsule_button(
+                        ui,
+                        Some(SfSymbol::Folder),
+                        "Add Folder…",
+                        28.0,
+                        false,
+                        false,
+                        palette,
+                    )
+                    .clicked()
+                    {
                         cx.actions.push(Action::ChooseFlpFolders);
                     }
                 },
@@ -285,7 +299,6 @@ pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
 
     let visible_indices = filtered_indices(state);
 
-    // Keyboard shortcuts: Up/Down step through projects, Space toggles play/pause.
     if !ui.ctx().text_edit_focused() && ui.ctx().memory(|m| m.top_modal_layer().is_none()) {
         if ui.input(|i| i.key_pressed(Key::Space)) {
             toggle_active_playback(state, cx.audio);
@@ -306,7 +319,7 @@ pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             .inner_margin(glass::SHEET);
         Panel::left("flp_preview_list")
             .default_size(270.0)
-            .size_range(220.0..=360.0)
+            .size_range(225.0..=360.0)
             .show_separator_line(false)
             .frame(list_frame)
             .show(ui, |ui| {
@@ -323,7 +336,7 @@ pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             if let Some(clicked) = theme::draw_segmented_glass_tabs(
                 ui,
                 Id::unique("flp_preview_narrow_tabs"),
-                &["Projects", "Deck"],
+                &["Projects", "Player"],
                 active,
                 210.0,
                 28.0,
@@ -347,17 +360,10 @@ fn filtered_indices(state: &State) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter(|(_, e)| {
-            if state.list_filter == ListFilter::HasBounce && !e.has_bounce {
-                return false;
+            if q.is_empty() {
+                return true;
             }
-            if !q.is_empty() {
-                let hit_name = e.name.to_lowercase().contains(&q);
-                let hit_folder = e.folder_hint.to_lowercase().contains(&q);
-                if !hit_name && !hit_folder {
-                    return false;
-                }
-            }
-            true
+            e.name.to_lowercase().contains(&q) || e.folder_hint.to_lowercase().contains(&q)
         })
         .map(|(i, _)| i)
         .collect()
@@ -417,47 +423,84 @@ fn project_list_pane(state: &mut State, visible: &[usize], ui: &mut Ui, cx: &mut
     let palette = cx.palette;
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(format!("PROJECTS ({})", visible.len()))
+            RichText::new(format!("PROJECTS · {}", visible.len()))
                 .font(theme::strong(11.0))
                 .color(palette.muted),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.small_button("↻").on_hover_text("Refresh FLP folders").clicked() {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if theme::draw_glass_icon_circle(
+                ui,
+                SfSymbol::ArrowCounterclockwise,
+                "Refresh projects",
+                24.0,
+                false,
+                false,
+                palette,
+            )
+            .on_hover_text("Refresh")
+            .clicked()
+            {
                 state.refresh_list(&cx.settings.flp_scanner, ui.ctx());
             }
-            if ui.small_button("Open…").on_hover_text("Open a single .flp file").clicked() {
+            if theme::draw_glass_icon_circle(
+                ui,
+                SfSymbol::Document,
+                "Open .flp file",
+                24.0,
+                false,
+                false,
+                palette,
+            )
+            .on_hover_text("Open .flp file…")
+            .clicked()
+            {
                 cx.actions.push(Action::ChooseFlpFile);
             }
-            if ui.small_button("+ Folder").on_hover_text("Add FLP project folder").clicked() {
+            if theme::draw_glass_icon_circle(
+                ui,
+                SfSymbol::Plus,
+                "Add FLP folder",
+                24.0,
+                false,
+                false,
+                palette,
+            )
+            .on_hover_text("Add projects folder…")
+            .clicked()
+            {
                 cx.actions.push(Action::ChooseFlpFolders);
             }
         });
     });
 
     ui.add_space(6.0);
-    ui.add(
-        TextEdit::singleline(&mut state.search)
-            .hint_text("Search beats…")
-            .desired_width(ui.available_width()),
+    theme::draw_search_pill(
+        ui,
+        Id::unique("flp_preview_search"),
+        &mut state.search,
+        "Search projects",
+        ui.available_width(),
+        palette,
+    );
+
+    ui.add_space(6.0);
+    theme::draw_pill_toggle(
+        ui,
+        Id::unique("flp_preview_autoplay"),
+        "Auto-play on select",
+        &mut state.autoplay_on_select,
+        palette,
     );
 
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.selectable_value(&mut state.list_filter, ListFilter::All, "All");
-        ui.selectable_value(&mut state.list_filter, ListFilter::HasBounce, "Has Bounce");
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.checkbox(&mut state.autoplay_on_select, "Auto")
-                .on_hover_text("Auto-play as soon as you click or arrow-step to a beat");
-        });
-    });
-
     ui.separator();
 
     if state.dir_scan_rx.is_some() {
-        ui.label(RichText::new("Scanning FLP folders…").small().color(palette.muted));
+        ui.label(RichText::new("Scanning…").small().color(palette.muted));
     }
 
-    let row_height = 42.0;
+    let row_height = 48.0;
     let mut clicked_path: Option<PathBuf> = None;
 
     ScrollArea::vertical().id_salt("flp_preview_rows").auto_shrink(false).show_rows(
@@ -465,58 +508,85 @@ fn project_list_pane(state: &mut State, visible: &[usize], ui: &mut Ui, cx: &mut
         row_height,
         visible.len(),
         |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             for pos in range {
                 let entry = &state.entries[visible[pos]];
                 let selected = state.selected_path.as_ref() == Some(&entry.path);
-                let (rect, resp) =
+                let (outer_rect, resp) =
                     ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::click());
-                glass::row(ui.painter(), palette, rect, &resp, selected);
-                if selected {
-                    glass::marker(ui.painter(), palette, rect);
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
+
+                let pill_rect = outer_rect.shrink2(vec2(1.0, 2.0));
+                if selected {
+                    let sel_fill = if palette.dark {
+                        Color32::from_rgba_unmultiplied(
+                            palette.accent.r(),
+                            palette.accent.g(),
+                            palette.accent.b(),
+                            56,
+                        )
+                    } else {
+                        Color32::from_rgba_unmultiplied(
+                            palette.accent.r(),
+                            palette.accent.g(),
+                            palette.accent.b(),
+                            30,
+                        )
+                    };
+                    let sel_rim = Color32::from_rgba_unmultiplied(
+                        palette.accent.r(),
+                        palette.accent.g(),
+                        palette.accent.b(),
+                        if palette.dark { 110 } else { 85 },
+                    );
+                    theme::paint_squircle_filled(ui.painter(), pill_rect, 9.0, sel_fill);
+                    theme::paint_squircle_stroke(
+                        ui.painter(),
+                        pill_rect,
+                        9.0,
+                        Stroke::new(0.8, sel_rim),
+                    );
+                } else if resp.hovered() {
+                    theme::paint_squircle_filled(ui.painter(), pill_rect, 9.0, palette.hover);
+                }
+
                 if resp.clicked() {
                     clicked_path = Some(entry.path.clone());
                 }
 
-                ui.scope_builder(
-                    eframe::egui::UiBuilder::new().max_rect(rect.shrink2(vec2(10.0, 4.0))),
-                    |ui| {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(&entry.name)
-                                            .font(if selected {
-                                                theme::strong(12.5)
-                                            } else {
-                                                FontId::proportional(12.5)
-                                            })
-                                            .color(palette.text),
-                                    )
-                                    .truncate(),
-                                );
-                                if entry.has_bounce {
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new("WAV/MP3").small().color(palette.live),
-                                        );
-                                    });
-                                }
-                            });
-                            if !entry.folder_hint.is_empty() {
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(&entry.folder_hint)
-                                            .small()
-                                            .color(palette.muted),
-                                    )
-                                    .truncate(),
-                                );
-                            }
-                        });
-                    },
-                );
+                let inner = pill_rect.shrink2(vec2(11.0, 5.0));
+                let p = ui.painter().with_clip_rect(inner.intersect(ui.clip_rect()));
+                let title_font =
+                    if selected { theme::strong(13.0) } else { FontId::proportional(13.0) };
+                let title_col =
+                    if selected && !palette.dark { palette.accent } else { palette.text };
+
+                if entry.folder_hint.is_empty() {
+                    p.text(
+                        pos2(inner.left(), inner.center().y),
+                        Align2::LEFT_CENTER,
+                        &entry.name,
+                        title_font,
+                        title_col,
+                    );
+                } else {
+                    p.text(
+                        pos2(inner.left(), inner.top() + 9.0),
+                        Align2::LEFT_CENTER,
+                        &entry.name,
+                        title_font,
+                        title_col,
+                    );
+                    p.text(
+                        pos2(inner.left(), inner.bottom() - 7.5),
+                        Align2::LEFT_CENTER,
+                        &entry.folder_hint,
+                        FontId::proportional(11.0),
+                        palette.muted,
+                    );
+                }
             }
         },
     );
@@ -532,19 +602,23 @@ fn audition_deck(state: &mut State, visible: &[usize], ui: &mut Ui, cx: &mut Pag
 
     if let Some(job) = &state.load_job {
         let name = job.path.file_stem().and_then(|s| s.to_str()).unwrap_or("project");
-        empty_state(
-            ui,
-            palette,
-            &format!("Loading “{name}”…"),
-            "Parsing MIDI patterns, playlist arrangement, and resolving drums…",
-            |_| {},
-        );
+        empty_state(ui, palette, &format!("Loading “{name}”…"), "", |_| {});
         return;
     }
 
     if let Some(err) = &state.load_error {
-        empty_state(ui, palette, "Could not preview this .flp", err, |ui| {
-            if ui.button("Open another .flp…").clicked() {
+        empty_state(ui, palette, "Could not open project", err, |ui| {
+            if theme::draw_glass_capsule_button(
+                ui,
+                Some(SfSymbol::Folder),
+                "Open .flp…",
+                28.0,
+                false,
+                false,
+                palette,
+            )
+            .clicked()
+            {
                 cx.actions.push(Action::ChooseFlpFile);
             }
         });
@@ -555,11 +629,10 @@ fn audition_deck(state: &mut State, visible: &[usize], ui: &mut Ui, cx: &mut Pag
         empty_state(
             ui,
             palette,
-            "Select a beat to audition",
-            "Click any project on the left (or use ↑ / ↓ arrows) to hear its MIDI melody \
-             and resolved drums in under 50ms.",
+            "Select a project",
+            "Choose a beat on the left or press ↑ / ↓.",
             |ui| {
-                if primary_button(ui, palette, "Open .flp file…").clicked() {
+                if primary_button(ui, palette, "Open .flp…").clicked() {
                     cx.actions.push(Action::ChooseFlpFile);
                 }
             },
@@ -567,38 +640,25 @@ fn audition_deck(state: &mut State, visible: &[usize], ui: &mut Ui, cx: &mut Pag
         return;
     };
 
-    // 1. Beat identity header + action buttons
     beat_header(&prepared, ui, cx);
     ui.add_space(6.0);
 
-    // 2. Mode & Source selector bar
     mode_bar(state, &prepared, ui, cx);
     ui.add_space(8.0);
 
-    // 3. Arrangement / Piano-Roll / Bounce Waveform Hero
     if state.source_tab == AudioSourceTab::AudioBounce
         && let Some(bounce) = &prepared.sibling_bounce
     {
-        ui.label(
-            RichText::new(format!(
-                "Playing rendered bounce: {}",
-                bounce.file_name().and_then(|n| n.to_str()).unwrap_or("")
-            ))
-            .small()
-            .color(palette.live),
-        );
-        ui.add_space(4.0);
-        player::waveform_path(ui, palette, cx.audio, bounce, BOUNCE_PREVIEW_ID, 128.0);
+        player::waveform_path(ui, palette, cx.audio, bounce, BOUNCE_PREVIEW_ID, 132.0);
     } else {
         arrangement_canvas(&prepared, ui, cx);
     }
     ui.add_space(10.0);
 
-    // 4. Tier 3 Floating Tahoe Liquid Glass Transport Capsule
-    transport_capsule(state, &prepared, visible, ui, cx);
+    // OpenSound 1:1 macOS 26 Tahoe Playbar
+    opensound_playbar(state, &prepared, visible, ui, cx);
     ui.add_space(10.0);
 
-    // 5. Channel Strip Mixer (Stem Macros + per-channel Mute/Solo/Timbre/Sample grab)
     channel_mixer(state, &prepared, ui, cx);
 }
 
@@ -613,7 +673,7 @@ fn beat_header(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<'_>) {
         ui.label(
             RichText::new(prepared.project.name()).font(theme::strong(18.0)).color(palette.text),
         );
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         badge_pill(ui, palette, &format!("{bpm:.0} BPM"), palette.accent);
         if let Some(key) = &prepared.inferred_key {
@@ -650,19 +710,47 @@ fn beat_header(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<'_>) {
 
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        if primary_button(ui, palette, "Open in FL Studio").clicked()
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if theme::draw_glass_capsule_button(
+            ui,
+            Some(SfSymbol::ArrowUpRightSquare),
+            "Open in FL Studio",
+            28.0,
+            false,
+            true,
+            palette,
+        )
+        .clicked()
             && let Err(err) = filesystem::open_default(&prepared.project.path)
         {
             cx.actions.push(Action::Report(format!("Could not open .flp: {err}")));
         }
-        if ui.button("Reveal in Explorer").clicked()
+        if theme::draw_glass_capsule_button(
+            ui,
+            Some(SfSymbol::Folder),
+            "Reveal",
+            28.0,
+            false,
+            false,
+            palette,
+        )
+        .clicked()
             && let Err(err) = filesystem::reveal(&prepared.project.path)
         {
             cx.actions.push(Action::Report(format!("Could not reveal .flp: {err}")));
         }
         let resolved_paths = prepared.resolved_sample_paths();
         if !resolved_paths.is_empty()
-            && ui.button(format!("+ Send {} sample(s) to Kit", resolved_paths.len())).clicked()
+            && theme::draw_glass_capsule_button(
+                ui,
+                Some(SfSymbol::Plus),
+                &format!("Add {} to Kit", resolved_paths.len()),
+                28.0,
+                false,
+                false,
+                palette,
+            )
+            .clicked()
         {
             cx.actions.push(Action::ImportFlpSamples(resolved_paths));
         }
@@ -670,13 +758,15 @@ fn beat_header(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<'_>) {
 }
 
 fn badge_pill(ui: &mut Ui, palette: theme::Palette, text: &str, color: Color32) {
+    let bg =
+        if palette.dark { Color32::from_white_alpha(14) } else { Color32::from_black_alpha(9) };
     Frame::new()
-        .fill(palette.rail)
-        .stroke(Stroke::new(1.0, palette.line))
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::symmetric(8, 3))
+        .fill(bg)
+        .stroke(Stroke::new(0.75, palette.surface_border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).small().color(color));
+            ui.label(RichText::new(text).font(FontId::proportional(11.5)).color(color));
         });
 }
 
@@ -686,13 +776,12 @@ fn mode_bar(state: &mut State, prepared: &PreparedFlp, ui: &mut Ui, cx: &mut Pag
     let is_pattern = matches!(cur_mode, PreviewMode::Pattern(_));
 
     ui.horizontal_wrapped(|ui| {
-        // Song vs Pattern segmented glass toggle
         if let Some(clicked) = theme::draw_segmented_glass_tabs(
             ui,
             Id::unique("flp_mode_tabs"),
             &["Song", "Pattern"],
             usize::from(is_pattern),
-            160.0,
+            156.0,
             28.0,
             palette,
         ) {
@@ -710,7 +799,7 @@ fn mode_bar(state: &mut State, prepared: &PreparedFlp, ui: &mut Ui, cx: &mut Pag
             }
         }
 
-        if let PreviewMode::Pattern(cur_pat) = cx.audio.flp_player.mode()
+        if let PreviewMode::Pattern(mut cur_pat) = cx.audio.flp_player.mode()
             && !prepared.project.patterns.is_empty()
         {
             let selected_label = prepared
@@ -722,31 +811,34 @@ fn mode_bar(state: &mut State, prepared: &PreparedFlp, ui: &mut Ui, cx: &mut Pag
                 .width(150.0)
                 .show_ui(ui, |ui| {
                     for pat in &prepared.project.patterns {
-                        let label = format!("{} ({} notes)", pat.display_name(), pat.notes.len());
-                        if ui.selectable_label(pat.id == cur_pat, label).clicked() {
+                        let label = format!("{} ({})", pat.display_name(), pat.notes.len());
+                        if choice(ui, &mut cur_pat, pat.id, &label) {
                             cx.audio.flp_player.set_mode(PreviewMode::Pattern(pat.id), 0);
                         }
                     }
                 });
         }
 
-        // Smart-Start Drop button
         if prepared.drop_tick > 0 && cur_mode == PreviewMode::Song {
             let drop_bar = prepared.bar_of_tick(prepared.drop_tick);
-            if ui
-                .button(format!("⚡ Drop (Bar {drop_bar})"))
-                .on_hover_text("Jump directly to the drop where drums & melody hit together")
-                .clicked()
+            if theme::draw_glass_capsule_button(
+                ui,
+                Some(SfSymbol::PlayFill),
+                &format!("Drop · Bar {drop_bar}"),
+                28.0,
+                false,
+                false,
+                palette,
+            )
+            .clicked()
             {
                 state.source_tab = AudioSourceTab::MidiSynth;
                 cx.audio.player.stop();
                 cx.audio.flp_player.play_from(prepared.drop_tick);
             }
-            ui.checkbox(&mut state.smart_start_drop, "Start at drop")
-                .on_hover_text("Auto-start new beats at their detected drop bar");
+            checkbox(ui, &mut state.smart_start_drop, "Start at drop");
         }
 
-        // Optional sibling Audio Bounce toggle
         if prepared.sibling_bounce.is_some() {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let active = usize::from(state.source_tab == AudioSourceTab::AudioBounce);
@@ -755,7 +847,7 @@ fn mode_bar(state: &mut State, prepared: &PreparedFlp, ui: &mut Ui, cx: &mut Pag
                     Id::unique("flp_source_tabs"),
                     &["MIDI Preview", "Audio Bounce"],
                     active,
-                    210.0,
+                    206.0,
                     28.0,
                     palette,
                 ) {
@@ -775,7 +867,6 @@ fn mode_bar(state: &mut State, prepared: &PreparedFlp, ui: &mut Ui, cx: &mut Pag
     });
 }
 
-/// Seekable visual arrangement timeline (Song mode) or Piano-Roll matrix (Pattern mode).
 fn arrangement_canvas(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<'_>) {
     let palette = cx.palette;
     let mode = cx.audio.flp_player.mode();
@@ -792,7 +883,7 @@ fn arrangement_canvas(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<
     painter.rect_stroke(
         rect,
         CornerRadius::same(10),
-        Stroke::new(1.0, palette.line),
+        Stroke::new(0.85, palette.surface_border),
         StrokeKind::Inside,
     );
 
@@ -805,7 +896,6 @@ fn arrangement_canvas(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<
         inner.left() + (t as f32 / total_ticks as f32).clamp(0.0, 1.0) * inner.width()
     };
 
-    // Bar gridlines and bar numbers
     let num_bars = total_ticks.div_ceil(bar_ticks).max(1);
     let label_step = if num_bars > 64 {
         8
@@ -816,7 +906,7 @@ fn arrangement_canvas(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<
     } else {
         1
     };
-    let grid_col = palette.line.gamma_multiply(0.55);
+    let grid_col = palette.line.gamma_multiply(0.5);
     for b in 0..=num_bars {
         let x = tick_to_x(b.saturating_mul(bar_ticks));
         painter.line_segment(
@@ -828,7 +918,7 @@ fn arrangement_canvas(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<
                 pos2(x + 3.0, rect.top() + 10.0),
                 Align2::LEFT_CENTER,
                 format!("{}", b + 1),
-                FontId::monospace(10.0),
+                FontId::proportional(10.5),
                 palette.muted,
             );
         }
@@ -840,7 +930,6 @@ fn arrangement_canvas(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<
 
     if draw_playlist {
         if let Some(arr) = prepared.project.primary_arrangement() {
-            // Compact visible tracks vertically to the tracks that actually hold clips.
             let mut lanes: BTreeMap<u32, usize> = BTreeMap::new();
             for c in &arr.clips {
                 let next = lanes.len();
@@ -867,7 +956,7 @@ fn arrangement_canvas(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<
                         .pattern(pat_id)
                         .and_then(|p| p.color)
                         .map(|[r, g, b]| Color32::from_rgb(r, g, b))
-                        .unwrap_or_else(|| indexed_accent(usize::from(pat_id), palette.accent)),
+                        .unwrap_or_else(|| indexed_accent(usize::from(pat_id))),
                     PlaylistClipKind::Channel(iid) => prepared
                         .channel_info(iid)
                         .and_then(|ch| ch.color)
@@ -877,7 +966,7 @@ fn arrangement_canvas(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<
                 let fill = if clip.muted {
                     base_color.gamma_multiply(0.22)
                 } else {
-                    base_color.gamma_multiply(0.75)
+                    base_color.gamma_multiply(0.78)
                 };
                 let clip_rect = Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
                 painter.rect_filled(clip_rect, CornerRadius::same(4), fill);
@@ -902,7 +991,6 @@ fn arrangement_canvas(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<
             }
         }
     } else {
-        // Piano-Roll note visualization
         let notes = match mode {
             PreviewMode::Pattern(id) => {
                 prepared.project.pattern(id).map(|p| p.notes.as_slice()).unwrap_or(&[])
@@ -919,7 +1007,7 @@ fn arrangement_canvas(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<
             painter.text(
                 inner.center(),
                 Align2::CENTER_CENTER,
-                "No MIDI notes in this pattern",
+                "No MIDI notes",
                 FontId::proportional(12.0),
                 palette.muted,
             );
@@ -940,32 +1028,28 @@ fn arrangement_canvas(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<
                     .channel_info(note.channel_iid)
                     .and_then(|ch| ch.color)
                     .map(|[r, g, b]| Color32::from_rgb(r, g, b))
-                    .unwrap_or_else(|| {
-                        indexed_accent(usize::from(note.channel_iid), palette.accent)
-                    });
+                    .unwrap_or_else(|| indexed_accent(usize::from(note.channel_iid)));
                 let nrect =
                     Rect::from_min_max(pos2(x0, cy - note_h * 0.5), pos2(x1, cy + note_h * 0.5));
-                painter.rect_filled(nrect, CornerRadius::same(2), color.gamma_multiply(0.85));
+                painter.rect_filled(nrect, CornerRadius::same(2), color.gamma_multiply(0.88));
             }
         }
     }
 
-    // Highlight Drop marker if inside Song view
     if mode == PreviewMode::Song && prepared.drop_tick > 0 && prepared.drop_tick < total_ticks {
         let dx = tick_to_x(prepared.drop_tick);
         painter.line_segment(
             [pos2(dx, inner.top()), pos2(dx, inner.bottom())],
-            Stroke::new(1.5, palette.warning.gamma_multiply(0.85)),
+            Stroke::new(1.5, palette.warning.gamma_multiply(0.8)),
         );
     }
 
-    // Live Playhead cursor
     let px = tick_to_x(playhead);
     painter.line_segment(
         [pos2(px, rect.top() + 2.0), pos2(px, rect.bottom() - 2.0)],
         Stroke::new(2.0, palette.accent),
     );
-    painter.circle_filled(pos2(px, rect.top() + 5.0), 4.0, palette.accent);
+    painter.circle_filled(pos2(px, rect.top() + 5.0), 3.5, palette.accent);
 
     if response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -980,8 +1064,12 @@ fn arrangement_canvas(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<
     }
 }
 
-/// Floating Tier 3 Liquid Glass transport bar (`glass::paint_pill` — never calls `glass::mark`).
-fn transport_capsule(
+/// OpenSound 1:1 macOS 26 Tahoe Playbar:
+/// - Grouped Liquid Glass transport capsule (`Prev | Play/Pause | Stop | Next`) with SF Symbols
+/// - Subtle Liquid Glass Loop capsule (`ArrowTrianglehead2Clockwise` + `Loop`)
+/// - Crisp SF Pro position readout (`Bar 12 · 0:21 / 0:30`)
+/// - Authentic macOS Tahoe thick white capsule volume pill (dynamic speaker + scroll ±5%)
+fn opensound_playbar(
     state: &mut State,
     prepared: &PreparedFlp,
     visible: &[usize],
@@ -998,91 +1086,224 @@ fn transport_capsule(
         cx.audio.flp_player.status() == Status::Playing
     };
 
-    let bg_slot = ui.painter().add(eframe::egui::Shape::Noop);
-    let shown = Frame::new().inner_margin(Margin::symmetric(14, 7)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            if player::button(ui, palette, player::Glyph::Previous, "Previous beat", "Up").clicked()
-            {
-                step_selection(state, visible, -1, &cx.settings.flp_scanner, ui.ctx());
-            }
-            let glyph = if playing { player::Glyph::Pause } else { player::Glyph::Play };
-            if player::button(ui, palette, glyph, if playing { "Pause" } else { "Play" }, "Space")
-                .clicked()
-            {
-                toggle_active_playback(state, cx.audio);
-            }
-            if player::button(ui, palette, player::Glyph::Stop, "Stop", "Esc").clicked() {
-                cx.audio.flp_player.stop();
-                cx.audio.player.stop();
-            }
-            if player::button(ui, palette, player::Glyph::Next, "Next beat", "Down").clicked() {
-                step_selection(state, visible, 1, &cx.settings.flp_scanner, ui.ctx());
-            }
+    let hov_chip =
+        if palette.dark { Color32::from_white_alpha(20) } else { Color32::from_black_alpha(14) };
 
-            let mut looping = cx.audio.flp_player.looping();
-            if ui
-                .selectable_label(looping, "Loop")
-                .on_hover_text("Loop playback at the end")
-                .clicked()
-            {
-                looping = !looping;
-                cx.audio.flp_player.set_looping(looping);
-            }
+    let mut step_delta = 0isize;
+    let mut toggle_play = false;
+    let mut stop_now = false;
 
-            ui.add_space(6.0);
-            let mode = cx.audio.flp_player.mode();
-            let tick = cx.audio.flp_player.playhead_tick();
-            let cur_bar = prepared.bar_of_tick(tick);
-            let tps = prepared.project.ticks_per_second().max(1.0);
-            let cur_secs = f64::from(tick) / tps;
-            let tot_secs = prepared.duration_seconds(mode);
-            ui.label(
-                RichText::new(format!(
-                    "Bar {cur_bar}  ·  {} / {}",
-                    fmt_mmss(cur_secs),
-                    fmt_mmss(tot_secs)
-                ))
-                .monospace()
-                .color(palette.text),
+    ui.horizontal(|ui| {
+        ui.set_height(32.0);
+        ui.spacing_mut().item_spacing.x = 8.0;
+
+        // 1. Grouped Apple Liquid Glass Transport Capsule (`[ Prev | Play/Pause | Stop | Next ]`)
+        let (tr_rect, _) = ui.allocate_exact_size(vec2(124.0, 32.0), Sense::hover());
+        theme::paint_grouped_glass_pill(ui.painter(), tr_rect, palette);
+
+        let mut g = ui.new_child(
+            eframe::egui::UiBuilder::new()
+                .max_rect(tr_rect.shrink2(vec2(5.0, 2.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        g.spacing_mut().item_spacing.x = 3.0;
+
+        // Previous
+        {
+            let (r, resp) = g.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Previous beat"));
+            if resp.hovered() {
+                g.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                g.painter().circle_filled(r.center(), 12.0, hov_chip);
+            }
+            theme::draw_sf(
+                g.painter(),
+                SfSymbol::BackwardEndFill,
+                r,
+                13.0,
+                if resp.hovered() { palette.text } else { palette.text.gamma_multiply(0.88) },
             );
+            if resp.on_hover_text("Previous (Up)").clicked() {
+                step_delta = -1;
+            }
+        }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let mut vol = cx.audio.volume();
-                ui.spacing_mut().slider_width = 80.0;
-                if ui.add(Slider::new(&mut vol, 0..=100).suffix("%")).changed() {
-                    cx.audio.set_volume(vol);
+        // Play / Pause (only primary accent circle when playing)
+        {
+            let (r, resp) = g.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+            let name = if playing { "Pause" } else { "Play" };
+            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+            if resp.hovered() {
+                g.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if playing {
+                let col = if resp.hovered() {
+                    Color32::from_rgb(
+                        palette.accent.r().saturating_add(18),
+                        palette.accent.g().saturating_add(18),
+                        palette.accent.b().saturating_add(12),
+                    )
+                } else {
+                    palette.accent
+                };
+                g.painter().circle_filled(r.center(), 12.5, col);
+            } else if resp.hovered() {
+                g.painter().circle_filled(r.center(), 12.5, hov_chip);
+            }
+            let sym = if playing { SfSymbol::PauseFill } else { SfSymbol::PlayFill };
+            theme::draw_sf(
+                g.painter(),
+                sym,
+                r,
+                13.0,
+                if playing {
+                    palette.on_accent
+                } else if resp.hovered() {
+                    palette.text
+                } else {
+                    palette.text.gamma_multiply(0.92)
+                },
+            );
+            if resp.on_hover_text("Play / Pause (Space)").clicked() {
+                toggle_play = true;
+            }
+        }
+
+        // Stop
+        {
+            let (r, resp) = g.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Stop"));
+            if resp.hovered() {
+                g.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                g.painter().circle_filled(r.center(), 12.0, hov_chip);
+            }
+            let sq = Rect::from_center_size(r.center(), Vec2::splat(8.5));
+            theme::paint_squircle_filled(
+                g.painter(),
+                sq,
+                2.2,
+                if resp.hovered() { palette.text } else { palette.text.gamma_multiply(0.86) },
+            );
+            if resp.on_hover_text("Stop").clicked() {
+                stop_now = true;
+            }
+        }
+
+        // Next
+        {
+            let (r, resp) = g.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Next beat"));
+            if resp.hovered() {
+                g.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                g.painter().circle_filled(r.center(), 12.0, hov_chip);
+            }
+            let ic_r = Rect::from_center_size(r.center(), Vec2::splat(13.0));
+            paint_sf_rotated(
+                g.painter(),
+                SfSymbol::BackwardEndFill,
+                ic_r,
+                if resp.hovered() { palette.text } else { palette.text.gamma_multiply(0.88) },
+                std::f32::consts::PI,
+            );
+            if resp.on_hover_text("Next (Down)").clicked() {
+                step_delta = 1;
+            }
+        }
+
+        // 2. Subtle Liquid Glass Loop Pill (translucent accent tint when on — never a loud solid box)
+        let looping = cx.audio.flp_player.looping();
+        if theme::draw_glass_capsule_button(
+            ui,
+            Some(SfSymbol::ArrowTrianglehead2Clockwise),
+            "Loop",
+            30.0,
+            looping,
+            false,
+            palette,
+        )
+        .on_hover_text("Loop playback")
+        .clicked()
+        {
+            cx.audio.flp_player.set_looping(!looping);
+        }
+
+        // 3. Clean SF Pro position readout
+        let mode = cx.audio.flp_player.mode();
+        let tick = cx.audio.flp_player.playhead_tick();
+        let cur_bar = prepared.bar_of_tick(tick);
+        let tps = prepared.project.ticks_per_second().max(1.0);
+        let cur_secs = f64::from(tick) / tps;
+        let tot_secs = prepared.duration_seconds(mode);
+        ui.label(
+            RichText::new(format!(
+                "Bar {cur_bar}  ·  {} / {}",
+                fmt_mmss(cur_secs),
+                fmt_mmss(tot_secs)
+            ))
+            .font(FontId::proportional(12.5))
+            .color(palette.muted),
+        );
+
+        // 4. Right: OpenSound's Authentic macOS Tahoe Thick White Capsule Volume Pill
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let mut vol = cx.audio.volume();
+            let show_pct = ui.available_width() >= 156.0;
+            let vol_w = if show_pct { 150.0 } else { 104.0 };
+            let vr = theme::draw_tahoe_volume_pill(
+                ui,
+                Id::unique("flp_preview_vol_pill"),
+                &mut vol,
+                &mut state.muted,
+                vol_w,
+                show_pct,
+                palette,
+            );
+            if vr.volume_changed || vr.mute_toggled {
+                let eff = if state.muted { 0 } else { vol };
+                cx.audio.set_volume(eff);
+                if !state.muted {
                     cx.settings.audio.volume = vol;
                 }
-                ui.label(RichText::new("Vol").small().color(palette.muted));
-            });
+            }
         });
     });
-    let capsule_rect = shown.response.rect;
-    let r = (capsule_rect.height() * 0.5).min(18.0);
-    ui.painter().set(bg_slot, glass::overlay_shape(capsule_rect, palette, r));
+
+    if step_delta != 0 {
+        step_selection(state, visible, step_delta, &cx.settings.flp_scanner, ui.ctx());
+    }
+    if toggle_play {
+        toggle_active_playback(state, cx.audio);
+    }
+    if stop_now {
+        cx.audio.flp_player.stop();
+        cx.audio.player.stop();
+    }
 }
 
 fn channel_mixer(state: &mut State, prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<'_>) {
     let palette = cx.palette;
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         ui.label(RichText::new("CHANNELS").font(theme::strong(11.0)).color(palette.muted));
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         for (label, m) in [
             ("All", StemMacro::All),
             ("Drums Only", StemMacro::DrumsOnly),
             ("Melody Only", StemMacro::MelodyOnly),
             ("Mute Vocals", StemMacro::MuteVocals),
         ] {
-            if ui.small_button(label).clicked() {
+            if theme::draw_glass_capsule_button(ui, None, label, 24.0, false, false, palette)
+                .clicked()
+            {
                 cx.audio.flp_player.apply_stem_macro(m);
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.checkbox(&mut state.show_unused_channels, "Show unused");
+            checkbox(ui, &mut state.show_unused_channels, "Show unused");
         });
     });
 
+    ui.add_space(2.0);
     ui.separator();
 
     let visible_channels: Vec<usize> = prepared
@@ -1102,13 +1323,12 @@ fn channel_mixer(state: &mut State, prepared: &PreparedFlp, ui: &mut Ui, cx: &mu
         .collect();
 
     if visible_channels.is_empty() {
-        ui.label(
-            RichText::new("No active instrument or sample channels found.").color(palette.muted),
-        );
+        ui.label(RichText::new("No active channels.").color(palette.muted));
         return;
     }
 
     ScrollArea::vertical().id_salt("flp_preview_channels").auto_shrink(false).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
         for &idx in &visible_channels {
             let ch = &prepared.channels[idx];
             let muted = cx.audio.flp_player.is_channel_muted(ch.iid);
@@ -1116,42 +1336,34 @@ fn channel_mixer(state: &mut State, prepared: &PreparedFlp, ui: &mut Ui, cx: &mu
             let triggered = cx.audio.flp_player.channel_triggered_recently(ch.iid);
 
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 // Live trigger LED
-                let (led_rect, _) = ui.allocate_exact_size(vec2(10.0, 20.0), Sense::hover());
+                let (led_rect, _) = ui.allocate_exact_size(vec2(10.0, 22.0), Sense::hover());
                 let led_col = if triggered && !muted { palette.accent } else { palette.line };
-                ui.painter().circle_filled(led_rect.center(), 4.0, led_col);
+                ui.painter().circle_filled(led_rect.center(), 3.8, led_col);
 
-                // Mute / Solo pills
-                let m_btn = Button::new(RichText::new("M").small().color(if muted {
-                    palette.on_accent
-                } else {
-                    palette.muted
-                }))
-                .fill(if muted { palette.error } else { palette.rail });
-                if ui.add_sized(vec2(24.0, 22.0), m_btn).on_hover_text("Mute channel").clicked() {
+                // Clean circular Mute / Solo pills
+                if draw_ms_pill(ui, "M", muted, palette.error, palette)
+                    .on_hover_text("Mute")
+                    .clicked()
+                {
                     cx.audio.flp_player.toggle_mute(ch.iid);
                 }
-
-                let s_btn = Button::new(RichText::new("S").small().color(if soloed {
-                    palette.on_accent
-                } else {
-                    palette.muted
-                }))
-                .fill(if soloed { palette.accent } else { palette.rail });
-                if ui.add_sized(vec2(24.0, 22.0), s_btn).on_hover_text("Solo channel").clicked() {
+                if draw_ms_pill(ui, "S", soloed, palette.accent, palette)
+                    .on_hover_text("Solo")
+                    .clicked()
+                {
                     cx.audio.flp_player.toggle_solo(ch.iid);
                 }
 
-                // Channel color swatch
                 if let Some([r, g, b]) = ch.color {
-                    let (sw, _) = ui.allocate_exact_size(vec2(6.0, 16.0), Sense::hover());
+                    let (sw, _) = ui.allocate_exact_size(vec2(5.0, 15.0), Sense::hover());
                     ui.painter().rect_filled(sw, CornerRadius::same(2), Color32::from_rgb(r, g, b));
                 }
 
-                // Name + plugin subtitle
                 let name_w = (ui.available_width() - 185.0).clamp(90.0, 280.0);
                 ui.add_sized(
-                    vec2(name_w, 20.0),
+                    vec2(name_w, 22.0),
                     Label::new(RichText::new(&ch.display_name).color(if muted {
                         palette.muted
                     } else {
@@ -1161,46 +1373,70 @@ fn channel_mixer(state: &mut State, prepared: &PreparedFlp, ui: &mut Ui, cx: &mu
                 );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    // Quick "+ Kit" grab on resolved samples / audio clips
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     match &ch.source {
                         ChannelSourceKind::Sample(path) | ChannelSourceKind::AudioClip(path) => {
-                            if ui
-                                .small_button("+ Kit")
-                                .on_hover_text("Import this sample into your open kit")
-                                .clicked()
+                            if theme::draw_glass_capsule_button(
+                                ui,
+                                Some(SfSymbol::Plus),
+                                "Kit",
+                                22.0,
+                                false,
+                                false,
+                                palette,
+                            )
+                            .on_hover_text("Add sample to open kit")
+                            .clicked()
                             {
                                 cx.actions.push(Action::ImportFlpSamples(vec![path.clone()]));
                             }
                             let sample_id = CHANNEL_AUDITION_BASE_ID - i64::from(ch.iid);
                             let (btn_r, resp) =
-                                ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+                                ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                ui.painter().circle_filled(btn_r.center(), 10.0, palette.hover);
+                            }
                             paint_sf(
                                 ui.painter(),
                                 SfSymbol::PlayFill,
-                                btn_r.shrink(3.0),
+                                btn_r.shrink(4.0),
                                 palette.accent,
                             );
-                            if resp.on_hover_text("Audition raw sample").clicked() {
+                            if resp.on_hover_text("Audition sample").clicked() {
                                 cx.audio.flp_player.pause();
                                 cx.audio.player.play(sample_id, path, 0.0);
                             }
-                            ui.label(RichText::new(ch.source.badge()).small().color(palette.live));
+                            ui.label(
+                                RichText::new(ch.source.badge())
+                                    .font(FontId::proportional(11.5))
+                                    .color(palette.live),
+                            );
                         }
                         ChannelSourceKind::Synth(_) => {
                             let timbre = cx.audio.flp_player.timbre_for(ch.iid);
-                            if ui
-                                .small_button(format!("Synth: {}", timbre.label()))
-                                .on_hover_text(
-                                    "Click to cycle built-in timbre (Keys / Pluck / Bass / Bell)",
-                                )
-                                .clicked()
+                            if theme::draw_glass_capsule_button(
+                                ui,
+                                Some(SfSymbol::MusicNote),
+                                &format!("Synth: {}", timbre.label()),
+                                22.0,
+                                false,
+                                false,
+                                palette,
+                            )
+                            .on_hover_text("Switch synth timbre")
+                            .clicked()
                             {
                                 cx.audio.flp_player.cycle_timbre(ch.iid);
                             }
                         }
                         ChannelSourceKind::MissingSample => {
-                            ui.label(RichText::new("Missing").small().color(palette.warning))
-                                .on_hover_text(format!("Original path: {}", ch.raw_sample_path));
+                            ui.label(
+                                RichText::new("Missing")
+                                    .font(FontId::proportional(11.5))
+                                    .color(palette.warning),
+                            )
+                            .on_hover_text(&ch.raw_sample_path);
                         }
                         ChannelSourceKind::Automation => {}
                     }
@@ -1210,7 +1446,34 @@ fn channel_mixer(state: &mut State, prepared: &PreparedFlp, ui: &mut Ui, cx: &mu
     });
 }
 
-fn indexed_accent(index: usize, fallback: Color32) -> Color32 {
+fn draw_ms_pill(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    active_col: Color32,
+    palette: theme::Palette,
+) -> eframe::egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, true, active, label));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let bg = if active {
+        active_col
+    } else if resp.hovered() {
+        palette.raised
+    } else if palette.dark {
+        Color32::from_white_alpha(14)
+    } else {
+        Color32::from_black_alpha(10)
+    };
+    theme::paint_squircle_filled(ui.painter(), rect, 6.0, bg);
+    let fg = if active { palette.on_accent } else { palette.muted };
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, theme::strong(11.0), fg);
+    resp
+}
+
+fn indexed_accent(index: usize) -> Color32 {
     const PALETTE: [[u8; 3]; 6] = [
         [78, 154, 255],
         [52, 199, 89],
@@ -1220,7 +1483,6 @@ fn indexed_accent(index: usize, fallback: Color32) -> Color32 {
         [255, 95, 126],
     ];
     let [r, g, b] = PALETTE[index % PALETTE.len()];
-    let _ = fallback;
     Color32::from_rgb(r, g, b)
 }
 
