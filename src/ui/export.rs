@@ -368,7 +368,7 @@ fn start_check(state: &mut State, ui: &Ui, library: &Library, target: Target) {
 
 fn count_samples(plan: &Plan) -> HashMap<String, usize> {
     let mut counts = HashMap::new();
-    for entry in plan.entries.iter().filter(|entry| matches!(entry.content, Content::Sample(_))) {
+    for entry in plan.entries.iter().filter(|entry| entry.content.is_sample()) {
         let mut path = entry.path.as_str();
         while let Some((folder, _)) = path.rsplit_once('/') {
             *counts.entry(folder.to_owned()).or_default() += 1;
@@ -965,6 +965,12 @@ fn tree(state: &mut State, ui: &mut Ui, palette: Palette) {
             match &entry.content {
                 Content::Sample(source) | Content::Image(source) => {
                     response.on_hover_text(format!("Copied from {}", source.display()));
+                }
+                Content::TrimmedSample(source, trim) => {
+                    let (start, end) = (trim.start_seconds(), trim.end_seconds());
+                    let source = source.display();
+                    let text = format!("Made from {source}, from {start:.3} s up to {end:.3} s");
+                    response.on_hover_text(text);
                 }
                 Content::CutImage(source, cut) => {
                     let [width, height] = cut.size;

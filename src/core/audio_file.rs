@@ -9,7 +9,12 @@ use std::{
 };
 
 use symphonia::core::{
-    codecs::audio::AudioDecoderOptions,
+    codecs::audio::{
+        AudioCodecParameters, AudioDecoderOptions,
+        well_known::{
+            CODEC_ID_PCM_F32BE, CODEC_ID_PCM_F32LE, CODEC_ID_PCM_F64BE, CODEC_ID_PCM_F64LE,
+        },
+    },
     errors::Error as DecodeError,
     formats::{FormatOptions, FormatReader, TrackType, probe::Hint},
     io::MediaSourceStream,
@@ -68,11 +73,34 @@ fn open(file: File, path: &Path) -> Result<Box<dyn FormatReader>, ProbeError> {
         })
 }
 
+/// What a WAV file needs to hold the audio of a file without loss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Depth {
+    Int16,
+    Int24,
+    Float32,
+}
+
+impl Depth {
+    fn of(params: &AudioCodecParameters) -> Self {
+        match (params.codec, params.bits_per_sample) {
+            (
+                CODEC_ID_PCM_F32LE | CODEC_ID_PCM_F32BE | CODEC_ID_PCM_F64LE | CODEC_ID_PCM_F64BE,
+                _,
+            ) => Self::Float32,
+            (_, Some(16)) => Self::Int16,
+            // MP3 and Ogg don't say, and 16 bits would add noise to them.
+            _ => Self::Int24,
+        }
+    }
+}
+
 /// How decoded audio is laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioSpec {
     pub rate: u32,
     pub channels: u16,
+    pub depth: Depth,
 }
 
 /// Decodes a whole file. `take` gets interleaved audio, piece by piece, and can
@@ -100,8 +128,10 @@ fn decode_file(
     let track = format.default_track(TrackType::Audio).ok_or(ProbeError::NoAudio)?;
     let id = track.id;
     let params = track.codec_params.as_ref().and_then(|params| params.audio());
+    let params = params.ok_or(ProbeError::NoAudio)?;
+    let depth = Depth::of(params);
     let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(params.ok_or(ProbeError::NoAudio)?, &AudioDecoderOptions::default())
+        .make_audio_decoder(params, &AudioDecoderOptions::default())
         .map_err(|_| ProbeError::Damaged)?;
     let mut first: Option<AudioSpec> = None;
     let mut samples: Vec<f32> = Vec::new();
@@ -119,6 +149,7 @@ fn decode_file(
         let spec = AudioSpec {
             rate: audio.spec().rate(),
             channels: audio.num_planes().try_into().unwrap_or(0),
+            depth,
         };
         if spec.rate == 0 || spec.channels == 0 {
             return Err(ProbeError::Damaged);

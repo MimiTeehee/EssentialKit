@@ -18,7 +18,7 @@ use super::{
     nfo_engine::{self, Field, Level, Nfo, NfoTemplate},
     query::natural_order,
 };
-use crate::database::models::Sample;
+use crate::database::models::{AudioFormat, Sample};
 
 /// Where the folders of the kit come from.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -396,6 +396,16 @@ impl<'a> Look<'a> {
     }
 }
 
+/// A trimmed copy is always a WAV, whatever the sample is.
+fn as_wav(name: &str) -> String {
+    let (stem, extension) = split_extension(name);
+    match AudioFormat::from_extension(extension.trim_start_matches('.')) {
+        Some(AudioFormat::Wav) => name.to_owned(),
+        Some(_) => format!("{stem}.wav"),
+        None => format!("{name}.wav"),
+    }
+}
+
 fn name_sample(
     library: &Library,
     namer: Option<&Namer<'_>>,
@@ -403,19 +413,23 @@ fn name_sample(
     findings: &mut Vec<Finding>,
 ) -> KitSample {
     let current = &sample.info.name;
+    let trim = library.trim_of(sample);
+    let named = |name: &str| if trim.is_some() { as_wav(name) } else { name.to_owned() };
     let mut found = KitSample {
         id: sample.id,
         source: library.path_of(sample),
-        name: current.clone(),
+        name: named(current),
         proposal: None,
+        trim,
     };
     let Some(namer) = namer else { return found };
     let source = match library.naming().map(|naming| naming.source).unwrap_or_default() {
         NameSource::Original => &sample.original_name,
         NameSource::Current => current,
     };
+    let source = named(source);
     let proposal =
-        library.category(sample.category).and_then(|category| namer.propose(source, category));
+        library.category(sample.category).and_then(|category| namer.propose(&source, category));
     // A name that a person should look at first is never used by itself.
     let problem = match &proposal {
         None => Some("No rule in the template fits it.".to_owned()),

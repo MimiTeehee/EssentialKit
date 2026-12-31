@@ -25,6 +25,7 @@ use zip::{CompressionMethod, DateTime, ZipWriter, write::SimpleFileOptions};
 
 use super::{
     arrange::LOWEST,
+    audio_trim::{self, Trim, TrimError, Wav},
     counting::Counted,
     export_kit::is_cover_name,
     image_engine,
@@ -83,6 +84,8 @@ pub struct KitSample {
     pub name: String,
     /// Where the name came from, if a template made it.
     pub proposal: Option<Proposal>,
+    /// The part of it that the kit gets. `None` is all of it.
+    pub trim: Option<Trim>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,10 +140,18 @@ impl Finding {
 pub enum Content {
     Folder,
     Sample(PathBuf),
+    /// A WAV of a part of a sample, which stays as it is.
+    TrimmedSample(PathBuf, Trim),
     Image(PathBuf),
     /// Made from an image, which stays as it is.
     CutImage(PathBuf, Cut),
     Nfo(Vec<u8>),
+}
+
+impl Content {
+    pub fn is_sample(&self) -> bool {
+        matches!(self, Self::Sample(_) | Self::TrimmedSample(..))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,9 +172,10 @@ impl Entry {
 
     fn source(&self) -> Option<&Path> {
         match &self.content {
-            Content::Sample(source) | Content::Image(source) | Content::CutImage(source, _) => {
-                Some(source)
-            }
+            Content::Sample(source)
+            | Content::TrimmedSample(source, _)
+            | Content::Image(source)
+            | Content::CutImage(source, _) => Some(source),
             Content::Folder | Content::Nfo(_) => None,
         }
     }
@@ -179,7 +191,7 @@ pub struct Plan {
 
 impl Plan {
     pub fn samples(&self) -> usize {
-        self.entries.iter().filter(|entry| matches!(entry.content, Content::Sample(_))).count()
+        self.entries.iter().filter(|entry| entry.content.is_sample()).count()
     }
 }
 
@@ -204,8 +216,7 @@ pub fn plan(kit: &Kit) -> Plan {
     // NFO file and a folder with the same name.
     let mut seen = HashSet::new();
     for entry in &plan.entries {
-        let sample = matches!(entry.content, Content::Sample(_));
-        if !seen.insert(key(&entry.path)) && !sample {
+        if !seen.insert(key(&entry.path)) && !entry.content.is_sample() {
             let text = "Something else in the kit has the same name.";
             plan.findings.push(Finding::error(&entry.path, text));
         }
@@ -236,7 +247,12 @@ fn add_folder(kit: &Kit, folder: &KitFolder, parent: &str, plan: &mut Plan) {
         if let Some(problem) = kit.name_problem(&name) {
             plan.findings.push(Finding::error(&path, problem));
         }
-        plan.entries.push(Entry { path, content: Content::Sample(sample.source.clone()) });
+        let source = sample.source.clone();
+        let content = match sample.trim {
+            Some(trim) => Content::TrimmedSample(source, trim),
+            None => Content::Sample(source),
+        };
+        plan.entries.push(Entry { path, content });
     }
     if let Some(nfo) = &folder.nfo {
         let place = match folder.nfo_place.unwrap_or(kit.nfo_place) {
@@ -492,9 +508,18 @@ pub fn check(plan: &Plan, target: &Target, protected: &Protected) -> Check {
                         }
                     }
                 }
+                if let Content::TrimmedSample(_, trim) = &entry.content {
+                    match audio_trim::estimate(source, *trim) {
+                        Ok(made) => size = made,
+                        Err(error) => {
+                            let text = format!("The sample can't be trimmed, because {error}.");
+                            errors.push(Finding::error(&entry.path, text));
+                        }
+                    }
+                }
                 check.sizes.insert(index, size);
             }
-            _ if matches!(entry.content, Content::Sample(_)) => {
+            _ if entry.content.is_sample() => {
                 check.missing.insert(index);
                 let text = format!("Left out, because {} is gone.", source.display());
                 check.findings.push(Finding::warning(&entry.path, text));
@@ -966,6 +991,11 @@ fn prepare(
                 Content::Sample(source) | Content::Image(source) => {
                     writer.copy(source, &mut file)?;
                 }
+                Content::TrimmedSample(source, trim) => {
+                    trimmed(source, *trim, writer.cancel)?
+                        .write(&mut file, writer.cancel)
+                        .map_err(|error| not_trimmed(source, error))?;
+                }
                 Content::CutImage(source, cut) => {
                     file.write_all(&cut_image(source, cut)?).at(&entry.path)?;
                 }
@@ -981,6 +1011,18 @@ fn prepare(
         moves.push(Move { from, to });
     }
     Ok(moves)
+}
+
+fn trimmed(source: &Path, trim: Trim, cancel: &AtomicBool) -> Result<Wav> {
+    Wav::new(source, trim, cancel).map_err(|error| not_trimmed(source, error))
+}
+
+fn not_trimmed(source: &Path, error: TrimError) -> ExportError {
+    match error {
+        TrimError::Cancelled => ExportError::Cancelled,
+        TrimError::Write(error) => ExportError::Disk { path: "The destination".to_owned(), error },
+        _ => ExportError::Refused(format!("{} can't be trimmed: {error}", source.display())),
+    }
 }
 
 fn cut_image(source: &Path, cut: &Cut) -> Result<Vec<u8>> {
@@ -1009,7 +1051,7 @@ fn write_zip(
         .last_modified_time(zip_time(now()));
     for entry in entries {
         let made = match &entry.content {
-            Content::CutImage(..) => None,
+            Content::CutImage(..) | Content::TrimmedSample(..) => None,
             _ => entry.source(),
         };
         let Some(source) = copies.get(entry.path.as_str()).copied().or(made) else {
@@ -1019,6 +1061,14 @@ fn write_zip(
                     let contents = cut_image(source, cut)?;
                     zip.start_file(entry.path.as_str(), options).map_err(failed)?;
                     zip.write_all(&contents).at("The ZIP")?;
+                }
+                Content::TrimmedSample(source, trim) => {
+                    writer.next(entry);
+                    let wav = trimmed(source, *trim, writer.cancel)?;
+                    let options = options.large_file(wav.size() >= LARGE_FILE);
+                    zip.start_file(entry.path.as_str(), options).map_err(failed)?;
+                    wav.write(&mut zip, writer.cancel)
+                        .map_err(|error| not_trimmed(source, error))?;
                 }
                 Content::Nfo(contents) => {
                     writer.next(entry);
@@ -1188,7 +1238,13 @@ mod tests {
     use super::*;
 
     fn sample(id: i64, name: &str) -> KitSample {
-        KitSample { id, source: format!("/{id}").into(), name: name.to_owned(), proposal: None }
+        KitSample {
+            id,
+            source: format!("/{id}").into(),
+            name: name.to_owned(),
+            proposal: None,
+            trim: None,
+        }
     }
 
     fn folder(name: &str, samples: Vec<KitSample>) -> KitFolder {

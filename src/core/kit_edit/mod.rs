@@ -13,7 +13,7 @@ mod save;
 mod transaction;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -29,6 +29,7 @@ pub use save::{
 };
 
 use super::{
+    audio_trim::Trim,
     export_engine::{NfoPlace, reason},
     image_fit::Cut,
     library::LibraryError,
@@ -58,6 +59,9 @@ pub struct EditedKit {
     samples: Vec<Placed>,
     /// The project's names of samples that have another one in the kit.
     numbered: Vec<Placed>,
+    /// Samples that the kit has only a part of.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    trims: Vec<Trimmed>,
     /// NFO files that were read into the project, by folder. 0 is the kit.
     nfos: Vec<Placed>,
     covers: Vec<Cover>,
@@ -71,6 +75,13 @@ pub struct EditedKit {
 struct Placed {
     id: i64,
     path: String,
+}
+
+/// The part of a sample that the kit has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Trimmed {
+    id: i64,
+    trim: Trim,
 }
 
 /// The small folder that shows the picture of the folder around it.
@@ -113,6 +124,11 @@ impl EditedKit {
     /// Samples that are next to the folders of the kit, not in one.
     pub fn is_loose(&self, sample: i64) -> bool {
         self.samples.iter().any(|placed| placed.id == sample && !placed.path.contains('/'))
+    }
+
+    /// The parts of samples that the kit has, by sample. The others are whole.
+    fn trims(&self) -> HashMap<i64, Trim> {
+        self.trims.iter().map(|trimmed| (trimmed.id, trimmed.trim)).collect()
     }
 
     /// Whether the folder still has exactly the files from the last time.
@@ -295,4 +311,20 @@ pub(super) fn stored(text: Option<String>) -> Option<EditedKit> {
     toml::from_str(&text?)
         .map_err(|error| tracing::error!(%error, "the edited kit is not valid"))
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kits_from_before_there_were_trims_can_be_read() {
+        let mut edited = EditedKit { folder: "Kit".into(), saves: 2, ..EditedKit::default() };
+        let text = toml::to_string(&edited).unwrap();
+        assert!(!text.contains("trim"), "{text}");
+        assert_eq!(stored(Some(text)), Some(edited.clone()));
+        edited.trims.push(Trimmed { id: 3, trim: Trim { start: 5, end: 9000 } });
+        let text = toml::to_string(&edited).unwrap();
+        assert_eq!(stored(Some(text)), Some(edited));
+    }
 }

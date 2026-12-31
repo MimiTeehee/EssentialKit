@@ -19,6 +19,8 @@ integration tests can use the engines and the shell without opening a window.
         library.rs      an open project: samples and categories (images in library/)
         importer.rs     finds, checks and copies audio on a worker thread
         audio_file.rs   duration, validity and decoding of one audio file
+        audio_trim.rs   the WAV of a part of a sample, and its fades
+        library/trims.rs    how much of each sample the kit gets
         audio_engine.rs playback, on a thread that owns the output device
         waveform.rs     waveforms: made on worker threads, cached on disk
         duplicates.rs   finds samples that sound the same, on worker threads
@@ -108,6 +110,7 @@ integration tests can use the engines and the shell without opening a window.
     tests/image_crop.rs  crops, sizes, the cover, and what an export makes of them
     tests/duplicates.rs  finds and removes copies in the real shell
     tests/audio.rs  plays samples in the real shell, on a silent output
+    tests/trim.rs   trims samples: exports, and saves to an edited kit
     tests/kit_save.rs  saves edited kits, and stops a save at every step
     tests/kit.rs    makes a whole kit, from samples to export and template
     installer/      `cargo installer`: a small build tool and the NSIS script
@@ -218,6 +221,21 @@ names a look at the kit can't tell a file that stayed from one that arrived.
 
 NFO files and images reach the kit through `Look` in `export_kit.rs`, by folder id.
 Where an NFO file goes is decided by `NfoPlace` alone.
+
+## Trims
+
+A trim is a setting of the project: of one sample, or the longest that samples of a
+folder or a category can be. `Library::trim_of` gives the one that counts. Audio files
+never change. `Player::play_part` stops at the end of the trim, and
+`audio_trim::Wav` makes the shorter file for the kit. Both get their fades from
+`audio_trim::Frames`, so the preview sounds like the file. `export_kit::build` puts the trim
+on a `KitSample`, whose name then ends in `.wav`. `Content::TrimmedSample` in an export
+and `Source::Trimmed` in a save make the file.
+
+`EditedKit` remembers the trim that each sample was saved with. A save makes a file
+again only when that differs, always from the project's own copy, and Live Sync leaves
+it to the user. A sample that has no copy of its own, but refers to a file inside the
+kit, can't be trimmed there: that file would be the only full one.
 
 ## Sound
 

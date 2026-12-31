@@ -25,7 +25,10 @@ use rodio::{
     mixer::{Mixer, mixer},
 };
 
-use super::audio_file::{self, AudioSpec};
+use super::{
+    audio_file::{self, AudioSpec},
+    audio_trim::{Frames, Trim},
+};
 
 const CHUNK_FRAMES: usize = 8192;
 /// The most audio kept in memory: 45 minutes of CD-quality stereo, 900 MB. Far
@@ -92,6 +95,8 @@ struct Voice {
     seek: AtomicU64,
     /// Where to begin, in seconds, until the rate is known.
     start: f64,
+    /// The part of the file that is played.
+    trim: Option<Trim>,
     /// How often it was taken to another device.
     moves: AtomicU32,
     /// Bits of an `f32`. Shared by all voices.
@@ -100,6 +105,16 @@ struct Voice {
 }
 
 impl Voice {
+    fn part(&self, spec: AudioSpec) -> Option<Frames> {
+        self.trim.map(|trim| Frames::new(trim, spec.rate))
+    }
+
+    /// The frame at a time in the file. What was cut off leads to the start.
+    fn frame_at(&self, seconds: f64, spec: AudioSpec) -> u64 {
+        let frame = (seconds.max(0.0) * f64::from(spec.rate)) as u64;
+        self.part(spec).map_or(frame, |part| part.clamp(frame))
+    }
+
     fn fail(&self, error: String) {
         tracing::warn!(error, "not played");
         *self.error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
@@ -116,6 +131,9 @@ struct Reader {
     chunk: Option<(usize, Arc<[f32]>)>,
     gain: f32,
     step: f32,
+    part: Option<Frames>,
+    /// Of this frame, at the ends of `part`.
+    fade: f32,
     /// Frames of silence before anything else.
     lead_in: u64,
     /// This frame is played, not silence.
@@ -129,7 +147,20 @@ impl Reader {
         let gain = f32::from_bits(voice.gain.load(Ordering::Relaxed));
         let step = 1.0 / (RAMP_SECONDS * spec.rate as f32);
         let frame = voice.position.load(Ordering::Relaxed);
-        Self { voice, spec, frame, channel: 0, chunk: None, gain, step, lead_in, sounding: false }
+        let part = voice.part(spec);
+        Self {
+            voice,
+            spec,
+            frame,
+            channel: 0,
+            chunk: None,
+            gain,
+            step,
+            part,
+            fade: 1.0,
+            lead_in,
+            sounding: false,
+        }
     }
 
     /// Prepares the next frame. Returns `false` at the end.
@@ -150,6 +181,19 @@ impl Reader {
             return !cancelled;
         }
         self.take_seek();
+        if let Some(part) = self.part {
+            if self.frame >= part.end {
+                return false;
+            }
+            let complete = self.voice.clip.complete.load(Ordering::Acquire);
+            let frames = self.voice.clip.frames.load(Ordering::Acquire);
+            if !complete && frames <= self.frame + part.longest_fade() {
+                // Not known yet if there is more after it, so if it fades.
+                self.sounding = false;
+                return true;
+            }
+            self.fade = part.gain(self.frame, frames);
+        }
         let index = (self.frame / CHUNK_FRAMES as u64) as usize;
         if self.chunk.as_ref().is_none_or(|(current, _)| *current != index) {
             let voice = &self.voice;
@@ -196,7 +240,8 @@ impl Iterator for Reader {
             && let Some((_, chunk)) = &self.chunk
         {
             let within = (self.frame % CHUNK_FRAMES as u64) as usize * channels;
-            sample = chunk.get(within + self.channel).copied().unwrap_or(0.0) * self.gain;
+            sample = chunk.get(within + self.channel).copied().unwrap_or(0.0);
+            sample *= self.gain * self.fade;
             // Damaged files can hold values that are not numbers.
             if !sample.is_finite() {
                 sample = 0.0;
@@ -265,6 +310,12 @@ impl Player {
 
     /// Plays a file from `start` seconds on, instead of what was playing.
     pub fn play(&mut self, sample: i64, path: &Path, start: f64) {
+        self.play_part(sample, path, start, None);
+    }
+
+    /// The same for only a part of the file. A `start` outside of it is its
+    /// beginning. Times are still those of the whole file.
+    pub fn play_part(&mut self, sample: i64, path: &Path, start: f64, trim: Option<Trim>) {
         self.stop();
         let voice = Arc::new(Voice {
             clip: Clip::default(),
@@ -273,7 +324,8 @@ impl Player {
             ended: AtomicBool::new(false),
             position: AtomicU64::new(0),
             seek: AtomicU64::new(NO_SEEK),
-            start: start.max(0.0),
+            start,
+            trim,
             moves: AtomicU32::new(0),
             gain: Arc::clone(&self.gain),
             error: Mutex::new(None),
@@ -311,8 +363,7 @@ impl Player {
         if let Some((_, voice)) = &self.current
             && let Some(spec) = voice.clip.spec.get()
         {
-            let frame = (seconds.max(0.0) * f64::from(spec.rate)) as u64;
-            voice.seek.store(frame, Ordering::Relaxed);
+            voice.seek.store(voice.frame_at(seconds, *spec), Ordering::Relaxed);
         }
     }
 
@@ -546,8 +597,8 @@ fn load(
         if voice.cancelled.load(Ordering::Relaxed) {
             return ControlFlow::Break(());
         }
-        if clip.spec.set(spec).is_ok() && voice.start > 0.0 {
-            let frame = (voice.start * f64::from(spec.rate)) as u64;
+        let frame = voice.frame_at(voice.start, spec);
+        if clip.spec.set(spec).is_ok() && frame > 0 {
             voice.position.store(frame, Ordering::Relaxed);
             // Unless the user has moved on already.
             let _ =
@@ -570,6 +621,11 @@ fn load(
         {
             start(spec);
             wake();
+        }
+        // The rest is never heard. That there is some decides on the fade.
+        let frames = (total / usize::from(spec.channels)) as u64;
+        if voice.part(spec).is_some_and(|part| frames > part.end) {
+            return ControlFlow::Break(());
         }
         ControlFlow::Continue(())
     });
@@ -600,6 +656,7 @@ fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::{audio_file::Depth, audio_trim::Wav};
 
     fn voice(start: f64) -> Arc<Voice> {
         Arc::new(Voice {
@@ -610,6 +667,7 @@ mod tests {
             position: AtomicU64::new(0),
             seek: AtomicU64::new(NO_SEEK),
             start,
+            trim: None,
             moves: AtomicU32::new(0),
             gain: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             error: Mutex::new(None),
@@ -628,7 +686,7 @@ mod tests {
     /// A stereo ramp that says at every point which frame it is.
     fn ramp(frames: usize) -> Reader {
         let voice = voice(0.0);
-        let spec = AudioSpec { rate: 1000, channels: 2 };
+        let spec = AudioSpec { rate: 1000, channels: 2, depth: Depth::Float32 };
         voice.clip.spec.set(spec).unwrap();
         let samples: Vec<f32> = (0..frames).flat_map(|f| [f as f32, -(f as f32)]).collect();
         for chunk in samples.chunks(CHUNK_FRAMES * 2) {
@@ -654,6 +712,68 @@ mod tests {
         let half = reader("tone.wav", 0.25).count();
         assert!(half.abs_diff(whole / 2) < 20, "{half} of {whole}");
         assert_eq!(reader("tone.wav", 100.0).count(), 0);
+    }
+
+    /// What is heard of a part of a fixture.
+    fn part_of(path: &Path, trim: Trim, start: f64) -> Vec<f32> {
+        let mut voice = voice(start);
+        Arc::get_mut(&mut voice).unwrap().trim = Some(trim);
+        let mut spec = None;
+        load(path, &voice, |found| spec = Some(found), &|| ()).unwrap();
+        Reader::new(voice, spec.unwrap(), Duration::ZERO).collect()
+    }
+
+    #[test]
+    fn a_part_sounds_like_the_file_that_is_written_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = dir.path().join("made.wav");
+        for name in ["tone.wav", "tone.mp3", "tone.flac", "tone.ogg", "tone.aiff"] {
+            let path = Path::new("tests/fixtures").join(name);
+            for (start, end) in [(0.0, 0.2), (0.1, 0.2), (0.1, 9.0), (0.1, 0.102), (0.0, 9.0)] {
+                let trim = Trim::from_seconds(start, end);
+                let never = AtomicBool::new(false);
+                let mut file = std::fs::File::create(&made).unwrap();
+                Wav::new(&path, trim, &never).unwrap().write(&mut file, &never).unwrap();
+                let mut written = Vec::new();
+                audio_file::decode(&made, |_, samples| {
+                    written.extend_from_slice(samples);
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+                let heard = part_of(&path, trim, 0.0);
+                assert_eq!(heard.len(), written.len(), "{name} {trim:?}");
+                let same = heard.iter().zip(&written).all(|(a, b)| (a - b).abs() < 2e-5);
+                assert!(same, "{name} {trim:?}");
+            }
+        }
+        let tone = Path::new("tests/fixtures/tone.wav");
+        let trim = Trim::from_seconds(0.1, 0.3);
+        let whole = part_of(tone, trim, 0.0);
+        assert_eq!(part_of(tone, trim, 0.05), whole, "what was cut off leads to the start");
+        assert_eq!(part_of(tone, trim, 0.4), whole);
+        let half = part_of(tone, trim, 0.2);
+        assert!(half.len().abs_diff(whole.len() / 2) < 5);
+        assert!(whole.ends_with(&half));
+    }
+
+    #[test]
+    fn a_part_waits_until_it_is_known_how_it_ends() {
+        let Reader { mut voice, spec, .. } = ramp(CHUNK_FRAMES);
+        voice.clip.complete.store(false, Ordering::Relaxed);
+        let end = CHUNK_FRAMES as u64;
+        // One frame is a millisecond here.
+        Arc::get_mut(&mut voice).unwrap().trim = Some(Trim { start: 0, end: end * 1000 });
+        let mut reader = Reader::new(Arc::clone(&voice), spec, Duration::ZERO);
+        let heard = reader.by_ref().take(CHUNK_FRAMES * 2 + 40).filter(|s| *s != 0.0).count();
+        assert_eq!(heard, (CHUNK_FRAMES - 5 - 1) * 2);
+        voice.clip.push(&[9.0; 2], 2);
+        voice.clip.complete.store(true, Ordering::Relaxed);
+        let rest: Vec<f32> = reader.step_by(2).collect();
+        let last = (end - 5) as f32;
+        let faded = [0.8, 0.6, 0.4, 0.2, 0.0];
+        let wanted: Vec<f32> =
+            faded.iter().zip(0..).map(|(fade, at)| (last + at as f32) * fade).collect();
+        assert_eq!(rest, wanted);
     }
 
     #[test]
@@ -744,6 +864,15 @@ mod tests {
         player.set_paused(false);
         wait_for(&player, Status::Stopped);
         assert_eq!((player.sample(), player.position()), (Some(7), 0.0), "played to the end");
+
+        player.play_part(7, tone, 0.0, Some(Trim::from_seconds(0.2, 0.4)));
+        wait_for(&player, Status::Playing);
+        player.set_paused(true);
+        assert!(player.position() >= 0.2, "in the whole file: {}", player.position());
+        for (to, at) in [(0.3, 0.3), (0.1, 0.2), (0.45, 0.2)] {
+            player.seek(to);
+            assert!((player.position() - at).abs() < 0.001, "{to}: {}", player.position());
+        }
 
         player.play(7, tone, 0.0);
         player.play(8, Path::new("gone.wav"), 0.0);
