@@ -479,9 +479,9 @@ impl Strings {
     }
 
     fn next(&mut self) -> (f32, f32) {
-        let middle = self.middle.next() * 0.95;
-        let left = self.left.next() * 0.5 + middle;
-        let right = self.right.next() * 0.5 + middle;
+        let middle = self.middle.next() * 0.72;
+        let left = self.left.next() * 0.38 + middle;
+        let right = self.right.next() * 0.38 + middle;
         let state = &mut self.filtered;
         state[0] += self.brightness * (left - state[0]);
         state[1] += self.brightness * (state[0] - state[1]);

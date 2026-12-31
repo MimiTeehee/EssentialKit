@@ -14,7 +14,9 @@ integration tests can use the engines and the shell without opening a window.
         flp_parser.rs   hardened read-only binary FL Studio (.flp) parser (Summary + Full MIDI/playlist)
         flp_resolver.rs read-only FL Studio Registry discovery & moved-sample resolver (flags ambiguity)
         flp_analyzer.rs cancellable multi-folder .flp usage ranking, date filter, and EDM/Trap style
-        flp_synth.rs    pure-Rust 4-timbre synth + sample-locked resolved WAV playback engine (`FlpPlayer`)
+        flp_sounds.rs   picks the sound of each plugin in a preview from its name or its notes
+        flp_voices.rs   the voices of the preview synth: piano, lead, strings, drumkit and more
+        flp_synth.rs    synth + sample-locked resolved WAV playback engine (`FlpPlayer`)
         flp_organizer.rs hierarchy inference, 3-stage recording detector, safe mover & persistent undo journal
         flp_manager.rs  finds projects of any DAW, and keeps phase, notes, to-dos and deadline of each
         daw_files.rs    which program a project file belongs to, and its tempo, key and version (see docs/daw-formats.md)

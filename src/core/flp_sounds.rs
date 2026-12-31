@@ -549,8 +549,9 @@ impl Shape {
             && self.notes * 2 >= used * 5
             && most * 10 >= self.notes * 3
             && self.short * 4 >= self.notes * 3
-            && self.on_step * 10 >= self.notes * 7
-            && self.triads * 6 <= self.starts
+            && self.on_step * 10 >= self.notes * 6
+            // A kick, a clap and a hat at once now and then, but not all the time.
+            && self.triads * 3 <= self.starts
     }
 
     /// Two different keys at once now and then, as a kick with a hat.
@@ -558,13 +559,19 @@ impl Shape {
         self.pairs * 10 >= self.starts
     }
 
-    /// The keys of a General MIDI drumkit, with a kick, a snare and mainly hats.
+    /// The keys of a General MIDI drumkit, with a kick, a snare and many hats or rides.
+    /// Some kits are an octave higher, where a chord like D7 has the same keys: then half
+    /// of the notes have to be hats.
     fn on_drum_keys(&self) -> bool {
-        let hits = |keys: &[usize]| keys.iter().map(|&key| self.keys[key] as usize).sum::<usize>();
-        self.keys[35..=59].iter().sum::<u32>() as usize == self.notes
-            && hits(&[35, 36]) > 0
-            && hits(&[37, 38, 39, 40]) > 0
-            && hits(&[42, 44, 46]) * 4 >= self.notes
+        [(0, 4), (12, 2)].into_iter().any(|(up, share)| {
+            let hits = |keys: &[usize]| -> usize {
+                keys.iter().map(|&key| self.keys[key + up] as usize).sum()
+            };
+            self.keys[35 + up..=59 + up].iter().sum::<u32>() as usize == self.notes
+                && hits(&[35, 36]) > 0
+                && hits(&[37, 38, 39, 40]) > 0
+                && hits(&[42, 44, 46, 51, 59]) * share >= self.notes
+        })
     }
 
     /// `rest` is how much each pitch is used in the melodies of the project.
@@ -578,9 +585,7 @@ impl Shape {
         let Some((root, minor)) = key_of_pitches(rest) else {
             return false;
         };
-        // Minor with both sevenths, because a melody in minor uses either.
-        let scale: &[usize] =
-            if minor { &[0, 2, 3, 5, 7, 8, 10, 11] } else { &[0, 2, 4, 5, 7, 9, 11] };
+        let scale: &[usize] = if minor { &[0, 2, 3, 5, 7, 8, 10] } else { &[0, 2, 4, 5, 7, 9, 11] };
         let total: f64 = rest.iter().sum();
         let outside: usize = (0..KEYS)
             .filter(|key| {
@@ -983,6 +988,10 @@ mod tests {
     #[test]
     fn a_rhythm_without_a_key_needs_the_drum_keys() {
         assert_eq!(sound(&[beat(36, 38, 42)], 0), SynthTimbre::Drumkit);
+        // An octave higher, and with a clap and a kick under every fourth hat.
+        let mut full = beat(48, 50, 54);
+        full.extend([4, 12, 20, 28].into_iter().flat_map(|s| [(s, 12, 51), (s, 12, 48)]));
+        assert_eq!(sound(&[full], 0), SynthTimbre::Drumkit);
         assert_eq!(sound(&[beat(60, 61, 66)], 0), SynthTimbre::Piano);
     }
 
