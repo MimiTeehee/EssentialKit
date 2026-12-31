@@ -7,6 +7,7 @@ mod applied;
 mod cover_rows;
 mod group_order;
 mod images;
+mod trims;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -19,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use cover_rows::CoverRow;
+pub use trims::TrimSource;
 
 use super::{
     categorizer,
@@ -144,6 +146,7 @@ pub struct Library {
     image_layout: Option<Layout>,
     /// The rows above images that are not as usual. 0 is the kit.
     cover_rows: HashMap<i64, CoverRow>,
+    trims: trims::Trims,
     /// The looks that FL Studio was given last.
     applied: applied::Applied,
     /// The kit folder that this project edits.
@@ -213,6 +216,7 @@ impl Library {
             image_height: images::stored_height(&store)?,
             image_layout: images::stored_layout(&store)?,
             cover_rows: cover_rows::stored(&store)?,
+            trims: trims::stored(&store)?,
             applied: applied::stored(&store)?,
             edited: kit_edit::stored(store.setting(kit_edit::KEY)?),
             naming_changed: None,
@@ -345,6 +349,7 @@ impl Library {
         }
         self.store.delete_category(id, fallback)?;
         self.categories.retain(|category| category.id != id);
+        self.forget_trims(&HashSet::new(), Some(id))?;
         self.tidy_structure();
         for sample in self.samples.iter_mut().filter(|sample| sample.category == id) {
             sample.category = fallback;
@@ -399,6 +404,7 @@ impl Library {
         self.store.remove_samples(&ids.iter().copied().collect::<Vec<_>>())?;
         self.samples.retain(|sample| !ids.contains(&sample.id));
         self.missing.retain(|id| !ids.contains(id));
+        self.forget_trims(ids, None)?;
         self.tidy_structure();
         self.revision += 1;
         Ok(())
