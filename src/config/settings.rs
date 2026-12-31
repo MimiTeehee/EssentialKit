@@ -199,6 +199,7 @@ pub struct Settings {
     /// Interface scale in percent, on top of the Windows display scale.
     pub scale_percent: u16,
     pub reopen_last_page: bool,
+    #[serde(serialize_with = "page_for_all_versions")]
     pub last_page: Module,
     pub sidebar_collapsed: bool,
     /// Whether the `FL PROJECTS` sidebar group is expanded.
@@ -375,9 +376,23 @@ impl Settings {
     }
 }
 
+/// Versions without the FLP Manager would not understand its name, and drop all
+/// settings because of it.
+fn page_for_all_versions<S: serde::Serializer>(page: &Module, to: S) -> Result<S::Ok, S::Error> {
+    let known = if *page == Module::FlpManager { Module::Dashboard } else { *page };
+    known.serialize(to)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_versions_can_read_the_last_page() {
+        let text = |last_page| toml::to_string(&Settings { last_page, ..Settings::default() });
+        assert!(text(Module::FlpManager).unwrap().contains("last_page = \"dashboard\""));
+        assert!(text(Module::Library).unwrap().contains("last_page = \"library\""));
+    }
 
     #[test]
     fn round_trips_through_disk() {
