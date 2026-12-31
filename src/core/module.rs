@@ -8,8 +8,9 @@ pub enum Module {
     #[default]
     Dashboard,
     FlpScanner,
-    FlpPreview,
     FlpOrganizer,
+    /// Its preview had a page of its own, which can still be in the settings.
+    #[serde(alias = "flp_preview")]
     FlpManager,
     Kit,
     Library,
@@ -24,10 +25,9 @@ pub enum Module {
 }
 
 impl Module {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 14] = [
         Self::Dashboard,
         Self::FlpScanner,
-        Self::FlpPreview,
         Self::FlpOrganizer,
         Self::FlpManager,
         Self::Kit,
@@ -43,10 +43,7 @@ impl Module {
     ];
 
     pub const fn is_fl_project(self) -> bool {
-        matches!(
-            self,
-            Self::FlpScanner | Self::FlpPreview | Self::FlpOrganizer | Self::FlpManager
-        )
+        matches!(self, Self::FlpScanner | Self::FlpOrganizer | Self::FlpManager)
     }
 
     pub const fn is_kit_maker(self) -> bool {
@@ -68,7 +65,6 @@ impl Module {
         match self {
             Self::Dashboard => "Dashboard",
             Self::FlpScanner => "Scanner",
-            Self::FlpPreview => "FLP Preview",
             Self::FlpOrganizer => "Organizer",
             Self::FlpManager => "Manager",
             Self::Kit => "Kit Studio",
@@ -88,9 +84,8 @@ impl Module {
         match self {
             Self::Dashboard => "Where a session starts",
             Self::FlpScanner => "Rank samples across .flp projects",
-            Self::FlpPreview => "Audition .flp projects",
             Self::FlpOrganizer => "Organize .flp projects by folder layout",
-            Self::FlpManager => "Track how far along your projects are, from any DAW",
+            Self::FlpManager => "Track, browse and preview your projects, from any DAW",
             Self::Kit => "Style folders and see them as in FL Studio",
             Self::Library => "Import samples and sort them into categories",
             Self::BulkRenamer => "Rename batches cleanly with presets or custom rules",

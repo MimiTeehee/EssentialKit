@@ -79,7 +79,6 @@ impl Command {
         match module {
             Module::Dashboard => Self::Dashboard,
             Module::FlpScanner => Self::FlpScanner,
-            Module::FlpPreview => Self::FlpPreview,
             Module::FlpOrganizer => Self::FlpOrganizer,
             Module::FlpManager => Self::FlpManager,
             Module::Kit => Self::Kit,
@@ -97,6 +96,7 @@ impl Command {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::FlpPreview => "Browse and preview projects",
             Self::Sidebar => "Collapse or expand the sidebar",
             Self::Preview => "Show or hide the FL Studio preview",
             Self::NewProject => "New project",

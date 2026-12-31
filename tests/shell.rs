@@ -73,7 +73,6 @@ fn shortcuts_open_modules_and_collapse_the_sidebar() {
     let keys = [
         (ctrl, Key::Num1),
         (ctrl, Key::L),
-        (ctrl_shift, Key::P),
         (ctrl_shift, Key::O),
         (ctrl_shift, Key::M),
         (ctrl, Key::K),
@@ -92,6 +91,10 @@ fn shortcuts_open_modules_and_collapse_the_sidebar() {
         harness.run_steps(2);
         assert_eq!(harness.state().current(), module);
     }
+    // The preview is a part of the Manager.
+    harness.key_press_modifiers(ctrl_shift, Key::P);
+    harness.run_steps(2);
+    assert_eq!(harness.state().current(), Module::FlpManager);
     harness.key_press_modifiers(Modifiers::COMMAND, Key::B);
     harness.run_steps(2);
     assert!(harness.state().settings().sidebar_collapsed);

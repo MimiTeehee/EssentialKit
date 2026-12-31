@@ -10,7 +10,6 @@ pub const fn symbol_for(module: Module) -> SfSymbol {
     match module {
         Module::Dashboard => SfSymbol::RectangleGrid2x2,
         Module::FlpScanner => SfSymbol::MagnifyingGlass,
-        Module::FlpPreview => SfSymbol::Eye,
         Module::FlpOrganizer => SfSymbol::Rectangle3Group,
         Module::FlpManager => SfSymbol::CheckmarkCircle,
         Module::Kit => SfSymbol::RectangleSplit3x1,

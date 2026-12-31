@@ -1,6 +1,6 @@
 # EssentialKit
 
-A native Windows FL Studio project toolkit (**Scanner**, **FLP Preview**, **Organizer**, **Manager**) and drumkit studio (**Kit Maker**) written in Rust with `egui` and OpenExplorer / OpenSound’s **macOS 26 Tahoe Liquid Glass** UI. Runs 100% locally and offline — no accounts, telemetry, or network access.
+A native Windows FL Studio project toolkit (**Scanner**, **Organizer**, **Manager** with project preview) and drumkit studio (**Kit Maker**) written in Rust with `egui` and OpenExplorer / OpenSound’s **macOS 26 Tahoe Liquid Glass** UI. Runs 100% locally and offline — no accounts, telemetry, or network access.
 
 ## Look & Window
 
@@ -15,17 +15,19 @@ A native Windows FL Studio project toolkit (**Scanner**, **FLP Preview**, **Orga
 ## FL Projects (`FL PROJECTS` Sidebar Category)
 
 - **Scanner** *(read-only)*: Scan one or more folders containing FL Studio `.flp` projects (FL Studio 12–2026+), count real pattern notes (`ev=224`) and playlist clips (`ev=233`), rank your most-used samples across moved paths, resolve ambiguities explicitly in the Inspector, filter by date & **EDM vs. Trap**, audition waveforms, and import selected drums straight into your kit. See [docs/flp-format.md](docs/flp-format.md).
-- **FLP Preview** *(instant beat audition without opening FL Studio)*:
-  - Parses tempo, time signature, musical key (Krumhansl-Schmuckler), full MIDI notes, and playlist arrangements in milliseconds (`src/core/flp_parser.rs`).
-  - Plays melodies via a built-in pure-Rust 4-timbre polyphonic synth (**Keys**, **Pluck**, **Bass**, **Bell**) sample-locked inside `rodio` with your real resolved `.wav`/`.mp3`/`.flac` drums, 808s, and audio clips (`src/core/flp_synth.rs`).
-  - Interactive seekable Arrangement / Piano-Roll timeline, **Smart-Start Drop** jump, automatic **MIDI Preview | Audio Bounce** toggle when a matching sibling `.mp3`/`.wav` exists, floating Liquid Glass transport capsule, per-channel **Mute/Solo**, live trigger LEDs, stem macros (**Drums Only**, **Melody Only**, **Mute Vocals**), **Open in FL Studio**, and 1-click **+ Kit** sample grab.
 - **Organizer** *(hierarchy-aware sorting & recording separation)*:
   - Analyzes your existing folder structure (e.g. `<year>/recordings/flps/` and `<year>/beats/flps/` or `<year>/flps/`) and infers editable destination patterns automatically (`src/core/flp_organizer.rs`).
   - 3-stage recording detector distinguishes real vocal/audio recordings (`\Audio\Recorded\`, live FL insert timestamps, mono/32-bit float project-local takes, vocal FX) from consolidated/rendered beat stems and pack loops.
-  - Shows a full color-coded Preview Diff table with inline **▶ FLP Preview**, per-row `Beat ↔ Recording` and year overrides, atomic FL 21+ project folder preservation (`Audio/` & `Recorded/` stay intact), optional pre-move `.flp` ZIP backup, zero overwrites, and a persistent **1-click Undo Journal** + Move History browser.
+  - Shows a full color-coded Preview Diff table with inline **▶ Preview**, per-row `Beat ↔ Recording` and year overrides, atomic FL 21+ project folder preservation (`Audio/` & `Recorded/` stay intact), optional pre-move `.flp` ZIP backup, zero overwrites, and a persistent **1-click Undo Journal** + Move History browser.
 - **Manager** *(how far along every project is, from any DAW)*:
   - Scans your project folders for FL Studio, Ableton Live, Logic Pro, Cubase, Pro Tools, REAPER, Studio One, Bitwig Studio and more. A file type it doesn't know can be added under **Options** (`src/core/flp_manager.rs`).
   - Gives each project a phase (**Idea → Arranging → Mixing → Mastering → Finished**), deadline, notes, to-dos, BPM and key, with search, filters and sorting. Project files are only read. Notes follow a file that moved and stay when it is gone.
+  - Two views: **Projects** lists them, and **Folders** browses the same folders and those of the Scanner for `.flp` files (`Ctrl+Shift+P`). The selected project stays beside both. A click in **Folders**, or a double click in **Projects**, plays an FL Studio project.
+  - **Preview** *(instant beat audition without opening FL Studio)*, in a window over either view:
+    - Parses tempo, time signature, musical key (Krumhansl-Schmuckler), full MIDI notes, and playlist arrangements in milliseconds (`src/core/flp_parser.rs`).
+    - Plays melodies via a built-in pure-Rust 4-timbre polyphonic synth (**Keys**, **Pluck**, **Bass**, **Bell**) sample-locked inside `rodio` with your real resolved `.wav`/`.mp3`/`.flac` drums, 808s, and audio clips (`src/core/flp_synth.rs`).
+    - Interactive seekable Arrangement / Piano-Roll timeline, **Smart-Start Drop** jump, automatic **MIDI Preview | Audio Bounce** toggle when a matching sibling `.mp3`/`.wav` exists, floating Liquid Glass transport capsule, per-channel **Mute/Solo**, live trigger LEDs, stem macros (**Drums Only**, **Melody Only**, **Mute Vocals**), **Open in FL Studio**, and 1-click **+ Kit** sample grab.
+    - Under the player, **Channels | Notes** switches to the phase, to-dos and notes of the project, so they can be written while it plays. Previous and next go through the list that it was opened from.
 
 ## Kit Maker (`KIT MAKER` Sidebar Category)
 

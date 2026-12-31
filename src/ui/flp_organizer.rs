@@ -1143,7 +1143,7 @@ fn step_preview(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                                 play_rect.shrink(4.0),
                                 if play_resp.hovered() { palette.accent } else { palette.muted },
                             );
-                            if play_resp.on_hover_text("Preview in FLP Preview").clicked() {
+                            if play_resp.on_hover_text("Preview").clicked() {
                                 cx.actions.push(Action::PreviewFlp(proj.flp_path.clone()));
                             }
 

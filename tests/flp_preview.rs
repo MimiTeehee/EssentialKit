@@ -1,7 +1,8 @@
-//! End-to-end integration test driving the real application shell through FLP Preview:
-//! loads a synthetic `.flp` with tempo, MIDI melody, real WAV drum, playlist arrangement,
-//! and sibling bounce; verifies instant playback, mode switching, synth timbre cycling,
-//! stem macros, and bounce toggle under `Output::Silent`.
+//! End-to-end integration tests driving the real application shell through the preview of
+//! the Manager: loads a synthetic `.flp` with tempo, MIDI melody, real WAV drum, playlist
+//! arrangement, and sibling bounce; verifies instant playback, mode switching, synth timbre
+//! cycling, stem macros, and bounce toggle under `Output::Silent`. Also the views of the
+//! Manager around it, and what is noted while a project plays.
 
 use std::{
     fs,
@@ -9,25 +10,37 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::Role;
-use egui_kittest::{Harness, kittest::Queryable};
+use eframe::{
+    App as _,
+    egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Role, pos2, vec2},
+};
+use egui_kittest::{
+    Harness, Node,
+    kittest::{NodeT, Queryable},
+};
 use essentialkit::{
     app::RumbleApp,
     config::{AppPaths, Settings},
     core::{
         audio_engine::{Output, Status},
+        flp_manager::{Phase, Project},
         flp_midi::export_flp_path_midi_zip,
         flp_parser::{CHANNEL_TYPE_GENERATOR, CHANNEL_TYPE_SAMPLER},
         flp_synth::{PreviewMode, SynthTimbre},
         module::Module,
     },
-    ui::flp_preview::SortOrder,
+    ui::{flp_manager::View, flp_preview::SortOrder},
 };
 
 fn launch(data: &Path) -> Harness<'static, RumbleApp> {
+    launch_sized(data, [1360.0, 860.0])
+}
+
+fn launch_sized(data: &Path, size: [f32; 2]) -> Harness<'static, RumbleApp> {
     let paths = AppPaths::rooted_at(data.to_path_buf());
     let mut app = None;
-    Harness::builder().with_size([1360.0, 860.0]).build_ui_state(
+    // Short steps, or two clicks are no double click.
+    Harness::builder().with_step_dt(0.05).with_size(size).build_ui_state(
         move |ui, state: &mut RumbleApp| {
             if app.is_none() {
                 app = Some(());
@@ -202,7 +215,7 @@ fn previews_flp_with_synth_and_real_wav_controls_and_sibling_bounce() {
 
     wait_until(&mut harness, |app| app.audio().flp_player.prepared().is_some());
 
-    assert_eq!(harness.state().current(), Module::FlpPreview);
+    assert_eq!(harness.state().current(), Module::FlpManager);
     assert_eq!(harness.state().audio().flp_player.status(), Status::Playing);
     assert_eq!(harness.state().audio().flp_player.mode(), PreviewMode::Song);
 
@@ -268,7 +281,7 @@ fn previews_flp_with_synth_and_real_wav_controls_and_sibling_bounce() {
     fs::OpenOptions::new().write(true).open(&older_flp).unwrap().set_modified(earlier).unwrap();
 
     let ctx2 = harness.ctx.clone();
-    let cfg_clone = harness.state().settings().flp_scanner.clone();
+    let cfg_clone = harness.state().settings().clone();
     harness.state_mut().flp_preview_mut().refresh_list(&cfg_clone, &ctx2);
     wait_until(&mut harness, |app| app.flp_preview().entry_names().len() >= 3);
     // Default is NewestFirst -> Alpha_Old is last (30 days old)
@@ -292,6 +305,11 @@ fn previews_flp_with_synth_and_real_wav_controls_and_sibling_bounce() {
         vec!["Nested_Beat".to_owned(), "Midnight_144".to_owned(), "Alpha_Old".to_owned()]
     );
 
+    // The shortcut of the page that this was shows the explorer
+    harness.key_press_modifiers(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::P);
+    harness.run_steps(3);
+    assert_eq!(harness.state().flp_manager().view(), View::Folders);
+
     // Click into the `2025` subfolder in the explorer and click `Nested_Beat` to re-open preview
     harness.get_by_role_and_label(Role::Button, "2025").click();
     harness.run_steps(3);
@@ -302,4 +320,306 @@ fn previews_flp_with_synth_and_real_wav_controls_and_sibling_bounce() {
         app.flp_preview().loaded_project().is_some_and(|p| p.project.name() == "Nested_Beat")
     });
     assert!(harness.state().flp_preview().is_preview_open());
+}
+
+/// Valid projects without samples, in a folder of their own.
+fn beats(folder: &Path, names: &[&str]) {
+    fs::create_dir_all(folder).unwrap();
+    for name in names {
+        fs::write(folder.join(format!("{name}.flp")), make_rich_flp("")).unwrap();
+    }
+}
+
+/// Settings as an older version of the app wrote them.
+fn write_settings(data: &Path, text: &str) {
+    fs::create_dir_all(data).unwrap();
+    fs::write(data.join("settings.toml"), text).unwrap();
+}
+
+/// The last button with this name: what is in the window comes after the page.
+fn button<'a>(harness: &'a Harness<'_, RumbleApp>, name: &'a str) -> Node<'a> {
+    harness.get_all_by_role_and_label(Role::Button, name).last().unwrap()
+}
+
+fn click(harness: &mut Harness<'_, RumbleApp>, name: &str) {
+    button(harness, name).click();
+    harness.run_steps(12);
+}
+
+fn mouse(harness: &mut Harness<'_, RumbleApp>, pos: Pos2, button: PointerButton, clicks: usize) {
+    harness.event(Event::PointerMoved(pos));
+    for _ in 0..clicks {
+        for pressed in [true, false] {
+            let modifiers = Modifiers::NONE;
+            harness.event(Event::PointerButton { pos, button, pressed, modifiers });
+        }
+        // The first click can change what the second one falls on.
+        harness.run_steps(2);
+    }
+    harness.run_steps(1);
+}
+
+/// On the name in a row of the list. The phase in the middle has a menu of its own.
+fn on_row(harness: &Harness<'_, RumbleApp>, name: &str) -> Pos2 {
+    button(harness, name).rect().left_center() + vec2(20.0, 0.0)
+}
+
+fn wait_for_scan(harness: &mut Harness<'_, RumbleApp>) {
+    wait_until(harness, |app| !app.flp_manager().is_scanning());
+}
+
+fn wait_for_project(harness: &mut Harness<'_, RumbleApp>, name: &str) {
+    wait_until(harness, |app| {
+        app.flp_preview().loaded_project().is_some_and(|p| p.project.name() == name)
+            && app.audio().flp_player.status() == Status::Playing
+    });
+    assert!(harness.state().flp_preview().is_preview_open());
+}
+
+fn project(harness: &Harness<'_, RumbleApp>, name: &str) -> Project {
+    let mut projects = harness.state().flp_manager().projects().iter();
+    projects.find(|project| project.name() == name).unwrap().clone()
+}
+
+#[test]
+fn projects_are_noted_on_and_stepped_through_while_they_play() {
+    let root = tempfile::tempdir().unwrap();
+    let (data, folder) = (root.path().join("app"), root.path().join("beats"));
+    beats(&folder, &["Amber", "Birch", "Cedar", "Dune"]);
+    // Not played, so it is no part of what the window goes through.
+    fs::write(folder.join("Live Set.als"), "als").unwrap();
+    write_settings(&data, &format!("[flp_manager]\nfolders = ['{}']\n", folder.display()));
+
+    let mut harness = launch(&data);
+    click(&mut harness, "Manager");
+    assert_eq!(harness.state().flp_manager().view(), View::Projects);
+    click(&mut harness, "Scan projects");
+    wait_for_scan(&mut harness);
+    harness.get_by_role_and_label(Role::ComboBox, "Order: Sort: Last changed").click();
+    harness.run_steps(3);
+    click(&mut harness, "Name");
+
+    // The menu of the phase in a row still works, and takes this one out of the filter.
+    harness.get_by_role_and_label(Role::ComboBox, "Phase of Cedar: Idea").click();
+    harness.run_steps(3);
+    click(&mut harness, "Mastering");
+    assert_eq!(project(&harness, "Cedar").phase, Phase::Mastering);
+    assert!(!harness.state().flp_preview().is_preview_open());
+    click(&mut harness, "Idea 4");
+
+    // One click selects, two play.
+    let row = on_row(&harness, "Amber");
+    mouse(&mut harness, row, PointerButton::Primary, 1);
+    harness.get_by_role_and_label(Role::MultilineTextInput, "Notes");
+    assert!(!harness.state().flp_preview().is_preview_open());
+    harness.run_steps(12);
+    mouse(&mut harness, row, PointerButton::Primary, 2);
+    wait_for_project(&mut harness, "Amber");
+    assert_eq!(harness.state().flp_manager().view(), View::Projects);
+
+    click(&mut harness, "Notes");
+    assert!(harness.query_by_role_and_label(Role::Button, "Drums Only").is_none());
+    click(&mut harness, "Mixing");
+    assert_eq!(project(&harness, "Amber").phase, Phase::Mixing);
+
+    harness.get_all_by_role_and_label(Role::MultilineTextInput, "Notes").last().unwrap().click();
+    harness.run_steps(3);
+    harness.event(Event::Text("new".to_owned()));
+    harness.key_press(Key::Space);
+    harness.event(Event::Text(" ".to_owned()));
+    harness.event(Event::Text("hook".to_owned()));
+    harness.key_press(Key::ArrowDown);
+    harness.key_press(Key::Escape);
+    harness.run_steps(3);
+    assert_eq!(project(&harness, "Amber").notes, "new hook");
+    wait_for_project(&mut harness, "Amber");
+
+    // Amber is not among the ideas any more, but the window goes on from it.
+    harness.key_press(Key::ArrowDown);
+    harness.run_steps(2);
+    wait_for_project(&mut harness, "Birch");
+    click(&mut harness, "Arranging");
+    assert_eq!(project(&harness, "Birch").phase, Phase::Arranging);
+    assert_eq!(project(&harness, "Amber").phase, Phase::Mixing);
+    click(&mut harness, "Next beat");
+    wait_for_project(&mut harness, "Dune");
+    click(&mut harness, "Next beat");
+    wait_for_project(&mut harness, "Amber");
+    click(&mut harness, "Previous beat");
+    wait_for_project(&mut harness, "Dune");
+    harness.key_press(Key::Space);
+    harness.run_steps(2);
+    assert_eq!(harness.state().audio().flp_player.status(), Status::Paused);
+
+    // Back to the same list, with what played last beside it.
+    harness.key_press(Key::Escape);
+    harness.run_steps(12);
+    assert!(!harness.state().flp_preview().is_preview_open());
+    assert_eq!(harness.state().flp_manager().view(), View::Projects);
+    harness.get_by_role_and_label(Role::Button, "Idea 2");
+    assert!(harness.query_by_role_and_label(Role::Button, "Birch").is_none());
+    harness.get_by_label(&folder.join("Dune.flp").display().to_string());
+    let row = on_row(&harness, "Dune");
+    mouse(&mut harness, row, PointerButton::Secondary, 1);
+    click(&mut harness, "Preview");
+    wait_for_project(&mut harness, "Dune");
+
+    harness.state_mut().on_exit(None);
+    drop(harness);
+    let harness = launch(&data);
+    let amber = project(&harness, "Amber");
+    assert_eq!((amber.phase, amber.notes.as_str()), (Phase::Mixing, "new hook"));
+}
+
+#[test]
+fn an_unknown_project_is_added_from_the_window() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("inbox");
+    beats(&folder, &["Stray"]);
+    let mut harness = launch(&root.path().join("app"));
+    let ctx = harness.ctx.clone();
+    harness.state_mut().preview_flp(folder.join("Stray.flp"), &ctx);
+    harness.run_steps(2);
+    wait_for_project(&mut harness, "Stray");
+
+    click(&mut harness, "Notes");
+    harness.get_by_label("“Stray” is not in the Manager yet.");
+    click(&mut harness, "Add its folder");
+    wait_for_scan(&mut harness);
+    assert_eq!(harness.state().settings().flp_manager.folders, [folder.clone()]);
+    click(&mut harness, "Finished");
+    assert_eq!(project(&harness, "Stray").phase, Phase::Finished);
+    wait_for_project(&mut harness, "Stray");
+
+    // A file that came after the scan. Its folder is there already.
+    beats(&folder, &["Fresh"]);
+    harness.state_mut().preview_flp(folder.join("Fresh.flp"), &ctx);
+    harness.run_steps(2);
+    wait_for_project(&mut harness, "Fresh");
+    // The page behind the window says it too.
+    assert_eq!(harness.query_all_by_label("“Fresh” is not in the list yet.").count(), 2);
+    click(&mut harness, "Scan again");
+    wait_for_scan(&mut harness);
+    click(&mut harness, "Mixing");
+    assert_eq!(project(&harness, "Fresh").phase, Phase::Mixing);
+    assert_eq!(harness.state().settings().flp_manager.folders, [folder]);
+}
+
+#[test]
+fn settings_of_the_old_page_open_the_manager() {
+    let root = tempfile::tempdir().unwrap();
+    let (data, folder) = (root.path().join("app"), root.path().join("beats"));
+    beats(&folder, &["Amber"]);
+    let text = format!(
+        "last_page = \"flp_preview\"\nscale_percent = 90\n[flp_scanner]\nflp_dirs = ['{}']\n\
+         [shortcuts]\nflp_preview = \"Ctrl+Shift+U\"\n",
+        folder.display()
+    );
+    write_settings(&data, &text);
+    let mut harness = launch(&data);
+    harness.run_steps(3);
+    assert_eq!(harness.state().current(), Module::FlpManager);
+    assert_eq!(harness.state().flp_manager().view(), View::Projects);
+    let settings = harness.state().settings();
+    assert_eq!((settings.scale_percent, settings.flp_scanner.flp_dirs.len()), (90, 1));
+    assert!(!data.join("settings.toml.invalid").exists());
+
+    // The folders of the Scanner are there to browse, as they were.
+    let keys = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Num2);
+    harness.key_press_modifiers(keys, Key::U);
+    harness.run_steps(12);
+    assert_eq!(harness.state().current(), Module::FlpManager);
+    assert_eq!(harness.state().flp_manager().view(), View::Folders);
+    assert_eq!(harness.state().flp_preview().current_dir(), Some(folder.as_path()));
+    assert!(harness.state().settings().flp_manager.folders.is_empty());
+    click(&mut harness, "Amber");
+    wait_for_project(&mut harness, "Amber");
+    click(&mut harness, "Close");
+    assert_eq!(harness.state().flp_manager().view(), View::Folders);
+    harness.get_by_label("“Amber” is not in the Manager yet.");
+    // Leaves the page and comes back to the same view.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Num2);
+    harness.key_press_modifiers(keys, Key::M);
+    harness.run_steps(3);
+    assert_eq!(harness.state().current(), Module::FlpManager);
+    assert_eq!(harness.state().flp_manager().view(), View::Folders);
+}
+
+/// Every button and text field that is inside `area`, or partly.
+fn controls_in(harness: &Harness<'_, RumbleApp>, area: Rect) -> Vec<(String, Rect)> {
+    let is_control = |role| {
+        matches!(role, Role::Button | Role::ComboBox | Role::TextInput | Role::MultilineTextInput)
+    };
+    let nodes = harness.query_all_by(|node| is_control(node.role()));
+    nodes
+        .map(|node| (node.accesskit_node().label().unwrap_or_default(), node.rect()))
+        .filter(|(_, rect)| rect.intersects(area))
+        .collect()
+}
+
+#[test]
+fn both_views_and_the_window_fit_into_small_windows() {
+    let long = "Late Summer Feeling with Mia (new hook, vocals v3, final final mix)";
+    for size in [[1280.0, 800.0], [1000.0, 700.0], [880.0, 540.0]] {
+        let root = tempfile::tempdir().unwrap();
+        let (data, folder) = (root.path().join("app"), root.path().join("beats"));
+        beats(&folder, &["Amber", long]);
+        write_settings(&data, &format!("[flp_manager]\nfolders = ['{}']\n", folder.display()));
+        let mut harness = launch_sized(&data, size);
+        click(&mut harness, "Manager");
+        click(&mut harness, "Scan projects");
+        wait_for_scan(&mut harness);
+        let page = Rect::from_min_max(pos2(240.0, 0.0), pos2(size[0], size[1]));
+        let is_narrow = size[0] < 1100.0;
+
+        let check = |harness: &Harness<'_, RumbleApp>, what: &str| {
+            let all = controls_in(harness, page);
+            for (at, (name, rect)) in all.iter().enumerate() {
+                assert!(rect.right() <= size[0] - 12.0, "{what} at {size:?}: {name} {rect}");
+                for (other, place) in &all[at + 1..] {
+                    // Fields and menus are inside their row.
+                    let inside = rect.contains_rect(*place) || place.contains_rect(*rect);
+                    let both = rect.shrink(1.0).intersect(place.shrink(1.0));
+                    assert!(inside || !both.is_positive(), "{what} at {size:?}: {name}, {other}");
+                }
+            }
+        };
+        check(&harness, "projects");
+
+        // The second click falls on what the first one has put there.
+        let row = on_row(&harness, long);
+        mouse(&mut harness, row, PointerButton::Primary, 2);
+        wait_for_project(&mut harness, long);
+        assert_eq!(project(&harness, long).phase, Phase::Idea);
+        click(&mut harness, "Notes");
+        click(&mut harness, "Mixing");
+        assert_eq!(project(&harness, long).phase, Phase::Mixing);
+        click(&mut harness, "Close");
+        harness.get_by_role_and_label(Role::ComboBox, &format!("Phase of {long}: Mixing"));
+
+        // One click shows the project, instead of the list if there is no room for both.
+        let row = on_row(&harness, "Amber");
+        mouse(&mut harness, row, PointerButton::Primary, 1);
+        harness.run_steps(12);
+        check(&harness, "a project");
+        harness.get_by_role_and_label(Role::TextInput, "Deadline");
+        assert_eq!(harness.query_by_role_and_label(Role::Button, long).is_none(), is_narrow);
+
+        click(&mut harness, "Folders");
+        check(&harness, "folders");
+        click(&mut harness, long);
+        wait_for_project(&mut harness, long);
+        click(&mut harness, "Close");
+        // Back at the files, and the notes are one click away.
+        assert!(button(&harness, "Amber").rect().is_positive());
+        if is_narrow {
+            click(&mut harness, "Notes on the selected project");
+            check(&harness, "a project of a folder");
+            click(&mut harness, "Mastering");
+            assert_eq!(project(&harness, long).phase, Phase::Mastering);
+            click(&mut harness, "Back to the folders");
+        }
+        button(&harness, "Amber");
+    }
 }

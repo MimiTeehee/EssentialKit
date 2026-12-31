@@ -1,6 +1,6 @@
 //! The Manager page: how far along every project is, whatever DAW it was made
-//! with, and the notes, to-dos and deadline that belong to it. Project files are
-//! only read.
+//! with, and the notes, to-dos and deadline that belong to it. A second view browses
+//! the folders, and FL Studio projects can be played. Project files are only read.
 
 use std::{
     cmp::Reverse,
@@ -18,11 +18,11 @@ use eframe::egui::{
 };
 
 use super::{
-    Action, PageContext, glass,
+    Action, PageContext, flp_preview, glass,
     sf_svg::SfSymbol,
     theme::{self, Palette},
     widgets::{
-        checkbox, checkbox_box, choice, combo, empty_state, page_header, primary_button,
+        checkbox, checkbox_box, choice, combo, empty_state, page_row, primary_button,
         section_title,
     },
 };
@@ -31,6 +31,7 @@ use crate::{
     core::{
         flp_analyzer::SimpleDate,
         flp_manager::{Phase, Project, Projects, ScanEvent, ScanJob, Todo},
+        flp_parser::is_backup_flp,
         importer::now,
         module::Module,
     },
@@ -43,6 +44,15 @@ const ROW_END: f32 = 318.0;
 const SCROLL_BAR: f32 = 10.0;
 /// An example would look like a value that was found in the file.
 const UNKNOWN: &str = "–";
+/// The longest time between the clicks of a double click, in seconds.
+const DOUBLE_CLICK: f64 = 0.35;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum View {
+    #[default]
+    Projects,
+    Folders,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Sort {
@@ -104,7 +114,17 @@ pub struct State {
     filter: Filter,
     rows: Rows,
     open: Option<usize>,
+    /// Selected like `open`, but not one of the projects.
+    unknown: Option<PathBuf>,
     drafts: Drafts,
+    view: View,
+    /// Without room for both, the selected project is shown and not the view.
+    details: bool,
+    /// When a click on a row did that.
+    details_since: f64,
+    /// What the preview goes through, if it was opened over the projects. It stays the
+    /// same while they are listened to, whatever is changed about them.
+    playlist: Option<Vec<PathBuf>>,
     show_options: bool,
     type_draft: String,
 }
@@ -123,6 +143,15 @@ impl State {
 
     pub fn projects(&self) -> &[Project] {
         self.projects.all()
+    }
+
+    pub fn view(&self) -> View {
+        self.view
+    }
+
+    pub fn set_view(&mut self, view: View) {
+        self.view = view;
+        self.details = false;
     }
 
     pub fn is_scanning(&self) -> bool {
@@ -191,12 +220,15 @@ impl State {
                     self.problem = Some(format!("These folders could not be opened: {folders}"));
                 }
                 // The places in the list change.
-                let open = self.open.and_then(|index| self.projects().get(index));
-                let open = open.map(|project| project.path.clone());
+                let open = self.selected().map(|(_, project)| project.path);
                 self.projects.merge(scan);
-                let place = |path| self.projects().iter().position(|p| p.path == path);
-                self.open = open.and_then(place);
                 self.rows.made_for = None;
+                if let Some(path) = open {
+                    self.open = self.place(&path);
+                    self.unknown = (self.open.is_none() && path.exists()).then_some(path);
+                } else if let Some(path) = self.unknown.take() {
+                    self.select(path);
+                }
             }
             Ok(None) => {}
             Err(()) => self.problem = Some("The scan stopped because of an error.".to_owned()),
@@ -208,7 +240,35 @@ impl State {
         self.rows.made_for = None;
     }
 
+    fn place(&self, path: &Path) -> Option<usize> {
+        let wanted = key(path);
+        self.projects().iter().position(|project| key(&project.path) == wanted)
+    }
+
+    fn selected(&self) -> Option<(usize, Project)> {
+        self.open.and_then(|index| Some((index, self.projects().get(index)?.clone())))
+    }
+
+    /// Selects the project of a file, whether it is known here or not.
+    fn select(&mut self, path: PathBuf) {
+        if let Some(index) = self.place(&path) {
+            self.open(index);
+        } else {
+            self.open = None;
+            self.unknown = Some(path);
+        }
+    }
+
+    /// The projects in the list that can be played.
+    fn playable(&mut self) -> Vec<PathBuf> {
+        self.update_rows();
+        let listed = self.rows.order.iter().map(|&index| &self.projects.all()[index]);
+        let there = listed.filter(|project| is_flp(&project.path) && !project.missing);
+        there.map(|project| project.path.clone()).collect()
+    }
+
     fn open(&mut self, index: usize) {
+        self.unknown = None;
         if self.open == Some(index) {
             return;
         }
@@ -256,6 +316,15 @@ impl State {
         let daws = projects.iter().map(|project| project.daw.clone()).collect();
         self.rows = Rows { made_for: Some(filter.clone()), order, counts, daws };
     }
+}
+
+/// For comparing paths like Windows does, which ignores capitals.
+pub(super) fn key(path: &Path) -> PathBuf {
+    path.to_string_lossy().to_lowercase().into()
+}
+
+fn is_flp(path: &Path) -> bool {
+    path.extension().is_some_and(|ending| ending.eq_ignore_ascii_case("flp"))
 }
 
 /// Dates are written so that they sort like text.
@@ -316,8 +385,59 @@ fn bpm_text(bpm: f64) -> String {
     format!("{} BPM", (bpm * 100.0).round() / 100.0)
 }
 
-pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
-    page_header(ui, cx.palette, Module::FlpManager);
+pub fn show(
+    state: &mut State,
+    preview: &mut flp_preview::State,
+    ui: &mut Ui,
+    cx: &mut PageContext<'_>,
+) {
+    if let Some(path) = preview.take_opened() {
+        state.select(path);
+    }
+    if preview.is_preview_open() {
+        ui.disable();
+    }
+    head_row(state, ui, cx.palette);
+    page(state, preview, ui, cx);
+
+    if !preview.is_preview_open() {
+        state.playlist = None;
+        return;
+    }
+    if state.view == View::Projects && state.playlist.is_none() {
+        state.playlist = Some(state.playable());
+    }
+    flp_preview::window(preview, state, ui.ctx(), cx);
+    if preview.wants_step() {
+        let playlist = state.playlist.clone().unwrap_or_else(|| preview.playlist());
+        preview.step(&playlist, cx.settings, ui.ctx());
+    }
+}
+
+/// The title of the page, with the choice between its views.
+fn head_row(state: &mut State, ui: &mut Ui, palette: Palette) {
+    page_row(ui, |ui| {
+        ui.heading(Module::FlpManager.title());
+        ui.add_space(8.0);
+        let (id, names) = (Id::unique("flp_manager_views"), ["Projects", "Folders"]);
+        let active = usize::from(state.view == View::Folders);
+        let clicked =
+            theme::draw_segmented_glass_tabs(ui, id, &names, active, 168.0, 30.0, palette);
+        if let Some(tab) = clicked {
+            state.set_view(if tab == 1 { View::Folders } else { View::Projects });
+        }
+        ui.add_space(8.0);
+        let summary = RichText::new(Module::FlpManager.summary()).color(palette.muted);
+        ui.add(Label::new(summary).truncate());
+    });
+}
+
+fn page(
+    state: &mut State,
+    preview: &mut flp_preview::State,
+    ui: &mut Ui,
+    cx: &mut PageContext<'_>,
+) {
     let palette = cx.palette;
     Panel::top("flp_manager_controls")
         .resizable(false)
@@ -331,11 +451,13 @@ pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             });
         });
 
-    if state.projects().is_empty() {
+    if state.view == View::Projects && state.projects().is_empty() {
         glass::main_sheet(ui, palette, Margin::ZERO, |ui| nothing_here(state, ui, cx));
         return;
     }
-    if ui.available_width() > 760.0 {
+    let is_selected = state.open.is_some() || state.unknown.is_some();
+    let narrow = ui.available_width() <= 760.0;
+    if !narrow {
         // The scroll bar is in the margin.
         let margin = Margin { left: 10, right: 4, ..glass::SHEET };
         let frame = Frame::new()
@@ -350,18 +472,61 @@ pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                 glass::behind(ui, palette, margin);
                 inspector(state, ui, cx);
             });
-    } else if state.open.is_some() {
+    } else if state.details && is_selected {
         // There is no room for both, so the project takes the place of the list.
         glass::main_sheet(ui, palette, Margin::ZERO, |ui| {
-            if capsule(ui, palette, Some(SfSymbol::ArrowLeft), "All projects", false).clicked() {
-                state.open = None;
+            let back = match state.view {
+                View::Projects => "All projects",
+                View::Folders => "Back to the folders",
+            };
+            if capsule(ui, palette, Some(SfSymbol::ArrowLeft), back, false).clicked() {
+                state.details = false;
             }
             ui.add_space(6.0);
             inspector(state, ui, cx);
+            second_click(state, ui, cx);
         });
         return;
     }
-    glass::main_sheet(ui, palette, Margin::ZERO, |ui| list(state, ui, palette));
+    glass::main_sheet(ui, palette, Margin::ZERO, |ui| match state.view {
+        View::Projects => list(state, ui, cx),
+        View::Folders => {
+            if narrow && is_selected {
+                let symbol = Some(SfSymbol::CheckmarkCircle);
+                if capsule(ui, palette, symbol, "Notes on the selected project", false).clicked() {
+                    state.details = true;
+                }
+                ui.add_space(6.0);
+            }
+            let open = state.open.and_then(|index| state.projects().get(index));
+            let selected = open.map(|project| project.path.as_path()).or(state.unknown.as_deref());
+            flp_preview::browser(preview, selected, ui, cx);
+        }
+    });
+}
+
+/// The first click of a double click on a row has put the project in place of the list.
+/// The second one still plays it, and must not press what is there now.
+fn second_click(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
+    if ui.input(|input| input.time) - state.details_since > DOUBLE_CLICK {
+        return;
+    }
+    let id = Id::unique("flp_manager_second_click");
+    let cover = ui.interact(ui.max_rect(), id, Sense::click());
+    ui.ctx().request_repaint_after(Duration::from_secs_f64(DOUBLE_CLICK));
+    if cover.double_clicked()
+        && let Some((index, project)) = state.selected()
+    {
+        play(state, cx, index, &project.path);
+        state.details = false;
+    }
+}
+
+/// Opens the preview of an FL Studio project.
+fn play(state: &mut State, cx: &mut PageContext<'_>, index: usize, path: &Path) {
+    if is_flp(path) && is_there(state, cx, index, path) {
+        cx.actions.push(Action::PreviewFlp(path.to_path_buf()));
+    }
 }
 
 fn capsule(
@@ -532,7 +697,8 @@ fn nothing_here(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     }
 }
 
-fn list(state: &mut State, ui: &mut Ui, palette: Palette) {
+fn list(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
+    let palette = cx.palette;
     // Twice: first for the counts in the filters, then for what they were set to.
     state.update_rows();
     filters(state, ui, palette);
@@ -548,14 +714,20 @@ fn list(state: &mut State, ui: &mut Ui, palette: Palette) {
         });
         return;
     }
-    let text = format!("Showing {shown} of {}", format::count(all, "project", "projects"));
-    ui.label(RichText::new(text).small().color(palette.muted));
+    ui.horizontal(|ui| {
+        let text = format!("Showing {shown} of {}", format::count(all, "project", "projects"));
+        ui.label(RichText::new(text).small().color(palette.muted));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let hint = "Double-click an FL Studio project to preview it";
+            ui.add(Label::new(RichText::new(hint).small().color(palette.muted)).truncate());
+        });
+    });
     ui.separator();
     ScrollArea::vertical().id_salt("flp_manager_rows").auto_shrink(false).show_rows(
         ui,
         ROW,
         shown,
-        |ui, range| rows(state, ui, palette, range),
+        |ui, range| rows(state, ui, cx, range),
     );
 }
 
@@ -594,7 +766,8 @@ fn filters(state: &mut State, ui: &mut Ui, palette: Palette) {
     }
 }
 
-fn rows(state: &mut State, ui: &mut Ui, palette: Palette, range: Range<usize>) {
+fn rows(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, range: Range<usize>) {
+    let palette = cx.palette;
     let (now, today) = (now(), today());
     for at in range {
         let index = state.rows.order[at];
@@ -653,11 +826,26 @@ fn rows(state: &mut State, ui: &mut Ui, palette: Palette, range: Range<usize>) {
                 });
             });
         });
+        let mut wants_preview = response.double_clicked();
+        if is_flp(&project.path) {
+            response.context_menu(|ui| {
+                if ui.button("Preview").clicked() {
+                    wants_preview = true;
+                    ui.close();
+                }
+            });
+        }
+        let path = wants_preview.then(|| project.path.clone());
         if phase != project.phase {
             state.change(index, |project| project.set_phase(phase));
         }
         if response.clicked() {
             state.open(index);
+            state.details = true;
+            state.details_since = ui.input(|input| input.time);
+        }
+        if let Some(path) = path {
+            play(state, cx, index, &path);
         }
     }
 }
@@ -690,10 +878,13 @@ fn steps(ui: &mut Ui, palette: Palette, phase: Phase) {
 
 fn inspector(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     let palette = cx.palette;
-    let open = state.open.and_then(|index| Some((index, state.projects().get(index)?.clone())));
-    let Some((index, project)) = open else {
-        let text = "Select a project to see its notes, to-dos and deadline.";
-        ui.label(RichText::new(text).color(palette.muted));
+    let Some((index, project)) = state.selected() else {
+        if let Some(path) = state.unknown.clone() {
+            not_listed(state, &path, ui, cx);
+        } else {
+            let text = "Select a project to see its notes, to-dos and deadline.";
+            ui.label(RichText::new(text).color(palette.muted));
+        }
         return;
     };
     // An id for each project, or undoing text in one would bring back that of another.
@@ -708,19 +899,82 @@ fn inspector(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             ui.separator();
             todos(state, ui, palette, index, &project);
             ui.separator();
-            let label = ui.label(RichText::new("Notes").color(palette.muted));
-            let mut notes = project.notes.clone();
-            let edit = TextEdit::multiline(&mut notes)
-                .id_salt("notes")
-                .hint_text("Lyrics, ideas, what is missing…")
-                .desired_rows(6)
-                .desired_width(f32::INFINITY)
-                .margin(Margin::symmetric(8, 6));
-            if ui.add(edit).labelled_by(label.id).changed() {
-                state.change(index, |project| project.notes = notes);
-            }
+            notes(state, ui, palette, index, &project);
         });
     });
+}
+
+/// The same for the project that the preview window plays, without what is about its
+/// file. `path` is that of the project.
+pub(super) fn notes_on(state: &mut State, path: &Path, ui: &mut Ui, cx: &mut PageContext<'_>) {
+    let palette = cx.palette;
+    let Some((index, project)) = state.selected() else {
+        ui.add_space(4.0);
+        return not_listed(state, path, ui, cx);
+    };
+    ui.push_id(("preview", &project.path), |ui| {
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.set_max_width(ui.available_width() - SCROLL_BAR);
+            ui.spacing_mut().item_spacing = vec2(20.0, 10.0);
+            ui.columns_const(|[left, right]| {
+                for side in [&mut *left, &mut *right] {
+                    side.spacing_mut().item_spacing.x = 8.0;
+                }
+                progress(state, left, palette, index, &project);
+                left.separator();
+                todos(state, left, palette, index, &project);
+                notes(state, right, palette, index, &project);
+            });
+        });
+    });
+}
+
+/// Says why there is nothing to note about a file, and offers the way to change that.
+fn not_listed(state: &mut State, path: &Path, ui: &mut Ui, cx: &mut PageContext<'_>) {
+    let palette = cx.palette;
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let settings = &mut cx.settings.flp_manager;
+    let file = key(path);
+    let is_inside = settings.folders.iter().any(|folder| file.starts_with(key(folder)));
+    let text = if is_backup_flp(path) {
+        format!("“{name}” is a backup. The Manager leaves those out.")
+    } else if !is_inside {
+        format!("“{name}” is not in the Manager yet.")
+    } else if state.is_scanning() {
+        format!("The scan is still looking for “{name}”.")
+    } else {
+        format!("“{name}” is not in the list yet.")
+    };
+    ui.add(Label::new(RichText::new(text).color(palette.muted)).wrap());
+    if is_backup_flp(path) || (is_inside && state.is_scanning()) {
+        return;
+    }
+    ui.add_space(4.0);
+    if is_inside {
+        if capsule(ui, palette, Some(SfSymbol::MagnifyingGlass), "Scan again", false).clicked() {
+            state.scan(settings, ui.ctx());
+        }
+    } else if let Some(folder) = path.parent()
+        && capsule(ui, palette, Some(SfSymbol::Plus), "Add its folder", false)
+            .on_hover_text(folder.display().to_string())
+            .clicked()
+    {
+        state.add_folders(vec![folder.to_path_buf()], settings, ui.ctx());
+    }
+}
+
+fn notes(state: &mut State, ui: &mut Ui, palette: Palette, index: usize, project: &Project) {
+    let label = ui.label(RichText::new("Notes").color(palette.muted));
+    let mut notes = project.notes.clone();
+    let edit = TextEdit::multiline(&mut notes)
+        .id_salt("notes")
+        .hint_text("Lyrics, ideas, what is missing…")
+        .desired_rows(6)
+        .desired_width(f32::INFINITY)
+        .margin(Margin::symmetric(8, 6));
+    if ui.add(edit).labelled_by(label.id).changed() {
+        state.change(index, |project| project.notes = notes);
+    }
 }
 
 /// What the project is, and what can be done with its file.
@@ -750,11 +1004,10 @@ fn head(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, index: usize, 
         {
             cx.actions.push(Action::Report(format!("The folder could not be opened: {error}")));
         }
-        if path.extension().is_some_and(|ending| ending.eq_ignore_ascii_case("flp"))
-            && ui.button("Preview").on_hover_text("Listen to it in FLP Preview").clicked()
-            && is_there(state, cx, index, path)
+        if is_flp(path)
+            && ui.button("Preview").on_hover_text("Listen to it without FL Studio").clicked()
         {
-            cx.actions.push(Action::PreviewFlp(path.clone()));
+            play(state, cx, index, path);
         }
         let (text, hover) = if project.hidden {
             ("Show again", "Puts the project back in the list")
