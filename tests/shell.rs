@@ -33,7 +33,7 @@ fn launch_sized(data: &Path, size: [f32; 2]) -> Harness<'static, RumbleApp> {
         },
         RumbleApp::new(
             &Default::default(),
-            AppPaths::rooted_at(data.to_path_buf()),
+            AppPaths::rooted_at(data.join("unused")),
             Default::default(),
             Output::Silent,
         ),

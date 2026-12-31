@@ -4,6 +4,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    fs::{File, TryLockError},
     io,
     path::{Path, PathBuf},
     sync::{
@@ -141,6 +142,17 @@ impl Project {
     }
 }
 
+fn lock(file: &Path) -> Result<File, TryLockError> {
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder).map_err(TryLockError::Error)?;
+    }
+    let lock = file.with_extension("lock");
+    let lock = File::options().write(true).create(true).truncate(false).open(lock);
+    let lock = lock.map_err(TryLockError::Error)?;
+    lock.try_lock()?;
+    Ok(lock)
+}
+
 /// Windows compares paths without case.
 fn key(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
@@ -155,8 +167,11 @@ struct Stored {
 /// All projects that are known, and the file they are kept in.
 #[derive(Debug, Default)]
 pub struct Projects {
-    /// `None` when the file is there but can't be read, so it is left alone.
+    /// `None` when the file is there but can't be read, or another window has
+    /// it, so it is left alone.
     file: Option<PathBuf>,
+    /// Held as long as this is open, so that no other window writes the file.
+    lock: Option<File>,
     list: Vec<Project>,
     /// Since when there are changes that are not stored.
     changed: Option<Instant>,
@@ -167,9 +182,24 @@ impl Projects {
     /// that isn't valid is kept as a copy.
     pub fn load(file: &Path) -> (Self, Option<String>) {
         let mut projects = Self { file: Some(file.to_path_buf()), ..Self::default() };
+        let in_use = match lock(file) {
+            Ok(lock) => {
+                projects.lock = Some(lock);
+                None
+            }
+            Err(TryLockError::WouldBlock) => {
+                projects.file = None;
+                Some("The app is open in another window, which keeps the FLP Manager's notes. Changes to them in this window are not saved.".to_owned())
+            }
+            // Some drives can't lock. The notes are kept there all the same.
+            Err(TryLockError::Error(error)) => {
+                tracing::warn!(%error, path = %file.display(), "projects not locked");
+                None
+            }
+        };
         let text = match std::fs::read_to_string(file) {
             Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return (projects, None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return (projects, in_use),
             Err(error) => {
                 tracing::error!(%error, path = %file.display(), "projects not read");
                 projects.file = None;
@@ -182,7 +212,7 @@ impl Projects {
         match toml::from_str::<Stored>(&text) {
             Ok(stored) => {
                 projects.list = stored.projects;
-                (projects, None)
+                (projects, in_use)
             }
             Err(error) => {
                 tracing::error!(%error, path = %file.display(), "projects are not valid");
@@ -197,6 +227,11 @@ impl Projects {
                 (projects, Some(text))
             }
         }
+    }
+
+    /// Whether changes are stored at all.
+    pub fn is_stored(&self) -> bool {
+        self.file.is_some()
     }
 
     pub fn all(&self) -> &[Project] {
@@ -489,7 +524,10 @@ fn scan(
         let Ok(about) = std::fs::metadata(&path) else { continue };
         let size = if about.is_dir() { size_of(&path) } else { about.len() };
         let modified = seconds(about.modified());
-        let before = known.get(&key(&path)).filter(|k| k.size == size && k.modified == modified);
+        // One that nothing is known of may just have been in use.
+        let before = known.get(&key(&path)).filter(|k| {
+            k.size == size && k.modified == modified && k.metadata != Metadata::default()
+        });
         let metadata = before.map(|k| k.metadata.clone()).unwrap_or_else(|| daw_files::read(&path));
         scan.found.push(Found { path, daw, size, modified, metadata });
     }
@@ -592,6 +630,50 @@ mod tests {
     }
 
     #[test]
+    fn a_second_window_leaves_the_notes_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("data/flp-manager.toml");
+        for name in ["a.flp", "b.flp"] {
+            fs::write(dir.path().join(name), name).unwrap();
+        }
+        let (mut first, problem) = Projects::load(&file);
+        assert!(problem.is_none() && first.is_stored());
+        run(&[dir.path()], &[], &mut first);
+        first.change(0, |project| project.notes = "first".to_owned());
+        first.store(true).unwrap();
+
+        let (mut second, problem) = Projects::load(&file);
+        assert!(problem.unwrap().contains("another window"));
+        assert_eq!(second.all(), first.all(), "it can still show them");
+        second.change(1, |project| project.notes = "second".to_owned());
+        second.store(true).unwrap();
+        assert!(!second.is_stored());
+        assert!(!fs::read_to_string(&file).unwrap().contains("second"));
+
+        drop(first);
+        let (third, problem) = Projects::load(&file);
+        assert!(problem.is_none() && third.is_stored());
+        assert_eq!(third.all()[0].notes, "first");
+    }
+
+    #[test]
+    fn a_file_that_told_nothing_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.rpp"), "<REAPER_PROJECT 0.1 \"7.0\"\n  TEMPO 93 4 4\n>\n").unwrap();
+        let mut projects = Projects::default();
+        run(&[dir.path()], &[], &mut projects);
+        assert_eq!(projects.all()[0].bpm(), Some(93.0));
+        // As if it had been in use the first time.
+        projects.change(0, |project| project.metadata = Metadata::default());
+        run(&[dir.path()], &[], &mut projects);
+        assert_eq!(projects.all()[0].bpm(), Some(93.0));
+        // Others are not, because that takes long.
+        projects.change(0, |project| project.metadata.bpm = Some(1.0));
+        run(&[dir.path()], &[], &mut projects);
+        assert_eq!(projects.all()[0].bpm(), Some(1.0));
+    }
+
+    #[test]
     fn notes_are_stored_and_a_broken_file_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("data/flp-manager.toml");
@@ -607,8 +689,10 @@ mod tests {
         });
         assert!(projects.store(false).unwrap().is_some(), "not yet");
         assert!(projects.store(true).unwrap().is_none());
+        drop(projects.lock.take());
         let (again, _) = Projects::load(&file);
         assert_eq!(again.all(), projects.all());
+        drop(again);
 
         fs::write(&file, "projects = [broken").unwrap();
         let (empty, problem) = Projects::load(&file);

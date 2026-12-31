@@ -41,7 +41,7 @@ fn launch(data: &Path, size: [f32; 2]) -> App {
         },
         RumbleApp::new(
             &Default::default(),
-            AppPaths::rooted_at(data.to_path_buf()),
+            AppPaths::rooted_at(data.join("unused")),
             Default::default(),
             Output::Silent,
         ),
@@ -306,6 +306,32 @@ fn notes_of_a_removed_file_stay_until_they_are_removed() {
     open(&mut harness, "Midnight");
     click(&mut harness, "Remove from list");
     assert!(!is_listed(&harness, "Midnight") && is_listed(&harness, "Opener"));
+
+    // A scan would find this one again, unless its folder is not looked through any more.
+    choose(&mut harness, "Phase of Opener: Idea", "Mixing");
+    open(&mut harness, "Opener");
+    assert!(!is_listed(&harness, "Remove from list"));
+    click(&mut harness, "All projects");
+    click(&mut harness, "music");
+    wait_for_scan(&mut harness);
+    open(&mut harness, "Opener");
+    assert!(!project(&harness, "Opener").missing);
+    click(&mut harness, "Remove from list");
+    assert!(harness.state().flp_manager().projects().is_empty());
+    assert!(folder.join("Album/Opener.cpr").is_file());
+}
+
+#[test]
+fn a_second_window_says_that_it_keeps_no_notes() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = music(root.path());
+    let data = root.path().join("app");
+    let mut first = launch(&data, [1280.0, 800.0]);
+    drop_folder(&mut first, &folder);
+    assert!(first.query_by_label_contains("made here are not saved").is_none());
+    let second = launch(&data, [1280.0, 800.0]);
+    second.get_by_label_contains("The app is open in another window");
+    second.get_by_label_contains("made here are not saved");
 }
 
 #[test]

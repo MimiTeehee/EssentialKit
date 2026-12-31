@@ -147,7 +147,9 @@ waveform at the position of the player (`Audio::poll`).
 `Library` holds a project in memory and writes each change to SQLite before
 changing memory. Only the GUI thread touches it. The importer runs on a worker
 and sends batches of samples back over a channel. The project file stays locked
-while it is open, so two windows can't edit one project. `user_version` in the
+while it is open, so two windows can't edit one project. The FLP Manager's
+notes have `flp-manager.lock` for the same reason: a second window shows them but
+doesn't write them. `user_version` in the
 file is the schema version: raise it, and add a migration, when tables change.
 
 The folder structure is one value, `Structure`. A change replaces it as a whole,

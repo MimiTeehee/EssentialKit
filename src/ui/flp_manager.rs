@@ -445,6 +445,10 @@ fn controls(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     if changed {
         state.scan(settings, ui.ctx());
     }
+    if !state.projects.is_stored() {
+        let text = "Notes and changes made here are not saved. Close other windows of the app, and start it again.";
+        ui.label(RichText::new(text).color(palette.error));
+    }
     if let Some(problem) = &state.problem {
         ui.label(RichText::new(problem).color(palette.error));
     }
@@ -761,7 +765,10 @@ fn head(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, index: usize, 
             state.change(index, |project| project.hidden = !project.hidden);
         }
         let hover = "Takes the project off the list for good. Its notes and to-dos go too";
-        if project.missing && ui.button("Remove from list").on_hover_text(hover).clicked() {
+        // The next scan would find any other again.
+        let folders = &cx.settings.flp_manager.folders;
+        let can_go = project.missing || !folders.iter().any(|folder| path.starts_with(folder));
+        if can_go && ui.button("Remove from list").on_hover_text(hover).clicked() {
             state.projects.forget(index);
             state.rows.made_for = None;
             state.open = None;
