@@ -73,6 +73,7 @@ integration tests can use the engines and the shell without opening a window.
         icon_browser.rs the window for choosing an icon
         project.rs  new project, import, undo and report windows, progress bars
         player.rs   playback buttons and waveform drawing
+        audio_trim.rs   the trim handles and lengths on the audio page
         rule_editor.rs  the naming rules inside the Bulk Renamer
         folder_templates.rs  folder structures on the Templates page
         folder_colors.rs  solid colors and gradients in the NFO Editor

@@ -25,6 +25,7 @@ pub mod widgets;
 pub mod win_glass;
 
 mod audio_preview;
+mod audio_trim;
 mod bulk_folders;
 pub mod cover;
 mod dashboard;
