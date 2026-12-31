@@ -13,7 +13,7 @@ use super::{
     export_engine::{Finding, Kit, KitFolder, KitImage, KitSample, NfoPlace},
     folder_engine::{Folder, FolderError, FolderTemplate, Structure},
     image_engine,
-    library::{Library, NameSource},
+    library::{Library, NameSource, TrimSource},
     naming_engine::{Namer, Template, split_extension},
     nfo_engine::{self, Field, Level, Nfo, NfoTemplate},
     query::natural_order,
@@ -414,6 +414,7 @@ fn name_sample(
 ) -> KitSample {
     let current = &sample.info.name;
     let trim = library.trim_of(sample);
+    let own = library.trim_and_source(sample).is_some_and(|(_, by)| by == TrimSource::Sample);
     let named = |name: &str| if trim.is_some() { as_wav(name) } else { name.to_owned() };
     let mut found = KitSample {
         id: sample.id,
@@ -421,6 +422,7 @@ fn name_sample(
         name: named(current),
         proposal: None,
         trim,
+        or_whole: !own,
     };
     let Some(namer) = namer else { return found };
     let source = match library.naming().map(|naming| naming.source).unwrap_or_default() {

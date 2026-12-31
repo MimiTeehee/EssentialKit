@@ -966,7 +966,7 @@ fn tree(state: &mut State, ui: &mut Ui, palette: Palette) {
                 Content::Sample(source) | Content::Image(source) => {
                     response.on_hover_text(format!("Copied from {}", source.display()));
                 }
-                Content::TrimmedSample(source, trim) => {
+                Content::TrimmedSample(source, trim, _) => {
                     let (start, end) = (trim.start_seconds(), trim.end_seconds());
                     let source = source.display();
                     let text = format!("Made from {source}, from {start:.3} s up to {end:.3} s");

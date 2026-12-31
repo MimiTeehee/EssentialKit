@@ -256,7 +256,7 @@ fn trimmed_samples_that_end_up_with_one_name_are_numbered() {
 
 #[test]
 fn a_sample_that_can_not_be_trimmed_stops_the_export() {
-    let mut setup = Setup::new(&["Kick 1.wav", "Kick 2.wav", "Kick 3.wav"]);
+    let mut setup = Setup::new(&["Kick 1.wav", "Kick 2.wav", "Kick 3.wav", "Kick 4.mp3"]);
     let source = setup.dir.path().join("source");
     let kicks = setup.category("Kick 1.wav");
     setup.library.set_category_length(kicks, Some(200_000)).unwrap();
@@ -279,8 +279,11 @@ fn a_sample_that_can_not_be_trimmed_stops_the_export() {
     }
 
     // Damaged since it was imported. This is known before the export starts.
-    setup.library.set_trim(late, None).unwrap();
     fs::write(source.join("Kick 1.wav"), "not a sound").unwrap();
+    fs::write(source.join("Kick 4.mp3"), "nor is this").unwrap();
+    let first = sample(&setup.library, "Kick 1.wav");
+    setup.library.set_trim(late, None).unwrap();
+    setup.library.set_trim(first, Some(Trim::from_seconds(0.1, 0.2))).unwrap();
     let (work, check) = agree(setup.work(true, false, None));
     let blocks = check.findings.iter().find(|finding| finding.blocks).unwrap();
     assert!(blocks.about.ends_with("Kick 1.wav"), "{blocks:?}");
@@ -288,12 +291,25 @@ fn a_sample_that_can_not_be_trimmed_stops_the_export() {
     assert!(matches!(result, Err(ExportError::Refused(_))));
     assert_eq!(snapshot(&setup.dir.path().join("out")), before);
 
+    // Only the length of its category: it is copied whole, and the user hears of it.
+    setup.library.set_trim(first, None).unwrap();
+    let (work, check) = agree(setup.work(true, true, None));
+    assert!(check.findings.iter().all(|finding| !finding.blocks), "{:?}", check.findings);
+    let whole = check.findings.iter().filter(|finding| finding.text.contains("Copied whole"));
+    let whole: Vec<_> = whole.map(|finding| finding.about.as_str()).collect();
+    assert_eq!(whole, ["Kit/Kicks/Kick 1.wav", "Kit/Kicks/Kick 4.mp3"]);
+    assert_eq!(export_engine::run(&work, &never(), |_, _, _| ()).unwrap().samples, 4);
+    let kicks = setup.dir.path().join("out/Kit/Kicks");
+    assert_eq!(fs::read(kicks.join("Kick 1.wav")).unwrap(), b"not a sound");
+    assert_eq!(fs::read(kicks.join("Kick 4.mp3")).unwrap(), b"nor is this");
+    assert!((seconds(&kicks.join("Kick 3.wav")) - 0.2).abs() < 0.01);
+
     // One that is gone is left out, like any other.
     fs::remove_file(source.join("Kick 1.wav")).unwrap();
     let (work, check) = agree(setup.work(true, false, None));
     assert_eq!(check.missing.len(), 1);
     let done = export_engine::run(&work, &never(), |_, _, _| ()).unwrap();
-    assert_eq!((done.samples, done.left_out), (2, vec!["Kit/Kicks/Kick 1.wav".to_owned()]));
+    assert_eq!((done.samples, done.left_out), (3, vec!["Kit/Kicks/Kick 1.wav".to_owned()]));
 }
 
 #[test]

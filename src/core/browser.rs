@@ -215,6 +215,7 @@ mod tests {
             name: (*name).to_owned(),
             proposal: None,
             trim: None,
+            or_whole: false,
         });
         KitFolder {
             id: Some(id),

@@ -86,6 +86,8 @@ pub struct KitSample {
     pub proposal: Option<Proposal>,
     /// The part of it that the kit gets. `None` is all of it.
     pub trim: Option<Trim>,
+    /// See [`Content::TrimmedSample`].
+    pub or_whole: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,8 +142,9 @@ impl Finding {
 pub enum Content {
     Folder,
     Sample(PathBuf),
-    /// A WAV of a part of a sample, which stays as it is.
-    TrimmedSample(PathBuf, Trim),
+    /// A WAV of a part of a sample, which stays as it is. `true` copies all of it
+    /// if it can't be read, because nobody asked to trim just this one.
+    TrimmedSample(PathBuf, Trim, bool),
     Image(PathBuf),
     /// Made from an image, which stays as it is.
     CutImage(PathBuf, Cut),
@@ -173,7 +176,7 @@ impl Entry {
     fn source(&self) -> Option<&Path> {
         match &self.content {
             Content::Sample(source)
-            | Content::TrimmedSample(source, _)
+            | Content::TrimmedSample(source, ..)
             | Content::Image(source)
             | Content::CutImage(source, _) => Some(source),
             Content::Folder | Content::Nfo(_) => None,
@@ -249,7 +252,7 @@ fn add_folder(kit: &Kit, folder: &KitFolder, parent: &str, plan: &mut Plan) {
         }
         let source = sample.source.clone();
         let content = match sample.trim {
-            Some(trim) => Content::TrimmedSample(source, trim),
+            Some(trim) => Content::TrimmedSample(source, trim, sample.or_whole),
             None => Content::Sample(source),
         };
         plan.entries.push(Entry { path, content });
@@ -469,10 +472,46 @@ impl Check {
     }
 }
 
+/// The plan with whole copies of the samples that can't be read to shorten them.
+/// Every entry keeps its position.
+fn with_whole_copies(plan: &Plan) -> (Plan, Vec<Finding>) {
+    let mut plan = plan.clone();
+    let mut findings = Vec::new();
+    for index in 0..plan.entries.len() {
+        let Entry { path, content: Content::TrimmedSample(source, trim, true) } =
+            &plan.entries[index]
+        else {
+            continue;
+        };
+        if !source.is_file() {
+            continue;
+        }
+        let Err(error) = audio_trim::estimate(source, *trim) else { continue };
+        // Not a WAV any more, unless the sample is one.
+        let ending = source.extension().and_then(|ending| ending.to_str()).unwrap_or_default();
+        let path = if key(path).ends_with(&format!(".{}", key(ending))) {
+            path.clone()
+        } else {
+            format!("{}.{ending}", path.strip_suffix(".wav").unwrap_or(path))
+        };
+        let taken = |(at, other): (usize, &Entry)| at != index && key(&other.path) == key(&path);
+        if plan.entries.iter().enumerate().any(taken) {
+            continue;
+        }
+        let text = format!("Copied whole. It can't be shortened, because {error}.");
+        findings.push(Finding::warning(&path, text));
+        let content = Content::Sample(source.clone());
+        plan.entries[index] = Entry { path, content };
+    }
+    (plan, findings)
+}
+
 /// Compares a plan with the disk. Slow for large kits, so not for the GUI
 /// thread. Changes nothing.
 pub fn check(plan: &Plan, target: &Target, protected: &Protected) -> Check {
-    let mut check = Check::default();
+    let (plan, findings) = with_whole_copies(plan);
+    let plan = &plan;
+    let mut check = Check { findings, ..Check::default() };
     let kit = &plan.kit_name;
     let mut errors = Vec::new();
     if !target.folder && !target.zip {
@@ -508,7 +547,7 @@ pub fn check(plan: &Plan, target: &Target, protected: &Protected) -> Check {
                         }
                     }
                 }
-                if let Content::TrimmedSample(_, trim) = &entry.content {
+                if let Content::TrimmedSample(_, trim, _) = &entry.content {
                     match audio_trim::estimate(source, *trim) {
                         Ok(made) => size = made,
                         Err(error) => {
@@ -819,7 +858,8 @@ pub fn run(
     cancel: &AtomicBool,
     mut progress: impl FnMut(usize, usize, &str),
 ) -> Result<Done> {
-    let ExportWork { plan, target, protected, .. } = work;
+    let ExportWork { target, protected, .. } = work;
+    let plan = &with_whole_copies(&work.plan).0;
     // The disk can have changed since the user saw the preview.
     let check = check(plan, target, protected);
     if let Some(problem) = plan.findings.iter().chain(&check.findings).find(|f| f.blocks) {
@@ -991,7 +1031,7 @@ fn prepare(
                 Content::Sample(source) | Content::Image(source) => {
                     writer.copy(source, &mut file)?;
                 }
-                Content::TrimmedSample(source, trim) => {
+                Content::TrimmedSample(source, trim, _) => {
                     trimmed(source, *trim, writer.cancel)?
                         .write(&mut file, writer.cancel)
                         .map_err(|error| not_trimmed(source, error))?;
@@ -1062,7 +1102,7 @@ fn write_zip(
                     zip.start_file(entry.path.as_str(), options).map_err(failed)?;
                     zip.write_all(&contents).at("The ZIP")?;
                 }
-                Content::TrimmedSample(source, trim) => {
+                Content::TrimmedSample(source, trim, _) => {
                     writer.next(entry);
                     let wav = trimmed(source, *trim, writer.cancel)?;
                     let options = options.large_file(wav.size() >= LARGE_FILE);
@@ -1244,6 +1284,7 @@ mod tests {
             name: name.to_owned(),
             proposal: None,
             trim: None,
+            or_whole: false,
         }
     }
 
