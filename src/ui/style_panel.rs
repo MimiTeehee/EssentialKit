@@ -435,28 +435,19 @@ fn divider(ui: &mut Ui, palette: Palette) {
     ui.add_space(8.0);
 }
 
-/// Two halves of one switch.
+/// OpenSound-matched Tahoe segmented glass switch for Solid / Gradient mode.
 fn modes(ui: &mut Ui, palette: Palette, mode: &mut Mode) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
-    ui.painter().rect_filled(rect, 10.0, palette.rail);
-    ui.painter().rect_stroke(rect, 10.0, Stroke::new(1.0, palette.line), StrokeKind::Inside);
-    let (left, right) = rect.split_left_right_at_fraction(0.5);
-    for (half, value, text) in [(left, Mode::Solid, "Solid"), (right, Mode::Gradient, "Gradient")] {
-        let half = half.shrink(3.0);
-        let response = ui.interact(half, ui.scope_id().with(text), Sense::click());
-        let chosen = *mode == value;
-        response.widget_info(|| WidgetInfo::selected(Role::Button, true, chosen, text));
-        if chosen {
-            ui.painter().rect_filled(half, 8.0, palette.accent.gamma_multiply(0.24));
-        } else if response.hovered() || response.has_focus() {
-            ui.painter().rect_filled(half, 8.0, palette.hover);
-        }
-        let color = if chosen { palette.text } else { palette.muted };
-        let font = if chosen { theme::strong(14.0) } else { FontId::proportional(14.0) };
-        ui.painter().text(half.center(), Align2::CENTER_CENTER, text, font, color);
-        if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            *mode = value;
-        }
+    let active = usize::from(*mode == Mode::Gradient);
+    if let Some(clicked) = theme::draw_segmented_glass_tabs(
+        ui,
+        ui.scope_id().with("color_mode"),
+        &["Solid", "Gradient"],
+        active,
+        ui.available_width(),
+        32.0,
+        palette,
+    ) {
+        *mode = if clicked == 1 { Mode::Gradient } else { Mode::Solid };
     }
 }
 

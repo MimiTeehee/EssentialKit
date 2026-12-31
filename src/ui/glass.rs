@@ -1,16 +1,18 @@
-//! macOS 26 Tahoe Liquid Glass surfaces & canvas backdrop (matching OpenSound & OpenExplorer).
+//! 1:1 OpenSound / OpenExplorer macOS 26 Tahoe 4-Tier Material System:
 //!
-//! When running inside a native OpenGL `eframe` window, floating sidebars refract the
-//! hardware-mipmapped desktop/behind-window scene (`GlassBackdrop::Wallpaper`) and in-window
-//! cards/bars refract the live framebuffer (`GlassBackdrop::Framebuffer`) using NyanWM v4.1
-//! GLSL 330 Core optics (`liquid_glass_gl`). In software or headless test runs, panels fall
-//! back seamlessly to Apple continuous-curvature squircles (`theme::paint_squircle_*`).
+//! - **Tier 0 (Window Canvas):** Flat ambient wallpaper-tinted Tahoe background (`backdrop`).
+//! - **Tier 1 (Workspace Surfaces & Cards):** Crisp opaque Apple continuous squircles
+//!   (`#262628` dark / `#FFFFFF` light) with a hairline `1px` border (`behind`, `main_sheet`,
+//!   `show`). Zero blurry GPU readbacks on static workspace panes.
+//! - **Tier 2 (Floating Wallpaper Liquid Glass):** Floating sidebar refracting the
+//!   hardware-mipmapped desktop wallpaper (`behind_sidebar`, `GlassBackdrop::Wallpaper`).
+//! - **Tier 3 (Floating Framebuffer Liquid Glass):** Floating notice/progress bars (`bar`),
+//!   modal dialogs (`overlay_shape`), and floating zoom/transport capsules (`paint_pill`)
+//!   refracting live framebuffer pixels (`GlassBackdrop::Framebuffer`). Never calls `mark`.
 
 use eframe::egui::{
-    CentralPanel, Color32, CornerRadius, Frame, Id, InnerResponse, Margin, Mesh, Panel, Pos2, Rect,
-    Shape, Stroke, StrokeKind, Ui,
-    epaint::{PathShape, PathStroke, RectShape},
-    lerp, pos2, vec2,
+    CentralPanel, Color32, CornerRadius, Frame, Id, InnerResponse, Margin, Painter, Panel, Pos2,
+    Rect, Shape, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 
 use super::{
@@ -19,8 +21,8 @@ use super::{
     theme::{self, Palette},
 };
 
-/// Corner radius of a panel or card.
-pub const RADIUS: u8 = 16;
+/// Corner radius of a Tahoe panel, card, or floating overlay.
+pub const RADIUS: u8 = 14;
 /// Between two sheets, and from a sheet to the edge of the window.
 pub const GAP: i8 = 12;
 /// Between the edge of a sheet and what is on it.
@@ -32,38 +34,18 @@ pub const FOOT: f32 = 66.0;
 /// Corner radius of a row or tile inside a panel.
 pub const ROW_RADIUS: f32 = 9.0;
 
-/// Fills the window behind every panel with OpenExplorer's subtle wallpaper-tinted
-/// macOS 26 Tahoe canvas background and a soft audio-reactive ambient glow.
-pub fn backdrop(ui: &Ui, palette: Palette, _page: usize, level: f32) {
+/// Tier 0: Flat ambient wallpaper-tinted Tahoe canvas matching OpenSound & OpenExplorer.
+pub fn backdrop(ui: &Ui, palette: Palette, _page: usize, _level: f32) {
     let area = ui.ctx().content_rect();
-    let painter = ui.painter().with_clip_rect(area);
     let base =
         palette.canvas_bg(liquid_glass_gl::glass_enabled(), liquid_glass_gl::wallpaper_avg_srgb());
-    painter.rect_filled(area, CornerRadius::ZERO, base);
-
-    // Subtle top ambient sheen that breathes softly with audio playback.
-    let strength = (0.04 + level * 0.05).clamp(0.0, 0.14);
-    let glow_col = if palette.dark {
-        palette.accent.gamma_multiply(strength)
-    } else {
-        Color32::from_white_alpha((strength * 255.0) as u8)
-    };
-    let top_h = (area.height() * 0.35).max(80.0);
-    let mut mesh = Mesh::default();
-    let r = Rect::from_min_size(area.min, vec2(area.width(), top_h));
-    mesh.colored_vertex(r.left_top(), glow_col);
-    mesh.colored_vertex(r.right_top(), glow_col);
-    mesh.colored_vertex(r.right_bottom(), Color32::TRANSPARENT);
-    mesh.colored_vertex(r.left_bottom(), Color32::TRANSPARENT);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    painter.add(Shape::mesh(mesh));
+    ui.painter().with_clip_rect(area).rect_filled(area, CornerRadius::ZERO, base);
 }
 
 /// The sheets of one pass over the window.
 type Marks = (u64, Vec<Rect>);
 
-/// Notes where a sheet is. Tests check that they line up.
+/// Notes where a Tier 1/2 sheet is. Layout tests verify alignment against these marks.
 pub fn mark(ui: &Ui, rect: Rect) {
     let pass = ui.ctx().cumulative_pass_nr();
     ui.data_mut(|data| {
@@ -80,111 +62,125 @@ pub fn sheets(ctx: &eframe::egui::Context) -> Vec<Rect> {
     ctx.data(|data| data.get_temp::<Marks>(Id::unique("sheets"))).unwrap_or_default().1
 }
 
-/// A software Apple-squircle glass sheet (used when GPU Liquid Glass is off or headless).
-fn sheet(rect: Rect, palette: Palette) -> Shape {
-    let radius = f32::from(RADIUS).min(rect.height() / 2.0);
-    Shape::Vec(vec![
-        RectShape::filled(rect, CornerRadius::same(RADIUS), palette.surface).into(),
-        Shape::mesh(shine(rect.shrink(0.5), radius, palette.shine)),
-        edge(rect.shrink(0.5), radius - 0.5, 1.0, palette.edge),
-    ])
+/// Tier 1: Opaque Apple continuous-curvature squircle surface with a crisp hairline stroke.
+pub fn surface_shape(rect: Rect, palette: Palette) -> Shape {
+    if !rect.is_positive() || rect.width() < 2.0 || rect.height() < 2.0 {
+        return Shape::Noop;
+    }
+    let radius = f32::from(RADIUS).min(rect.height() * 0.5).min(rect.width() * 0.5);
+    let mut shapes = Vec::with_capacity(3);
+    if !palette.dark {
+        let shadow_pts = theme::squircle_points(rect.translate(vec2(0.0, 1.0)), radius);
+        if shadow_pts.len() >= 3 {
+            shapes.push(Shape::convex_polygon(
+                shadow_pts,
+                Color32::from_black_alpha(10),
+                Stroke::NONE,
+            ));
+        }
+    }
+    let fill_pts = theme::squircle_points(rect, radius);
+    if fill_pts.len() >= 3 {
+        shapes.push(Shape::convex_polygon(fill_pts, palette.surface, Stroke::NONE));
+    }
+    let stroke_pts = theme::squircle_points(rect.shrink(0.5), (radius - 0.5).max(0.0));
+    if stroke_pts.len() >= 3 {
+        shapes.push(Shape::closed_line(stroke_pts, Stroke::new(1.0, palette.surface_border)));
+    }
+    Shape::Vec(shapes)
 }
 
-/// Paints a macOS 26 Tahoe panel using GPU Liquid Glass when active, otherwise squircle glass.
-fn paint_tahoe_panel(painter: &eframe::egui::Painter, rect: Rect, palette: Palette, sidebar: bool) {
-    if !rect.is_positive() {
+/// Software fallback matching OpenSound's Tahoe squircle glass panel (2-layer shadow,
+/// translucent tint fill, border stroke, and delicate top rim highlight).
+fn software_glass_shape(rect: Rect, palette: Palette, radius: f32, elevated: bool) -> Shape {
+    if !rect.is_positive() || rect.width() < 2.0 || rect.height() < 2.0 {
+        return Shape::Noop;
+    }
+    let r = radius.min(rect.height() * 0.5).min(rect.width() * 0.5);
+    let mut shapes = Vec::with_capacity(6);
+    if elevated {
+        let (a1, a2) = if palette.dark { (56, 32) } else { (24, 14) };
+        for (dy, expand, alpha) in [(5.0, 3.0, a2), (2.0, 0.5, a1)] {
+            let sr = rect.expand(expand).translate(vec2(0.0, dy));
+            let pts = theme::squircle_points(sr, r + expand * 0.5);
+            if pts.len() >= 3 {
+                shapes.push(Shape::convex_polygon(
+                    pts,
+                    Color32::from_black_alpha(alpha),
+                    Stroke::NONE,
+                ));
+            }
+        }
+    }
+    let fill_alpha = if palette.dark { 236 } else { 242 };
+    let fill = Color32::from_rgba_unmultiplied(
+        palette.glass_tint.r(),
+        palette.glass_tint.g(),
+        palette.glass_tint.b(),
+        fill_alpha,
+    );
+    let fill_pts = theme::squircle_points(rect, r);
+    if fill_pts.len() >= 3 {
+        shapes.push(Shape::convex_polygon(fill_pts, fill, Stroke::NONE));
+    }
+    let border_pts = theme::squircle_points(rect.shrink(0.5), (r - 0.5).max(0.0));
+    if border_pts.len() >= 3 {
+        shapes.push(Shape::closed_line(border_pts, Stroke::new(1.0, palette.glass_border)));
+    }
+    if rect.height() >= 48.0 {
+        let inset = theme::safe_glass_top_inset(rect.width(), r);
+        if rect.left() + inset < rect.right() - inset {
+            let hi = if palette.dark {
+                Color32::from_white_alpha(26)
+            } else {
+                Color32::from_white_alpha(175)
+            };
+            shapes.push(Shape::line_segment(
+                [
+                    pos2(rect.left() + inset, rect.top() + 1.0),
+                    pos2(rect.right() - inset, rect.top() + 1.0),
+                ],
+                Stroke::new(1.0, hi),
+            ));
+        }
+    }
+    Shape::Vec(shapes)
+}
+
+/// Tier 3: Floating GPU Liquid Glass overlay shape for modals & floating bars. Never calls `mark`.
+pub fn overlay_shape(rect: Rect, palette: Palette, radius: f32) -> Shape {
+    if !rect.is_positive() || rect.width() < 4.0 || rect.height() < 4.0 {
+        return Shape::Noop;
+    }
+    let r = radius.min(rect.height() * 0.5).min(rect.width() * 0.5);
+    if liquid_glass_gl::is_gpu_enabled() {
+        let opacity = liquid_glass_gl::glass_opacity().max(0.76);
+        let params = GlassDrawParams::overlay(r, palette.dark, opacity, palette.glass_tint, true);
+        liquid_glass_gl::gpu_liquid_glass_shape(rect, params)
+    } else {
+        software_glass_shape(rect, palette, r, true)
+    }
+}
+
+/// Tier 3: Floating GPU Liquid Glass pill/capsule (zoom controls, transport pills, badges).
+/// Never calls `mark`.
+pub fn paint_pill(painter: &Painter, rect: Rect, palette: Palette, radius: f32) {
+    if !rect.is_positive() || rect.width() < 4.0 || rect.height() < 4.0 {
         return;
     }
-    let radius = f32::from(RADIUS).min(rect.height() * 0.5);
+    let r = radius.min(rect.height() * 0.5).min(rect.width() * 0.5);
+    let expanded = rect.expand(18.0).intersect(painter.ctx().content_rect());
+    let p = painter.with_clip_rect(expanded);
     if liquid_glass_gl::is_gpu_enabled() {
         let opacity = liquid_glass_gl::glass_opacity();
-        let tint = if palette.dark {
-            Color32::from_rgb(0x28, 0x28, 0x2A)
-        } else {
-            Color32::from_rgb(0xFA, 0xFA, 0xFC)
-        };
-        let params = if sidebar {
-            GlassDrawParams::sidebar(radius, palette.dark, opacity, tint)
-        } else {
-            GlassDrawParams::overlay(radius, palette.dark, (opacity + 0.08).min(0.95), tint, false)
-        };
-        liquid_glass_gl::paint_gpu_liquid_glass_panel(painter, rect, params);
+        let params = GlassDrawParams::pill(r, palette.dark, opacity, palette.glass_tint);
+        liquid_glass_gl::paint_gpu_liquid_glass_panel(&p, rect, params);
     } else {
-        theme::paint_squircle_filled(painter, rect, radius, palette.surface);
-        painter.add(Shape::mesh(shine(rect.shrink(0.5), radius, palette.shine)));
-        theme::paint_squircle_stroke(painter, rect, radius, Stroke::new(1.0, palette.edge));
+        p.add(software_glass_shape(rect, palette, r, true));
     }
 }
 
-/// Light that falls on the upper part of a rounded rectangle.
-fn shine(rect: Rect, radius: f32, color: Color32) -> Mesh {
-    const STEPS: u32 = 10;
-    let depth = (rect.height() * 0.5).clamp(radius, 90.0).min(rect.height() - radius).max(1.0);
-    let mut mesh = Mesh::default();
-    for step in 0..=STEPS {
-        let share = (step as f32 / STEPS as f32).powi(2);
-        let y = depth * share;
-        let inset = if y < radius {
-            radius - (radius * radius - (radius - y) * (radius - y)).max(0.0).sqrt()
-        } else {
-            0.0
-        };
-        let color = color.gamma_multiply((1.0 - share).powi(2));
-        mesh.colored_vertex(pos2(rect.left() + inset, rect.top() + y), color);
-        mesh.colored_vertex(pos2(rect.right() - inset, rect.top() + y), color);
-        if step > 0 {
-            let last = step * 2;
-            mesh.add_triangle(last - 2, last - 1, last);
-            mesh.add_triangle(last - 1, last + 1, last);
-        }
-    }
-    mesh
-}
-
-fn edge(rect: Rect, radius: f32, width: f32, color: Color32) -> Shape {
-    const STEPS: usize = 8;
-    let radius = radius.max(0.0);
-    let mut points = Vec::with_capacity(4 * (STEPS + 1));
-    for (corner, center) in [
-        rect.right_bottom() + vec2(-radius, -radius),
-        rect.left_bottom() + vec2(radius, -radius),
-        rect.left_top() + vec2(radius, radius),
-        rect.right_top() + vec2(-radius, radius),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for step in 0..=STEPS {
-            let quarter = corner as f32 + step as f32 / STEPS as f32;
-            let angle = quarter * std::f32::consts::FRAC_PI_2;
-            points.push(center + vec2(angle.cos(), angle.sin()) * radius);
-        }
-    }
-    let points = subdivided(&points, 60.0);
-    let stroke = PathStroke::new_uv(width, move |_, at| {
-        let x = (at.x - rect.left()) / rect.width().max(1.0);
-        let y = (at.y - rect.top()) / rect.height().max(1.0);
-        let diagonal = (x + y) / 2.0;
-        let lit = (1.0 - diagonal / 0.55).max((diagonal - 0.7) / 0.3 * 0.55).clamp(0.0, 1.0);
-        color.gamma_multiply(lerp(0.28..=1.0, lit))
-    });
-    PathShape::closed_line(points, stroke).into()
-}
-
-fn subdivided(points: &[Pos2], longest: f32) -> Vec<Pos2> {
-    let mut all = Vec::with_capacity(points.len() * 2);
-    for (index, &from) in points.iter().enumerate() {
-        let to = points[(index + 1) % points.len()];
-        let parts = ((to - from).length() / longest).ceil().clamp(1.0, 64.0) as usize;
-        if (to - from).length() < 0.01 {
-            continue;
-        }
-        all.extend((0..parts).map(|part| from + (to - from) * (part as f32 / parts as f32)));
-    }
-    all
-}
-
-/// Puts contents on a sheet of glass that is as tall as they are.
+/// Tier 1: Puts contents on a Tahoe content card as tall as its contents.
 pub fn show<R>(
     ui: &mut Ui,
     palette: Palette,
@@ -195,42 +191,55 @@ pub fn show<R>(
     let shown = Frame::new().inner_margin(margin).show(ui, contents);
     let rect = shown.response.rect;
     mark(ui, rect);
-    ui.painter().set(place, sheet(rect, palette));
+    ui.painter().set(place, surface_shape(rect, palette));
     shown
 }
 
-/// A bar across the page, for a notice or the progress of some work.
+/// Tier 3: A floating Tahoe Liquid Glass bar across the page (notices, progress bars).
+/// Does not call `mark` so it never interferes with workspace sheet alignment checks.
 pub fn bar(ui: &mut Ui, palette: Palette, panel: Panel, contents: impl FnOnce(&mut Ui)) {
     let around = Frame::new().outer_margin(Margin::same(GAP));
     panel.resizable(false).show_separator_line(false).frame(around).show(ui, |ui| {
         let id = ui.scope_id().with("bar");
         ui.multiply_opacity(motion::appear(ui.ctx(), id, 0.25));
-        show(ui, palette, Margin::symmetric(14, 8), |ui| {
+        let bg = ui.painter().with_clip_rect(ui.ctx().content_rect());
+        let slot = bg.add(Shape::Noop);
+        let shown = Frame::new().inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             contents(ui);
         });
+        let rect = shown.response.rect;
+        let r = f32::from(RADIUS).min(rect.height() * 0.5);
+        bg.set(slot, overlay_shape(rect, palette, r));
     });
 }
 
-/// Puts Tahoe Liquid Glass behind the floating sidebar (refract desktop wallpaper/windows).
+/// Tier 2: Floating Tahoe sidebar refracting the hardware-mipmapped desktop wallpaper.
 pub fn behind_sidebar(ui: &Ui, palette: Palette, margin: impl Into<Margin>) -> Rect {
     let rect = ui.max_rect() + margin.into();
     mark(ui, rect);
-    let painter = ui.painter().with_clip_rect(rect.expand(4.0));
-    paint_tahoe_panel(&painter, rect, palette, true);
+    let clip = rect.expand(20.0).intersect(ui.ctx().content_rect());
+    let painter = ui.painter().with_clip_rect(clip);
+    let r = f32::from(RADIUS).min(rect.height() * 0.5);
+    if liquid_glass_gl::is_gpu_enabled() {
+        let opacity = liquid_glass_gl::glass_opacity();
+        let params = GlassDrawParams::sidebar(r, palette.dark, opacity, palette.glass_tint);
+        liquid_glass_gl::paint_gpu_liquid_glass_panel(&painter, rect, params);
+    } else {
+        painter.add(software_glass_shape(rect, palette, r, true));
+    }
     rect
 }
 
-/// Puts glass behind a whole side or central panel. Call it first inside a panel whose
-/// frame has this inner margin and no fill.
+/// Tier 1: Solid Tahoe squircle surface behind a side or central workspace panel.
 pub fn behind(ui: &Ui, palette: Palette, margin: impl Into<Margin>) {
     let rect = ui.max_rect() + margin.into();
     mark(ui, rect);
     let painter = ui.painter().with_clip_rect(rect.expand(2.0));
-    paint_tahoe_panel(&painter, rect, palette, false);
+    painter.add(surface_shape(rect, palette));
 }
 
-/// The sheet that takes the room the side panels leave, with a gap around it.
+/// Tier 1: Central workspace sheet filling the remaining area with a standard gap.
 pub fn main_sheet<R>(
     ui: &mut Ui,
     palette: Palette,
@@ -249,7 +258,7 @@ pub fn main_sheet<R>(
 
 /// Sixteen steps of a beat, the little picture on empty pages. `along` runs
 /// from 0 to 1 and lights the steps from left to right.
-pub fn steps(painter: &eframe::egui::Painter, palette: Palette, center: Pos2, along: f32) {
+pub fn steps(painter: &Painter, palette: Palette, center: Pos2, along: f32) {
     const BEAT: [bool; 16] = [
         true, false, false, true, false, false, true, false, false, false, true, false, true,
         false, false, false,
@@ -275,7 +284,7 @@ pub fn steps(painter: &eframe::egui::Painter, palette: Palette, center: Pos2, al
 
 /// How a row in a list looks when it is selected, pointed at or focused.
 pub fn row(
-    painter: &eframe::egui::Painter,
+    painter: &Painter,
     palette: Palette,
     rect: Rect,
     response: &eframe::egui::Response,
@@ -297,7 +306,7 @@ pub fn row(
 }
 
 /// The bar in the accent colour at the start of the row that is open.
-pub fn marker(painter: &eframe::egui::Painter, palette: Palette, rect: Rect) {
+pub fn marker(painter: &Painter, palette: Palette, rect: Rect) {
     let height = (rect.height() - 14.0).max(8.0);
     let center = pos2(rect.left() + 3.0, rect.center().y);
     painter.rect_filled(Rect::from_center_size(center, vec2(3.0, height)), 1.5, palette.accent);
@@ -308,12 +317,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn meshes_are_whole_at_any_size() {
-        for (width, height) in [(600.0, 400.0), (40.0, 20.0), (3.0, 3.0), (0.0, 0.0)] {
-            let rect = Rect::from_min_size(pos2(5.0, 5.0), vec2(width, height));
-            let mesh = shine(rect, f32::from(RADIUS).min(height / 2.0), Color32::WHITE);
-            assert!(mesh.is_valid());
-            assert!(mesh.vertices.iter().all(|v| v.pos.x.is_finite() && v.pos.y.is_finite()));
+    fn tahoe_shapes_handle_degenerate_and_normal_rects() {
+        for palette in [Palette::DARK, Palette::LIGHT] {
+            for (width, height) in [(600.0, 400.0), (40.0, 20.0), (3.0, 3.0), (0.0, 0.0)] {
+                let rect = Rect::from_min_size(pos2(5.0, 5.0), vec2(width, height));
+                let _ = surface_shape(rect, palette);
+                let _ = overlay_shape(rect, palette, f32::from(RADIUS));
+                let inset = theme::safe_glass_top_inset(width, f32::from(RADIUS));
+                assert!(inset.is_finite() && inset >= 0.0);
+            }
         }
     }
 }

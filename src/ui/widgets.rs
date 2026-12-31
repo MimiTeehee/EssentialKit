@@ -99,12 +99,12 @@ pub fn primary_button(ui: &mut Ui, palette: Palette, text: &str) -> Response {
 /// Between the edge of a window and what is in it.
 pub const DIALOG_MARGIN: f32 = 22.0;
 
-/// What a window that covers the page looks like.
+/// What a window that covers the page looks like (used for non-modal fallback frames).
 pub fn window_frame(palette: Palette) -> Frame {
     Frame::new()
         .fill(palette.window)
-        .stroke(Stroke::new(1.0, palette.line))
-        .corner_radius(20)
+        .stroke(Stroke::new(1.0, palette.glass_border))
+        .corner_radius(14)
         .shadow(Shadow {
             offset: [0, 12],
             blur: 40,
@@ -114,9 +114,43 @@ pub fn window_frame(palette: Palette) -> Frame {
         .inner_margin(DIALOG_MARGIN)
 }
 
+/// Tier 3 macOS 26 Tahoe Liquid Glass modal dialog (matching OpenSound `modals.rs`).
+pub struct GlassModal {
+    id: &'static str,
+    palette: Palette,
+    margin: Margin,
+}
+
+impl GlassModal {
+    pub fn margin(mut self, margin: Margin) -> Self {
+        self.margin = margin;
+        self
+    }
+
+    pub fn show<R>(
+        self,
+        ctx: &eframe::egui::Context,
+        contents: impl FnOnce(&mut Ui) -> R,
+    ) -> eframe::egui::ModalResponse<R> {
+        let scrim = if self.palette.dark {
+            Color32::from_black_alpha(96)
+        } else {
+            Color32::from_black_alpha(58)
+        };
+        Modal::new(Id::unique(self.id)).backdrop_color(scrim).frame(Frame::NONE).show(ctx, |ui| {
+            let bg = ui.painter().with_clip_rect(ui.ctx().content_rect());
+            let slot = bg.add(Shape::Noop);
+            let shown = Frame::new().inner_margin(self.margin).show(ui, contents);
+            let rect = shown.response.rect;
+            bg.set(slot, glass::overlay_shape(rect, self.palette, f32::from(glass::RADIUS)));
+            shown.inner
+        })
+    }
+}
+
 /// A window that has to be answered before anything else.
-pub fn dialog(id: &'static str, palette: Palette) -> Modal {
-    Modal::new(Id::unique(id)).frame(window_frame(palette))
+pub fn dialog(id: &'static str, palette: Palette) -> GlassModal {
+    GlassModal { id, palette, margin: Margin::same(DIALOG_MARGIN as i8) }
 }
 
 /// Follows the pointer while something is dragged.

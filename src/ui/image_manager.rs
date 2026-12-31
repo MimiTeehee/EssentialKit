@@ -8,9 +8,9 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Align, Align2, Button, Color32, Context, CursorIcon, DragValue, FontId, Frame, Label,
-    Layout, Margin, Panel, Rect, Response, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind,
-    Ui, UiBuilder, WidgetInfo, pos2, vec2,
+    self, Align, Align2, Button, Context, CursorIcon, DragValue, FontId, Frame, Label, Layout,
+    Margin, Panel, Rect, Response, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, Ui,
+    UiBuilder, WidgetInfo, pos2, vec2,
 };
 
 use super::{
@@ -1065,18 +1065,7 @@ fn reframe_preview(
     let mut capsule_clicked = false;
     if well_hovered && rect.width() >= 130.0 && rect.height() >= 60.0 {
         let mut action: Option<i8> = None;
-        let fill = if palette.dark {
-            Color32::from_rgba_unmultiplied(18, 22, 30, 215)
-        } else {
-            Color32::from_rgba_unmultiplied(245, 247, 252, 230)
-        };
-        ui.painter().rect_filled(capsule_rect, 12.0, fill);
-        ui.painter().rect_stroke(
-            capsule_rect,
-            12.0,
-            Stroke::new(1.0, palette.line),
-            StrokeKind::Inside,
-        );
+        glass::paint_pill(ui.painter(), capsule_rect, palette, capsule_h * 0.5);
         let btn_w = 26.0;
         let mid_w = (capsule_w - btn_w * 2.0).max(36.0);
         let minus_r = Rect::from_min_size(capsule_rect.min, vec2(btn_w, capsule_h));
@@ -1084,6 +1073,16 @@ fn reframe_preview(
             Rect::from_min_size(pos2(minus_r.right(), capsule_rect.top()), vec2(mid_w, capsule_h));
         let plus_r =
             Rect::from_min_size(pos2(mid_r.right(), capsule_rect.top()), vec2(btn_w, capsule_h));
+        ui.painter().vline(
+            minus_r.right(),
+            (capsule_rect.top() + 5.0)..=(capsule_rect.bottom() - 5.0),
+            Stroke::new(1.0, palette.line),
+        );
+        ui.painter().vline(
+            mid_r.right(),
+            (capsule_rect.top() + 5.0)..=(capsule_rect.bottom() - 5.0),
+            Stroke::new(1.0, palette.line),
+        );
 
         let draw_cap_btn = |ui: &mut Ui, r: Rect, id_salt: &str, text: &str, tip: &str| -> bool {
             let resp = ui.interact(r, ui.scope_id().with(("reframe_cap", id_salt)), Sense::click());
@@ -1135,13 +1134,13 @@ fn reframe_preview(
     } else if !well_hovered && zoom_level > 1.03 && rect.width() >= 100.0 {
         let badge =
             Rect::from_min_size(pos2(rect.right() - 44.0, rect.bottom() - 24.0), vec2(36.0, 18.0));
-        ui.painter().rect_filled(badge, 9.0, Color32::from_black_alpha(150));
+        glass::paint_pill(ui.painter(), badge, palette, 9.0);
         ui.painter().text(
             badge.center(),
             Align2::CENTER_CENTER,
             format!("{zoom_level:.1}×"),
             FontId::proportional(10.5),
-            Color32::from_rgb(0xF5, 0xF5, 0xF7),
+            palette.text,
         );
     }
 
@@ -1248,15 +1247,15 @@ fn reframe_preview(
 
     if well_hovered && rect.width() >= 250.0 && rect.height() >= 80.0 {
         let hint_rect =
-            Rect::from_min_size(pos2(rect.left() + 8.0, rect.bottom() - 24.0), vec2(142.0, 18.0));
+            Rect::from_min_size(pos2(rect.left() + 8.0, rect.bottom() - 24.0), vec2(146.0, 18.0));
         if hint_rect.right() + 6.0 < capsule_rect.left() {
-            ui.painter().rect_filled(hint_rect, 9.0, Color32::from_black_alpha(135));
+            glass::paint_pill(ui.painter(), hint_rect, palette, 9.0);
             ui.painter().text(
                 hint_rect.center(),
                 Align2::CENTER_CENTER,
                 "Drag to pan · Scroll zoom",
                 FontId::proportional(10.5),
-                Color32::from_rgb(0xE2, 0xE8, 0xF0),
+                palette.muted,
             );
         }
     }

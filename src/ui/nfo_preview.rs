@@ -16,9 +16,9 @@
 use std::{collections::HashSet, path::PathBuf};
 
 use eframe::egui::{
-    self, Align, Align2, Button, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Label,
-    Layout, Margin, Painter, Panel, Rect, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind,
-    Ui, UiBuilder, Vec2, WidgetInfo, containers::menu::MenuButton, pos2, vec2,
+    self, Align, Align2, Button, Color32, CursorIcon, FontId, Frame, Id, Key, Label, Layout,
+    Margin, Painter, Panel, Rect, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, Ui,
+    UiBuilder, Vec2, WidgetInfo, containers::menu::MenuButton, pos2, vec2,
 };
 
 use super::{
@@ -63,12 +63,12 @@ const BESIDE: f32 = 760.0;
 /// This close to the top or the bottom, dragging a row scrolls.
 const EDGE: f32 = 24.0;
 
-/// FL Studio stays dark, whatever theme RUMBLE has.
-const NAME: Color32 = Color32::from_rgb(0xCF, 0xD5, 0xE4);
-const FAINT: Color32 = Color32::from_rgb(0x8D, 0x96, 0xAC);
-const BACK: Color32 = Color32::from_rgb(0x0A, 0x10, 0x17);
-const SELECTED: Color32 = Color32::from_rgb(0x2A, 0x2F, 0x47);
-const HOVERED: Color32 = Color32::from_rgb(0x18, 0x1E, 0x2C);
+/// FL Studio stays dark (Tahoe always-dark graphite), whatever theme EssentialKit has.
+const NAME: Color32 = Color32::from_rgb(0xE5, 0xE5, 0xEA);
+const FAINT: Color32 = Color32::from_rgb(0x98, 0x98, 0x9D);
+const BACK: Color32 = Color32::from_rgb(0x18, 0x18, 0x1A);
+const SELECTED: Color32 = Color32::from_rgb(0x2E, 0x32, 0x3D);
+const HOVERED: Color32 = Color32::from_rgb(0x24, 0x24, 0x28);
 
 /// What the user asked for in the preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -345,9 +345,9 @@ impl State {
         self.refresh(cx, library);
         self.follow(selected);
         let area = ui.available_rect_before_wrap();
-        let corner = CornerRadius::same(glass::RADIUS);
+        let radius = f32::from(glass::RADIUS).min(area.height() * 0.5);
         glass::mark(ui, area);
-        ui.painter().rect_filled(area, corner, BACK);
+        theme::paint_squircle_filled(ui.painter(), area, radius, BACK);
         let mut panel = ui.new_child(UiBuilder::new().max_rect(area));
         // Dark in the light theme too.
         theme::darken(&mut panel);
@@ -356,8 +356,8 @@ impl State {
             // By name, it would not show.
             cx.settings.preview.by_name = false;
         }
-        let edge = Stroke::new(1.0, theme::Palette::DARK.line);
-        ui.painter().rect_stroke(area, corner, edge, StrokeKind::Inside);
+        let edge = Stroke::new(1.0, theme::Palette::DARK.surface_border);
+        theme::paint_squircle_stroke(ui.painter(), area, radius, edge);
         ui.advance_cursor_after_rect(area);
         event
     }

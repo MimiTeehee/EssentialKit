@@ -698,10 +698,11 @@ fn intersect_scissor(
     (x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
 }
 
-/// Enqueues a GPU-accelerated Apple Liquid Glass v4.1 pass over `rect`.
-pub fn paint_gpu_liquid_glass_panel(p: &Painter, rect: Rect, params: GlassDrawParams) {
+/// Builds a GPU-accelerated Apple Liquid Glass v4.1 [`egui::Shape`] over `rect`
+/// (usable directly with `painter.add(...)` or back-patched via `painter.set(slot, ...)`).
+pub fn gpu_liquid_glass_shape(rect: Rect, params: GlassDrawParams) -> egui::Shape {
     if !rect.is_positive() || rect.width() < 4.0 || rect.height() < 4.0 {
-        return;
+        return egui::Shape::Noop;
     }
 
     let shadow_expand = if params.elevated { 18.0 } else { 1.5 };
@@ -927,7 +928,15 @@ pub fn paint_gpu_liquid_glass_panel(p: &Painter, rect: Rect, params: GlassDrawPa
         });
     });
 
-    p.add(egui::Shape::Callback(PaintCallback { rect: paint_rect, callback: Arc::new(cb) }));
+    egui::Shape::Callback(PaintCallback { rect: paint_rect, callback: Arc::new(cb) })
+}
+
+/// Enqueues a GPU-accelerated Apple Liquid Glass v4.1 pass over `rect`.
+pub fn paint_gpu_liquid_glass_panel(p: &Painter, rect: Rect, params: GlassDrawParams) {
+    let shape = gpu_liquid_glass_shape(rect, params);
+    if !matches!(shape, egui::Shape::Noop) {
+        p.add(shape);
+    }
 }
 
 #[cfg(test)]

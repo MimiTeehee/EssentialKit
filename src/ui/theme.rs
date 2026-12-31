@@ -3,8 +3,9 @@
 //! macOS traffic lights, OpenExplorer live theme sync, and egui visuals.
 
 use eframe::egui::{
-    self, Color32, Context, CornerRadius, FontFamily, FontId, Painter, Pos2, Rect, Shape, Stroke,
-    TextStyle, Theme, Vec2, Visuals, vec2,
+    self, Align2, Color32, Context, CornerRadius, CursorIcon, FontFamily, FontId, Id, Painter,
+    Pos2, Rect, Role, Sense, Shape, Stroke, StrokeKind, TextStyle, Theme, Ui, Vec2, Visuals,
+    WidgetInfo, vec2,
 };
 use serde::Deserialize;
 
@@ -23,11 +24,14 @@ pub struct Palette {
     pub glows: [Color32; 3],
     /// Wells that inputs and waveforms sit inside.
     pub rail: Color32,
-    /// Translucent tint of a Liquid Glass panel (`#2C2C2E` dark, `#FFFFFF` light).
+    /// Solid macOS 26 Tahoe workspace content surface (`#262628` dark, `#FFFFFF` light).
     pub surface: Color32,
-    /// Subtle specular sheen along the upper glass edge.
-    pub shine: Color32,
-    pub edge: Color32,
+    /// Hairline continuous squircle border for Tier 1 workspace surfaces & cards.
+    pub surface_border: Color32,
+    /// Tint color passed into Tier 2 & Tier 3 GPU Liquid Glass (`#2C2C2E` dark, `#E8E8ED` light).
+    pub glass_tint: Color32,
+    /// Fallback stroke for Tier 2 & Tier 3 software Liquid Glass (`#3A3A3C` dark, `#D2D2D7` light).
+    pub glass_border: Color32,
     /// Buttons and selected rows.
     pub raised: Color32,
     /// Hover highlight on a row or control.
@@ -65,13 +69,14 @@ impl Palette {
             see_through(0x3A, 0x3A, 0x3C, 18),
         ],
         rail: see_through(0x14, 0x14, 0x16, 200),
-        surface: see_through(0x2C, 0x2C, 0x2E, 178),
-        shine: see_through(0xFF, 0xFF, 0xFF, 12),
-        edge: see_through(0xFF, 0xFF, 0xFF, 44),
+        surface: Color32::from_rgb(0x26, 0x26, 0x28),
+        surface_border: see_through(0xFF, 0xFF, 0xFF, 20),
+        glass_tint: Color32::from_rgb(0x2C, 0x2C, 0x2E),
+        glass_border: Color32::from_rgb(0x3A, 0x3A, 0x3C),
         raised: see_through(0xFF, 0xFF, 0xFF, 22),
         hover: see_through(0xFF, 0xFF, 0xFF, 12),
-        window: see_through(0x24, 0x24, 0x26, 248),
-        line: see_through(0xFF, 0xFF, 0xFF, 32),
+        window: see_through(0x26, 0x26, 0x28, 248),
+        line: see_through(0xFF, 0xFF, 0xFF, 28),
         text: Color32::from_rgb(0xF5, 0xF5, 0xF7),
         muted: Color32::from_rgb(0xA8, 0xA8, 0xAE),
         // Apple HIG accessible system blue (`#0071E3`) gives crisp white text at >=4.7:1 WCAG AA.
@@ -101,14 +106,15 @@ impl Palette {
             see_through(0xFF, 0xFF, 0xFF, 120),
             see_through(0xD2, 0xD2, 0xD7, 24),
         ],
-        rail: see_through(0xFF, 0xFF, 0xFF, 210),
-        surface: see_through(0xFF, 0xFF, 0xFF, 198),
-        shine: see_through(0xFF, 0xFF, 0xFF, 120),
-        edge: see_through(0xFF, 0xFF, 0xFF, 235),
+        rail: see_through(0xED, 0xED, 0xF2, 220),
+        surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        surface_border: see_through(0x00, 0x00, 0x00, 22),
+        glass_tint: Color32::from_rgb(0xE8, 0xE8, 0xED),
+        glass_border: Color32::from_rgb(0xD2, 0xD2, 0xD7),
         raised: see_through(0x1D, 0x1D, 0x1F, 22),
         hover: see_through(0x1D, 0x1D, 0x1F, 12),
-        window: see_through(0xFC, 0xFC, 0xFE, 250),
-        line: see_through(0x1D, 0x1D, 0x1F, 34),
+        window: see_through(0xFF, 0xFF, 0xFF, 250),
+        line: see_through(0x1D, 0x1D, 0x1F, 30),
         text: Color32::from_rgb(0x1D, 0x1D, 0x1F),
         muted: Color32::from_rgb(0x48, 0x48, 0x4D),
         accent: Color32::from_rgb(0x00, 0x66, 0xCC),
@@ -164,8 +170,8 @@ impl Palette {
         } else {
             (
                 Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), 36),
-                Color32::from_rgb(a.r(), a.g().saturating_sub(10), a.b()),
-                Color32::from_rgba_unmultiplied(0, 0, 0, 14),
+                Color32::from_rgb(0x00, 0x52, 0xA8),
+                Color32::from_rgba_unmultiplied(0, 0, 0, 15),
             )
         }
     }
@@ -374,6 +380,107 @@ pub fn paint_squircle_stroke(p: &Painter, rect: Rect, radius: f32, stroke: Strok
     if pts.len() >= 3 {
         p.add(Shape::closed_line(pts, stroke));
     }
+}
+
+/// Safe inset for the 1px top specular highlight on software-fallback Liquid Glass panels.
+pub fn safe_glass_top_inset(width: f32, radius: f32) -> f32 {
+    if !width.is_finite() || width <= 4.0 {
+        return 0.0;
+    }
+    (radius * 0.85).min((width * 0.5 - 2.0).max(0.0))
+}
+
+/// OpenSound / macOS 26 Tahoe segmented glass capsule tabs with an animated sliding
+/// elevated thumb. Every segment emits `Role::Button` + `WidgetInfo::selected` so
+/// keyboard/accessibility tooling and UI tests can click any tab by its label.
+pub fn draw_segmented_glass_tabs(
+    ui: &mut Ui,
+    id: Id,
+    labels: &[&str],
+    active_idx: usize,
+    width: f32,
+    height: f32,
+    palette: Palette,
+) -> Option<usize> {
+    let count = labels.len().max(1);
+    let (outer, _) =
+        ui.allocate_exact_size(vec2(width.max(80.0), height.max(24.0)), Sense::hover());
+    let rad = CornerRadius::same((outer.height() * 0.5).floor().clamp(0.0, 255.0) as u8);
+
+    let (track_bg, track_rim) = if palette.dark {
+        (Color32::from_black_alpha(64), Color32::from_white_alpha(22))
+    } else {
+        (Color32::from_black_alpha(16), Color32::from_black_alpha(18))
+    };
+    ui.painter().rect_filled(outer, rad, track_bg);
+    let outer_in = outer.shrink(0.5);
+    let outer_in_rad =
+        CornerRadius::same((outer_in.height() * 0.5).floor().clamp(0.0, 255.0) as u8);
+    ui.painter().rect_stroke(
+        outer_in,
+        outer_in_rad,
+        Stroke::new(0.6, track_rim),
+        StrokeKind::Middle,
+    );
+
+    let inner = outer.shrink(2.5);
+    let seg_w = inner.width() / count as f32;
+    let anim_x = ui.ctx().animate_value_with_time(id.with("seg_thumb"), active_idx as f32, 0.16);
+    let thumb_r = Rect::from_min_size(
+        Pos2::new(inner.left() + anim_x * seg_w, inner.top()),
+        vec2(seg_w, inner.height()),
+    );
+    let thumb_rad = CornerRadius::same((thumb_r.height() * 0.5).floor().clamp(0.0, 255.0) as u8);
+
+    let (thumb_bg, thumb_rim) = if palette.dark {
+        (Color32::from_white_alpha(41), Color32::from_white_alpha(38))
+    } else {
+        (Color32::WHITE, Color32::from_black_alpha(18))
+    };
+    ui.painter().rect_filled(
+        thumb_r.translate(vec2(0.0, 1.0)),
+        thumb_rad,
+        Color32::from_black_alpha(if palette.dark { 40 } else { 18 }),
+    );
+    ui.painter().rect_filled(thumb_r, thumb_rad, thumb_bg);
+    let thumb_in = thumb_r.shrink(0.5);
+    let thumb_in_rad =
+        CornerRadius::same((thumb_in.height() * 0.5).floor().clamp(0.0, 255.0) as u8);
+    ui.painter().rect_stroke(
+        thumb_in,
+        thumb_in_rad,
+        Stroke::new(0.6, thumb_rim),
+        StrokeKind::Middle,
+    );
+
+    let mut clicked = None;
+    for (idx, &label) in labels.iter().enumerate() {
+        let seg_r = Rect::from_min_size(
+            Pos2::new(inner.left() + idx as f32 * seg_w, inner.top()),
+            vec2(seg_w, inner.height()),
+        );
+        let resp = ui.interact(seg_r, id.with(("seg", idx, label)), Sense::click());
+        let chosen = idx == active_idx;
+        resp.widget_info(|| WidgetInfo::selected(Role::Button, true, chosen, label));
+        if resp.hovered() && !chosen {
+            ui.painter().rect_filled(
+                seg_r,
+                thumb_rad,
+                if palette.dark {
+                    Color32::from_white_alpha(14)
+                } else {
+                    Color32::from_black_alpha(10)
+                },
+            );
+        }
+        let color = if chosen || resp.hovered() { palette.text } else { palette.muted };
+        let font = if chosen { strong(13.0) } else { FontId::proportional(13.0) };
+        ui.painter().text(seg_r.center(), Align2::CENTER_CENTER, label, font, color);
+        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            clicked = Some(idx);
+        }
+    }
+    clicked
 }
 
 /// Output of OS-DPI-locked macOS Tahoe Traffic Lights (`STYLE.md` Section 7).
@@ -589,17 +696,17 @@ mod tests {
                 backdrops.extend(p.glows.map(|glow| over(ground, glow)));
             }
             for backdrop in backdrops {
-                let glass = over(backdrop, p.surface);
-                let lit = over(glass, p.shine);
+                let surface = over(backdrop, p.surface);
+                let glass = over(backdrop, p.glass_tint);
                 let places = [
                     backdrop,
+                    surface,
                     glass,
-                    lit,
-                    over(glass, p.hover),
-                    over(glass, p.rail),
+                    over(surface, p.hover),
+                    over(surface, p.rail),
                     over(backdrop, p.rail),
                     over(backdrop, p.window),
-                    over(glass, p.raised),
+                    over(surface, p.raised),
                     over(over(backdrop, p.window), p.raised),
                 ];
                 for place in places {
@@ -609,6 +716,17 @@ mod tests {
                     }
                 }
             }
+            for wp in [[0.15, 0.25, 0.45], [0.85, 0.80, 0.72]] {
+                let canvas = p.canvas_bg(true, Some(wp));
+                assert!(contrast(p.text, canvas) >= 4.5);
+                assert!(contrast(p.muted, canvas) >= 4.5);
+            }
+            let (pill_bg, pill_fg, _) = p.sidebar_pill_colors();
+            let pill_on_glass = over(p.glass_tint, pill_bg);
+            assert!(
+                contrast(pill_fg, pill_on_glass) >= 4.5,
+                "sidebar active pill contrast too low"
+            );
             for pad in p.pads {
                 for ground in [p.background, p.depth] {
                     let lit = over(over(ground, p.surface), pad.gamma_multiply(PAD_LIGHT));

@@ -3,8 +3,7 @@
 //! rarely changed plumbing into an `Advanced` disclosure.
 
 use eframe::egui::{
-    Align2, CollapsingHeader, ComboBox, CursorIcon, FontId, Grid, Label, Margin, RichText, Role,
-    Sense, Slider, Stroke, StrokeKind, TextEdit, Ui, WidgetInfo, vec2,
+    CollapsingHeader, ComboBox, Grid, Label, Margin, RichText, Slider, TextEdit, Ui,
 };
 
 use super::{
@@ -78,32 +77,21 @@ pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     }
 }
 
-/// Tahoe segmented tab bar across the top of Settings.
+/// Tahoe segmented glass tab bar across the top of Settings (1:1 OpenSound).
 fn tabs(ui: &mut Ui, palette: Palette, current: &mut Tab) {
+    let labels = Tab::ALL.map(Tab::title);
+    let active = Tab::ALL.iter().position(|&tab| tab == *current).unwrap_or(0);
     let width = ui.available_width().min(440.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 34.0), Sense::hover());
-    ui.painter().rect_filled(rect, 10.0, palette.rail);
-    ui.painter().rect_stroke(rect, 10.0, Stroke::new(1.0, palette.line), StrokeKind::Inside);
-    let seg_w = rect.width() / Tab::ALL.len() as f32;
-    for (idx, tab) in Tab::ALL.into_iter().enumerate() {
-        let min = eframe::egui::pos2(rect.left() + seg_w * idx as f32, rect.top());
-        let seg = eframe::egui::Rect::from_min_size(min, vec2(seg_w, rect.height())).shrink(3.0);
-        let title = tab.title();
-        let response =
-            ui.interact(seg, ui.scope_id().with(("settings_tab", title)), Sense::click());
-        let chosen = *current == tab;
-        response.widget_info(|| WidgetInfo::selected(Role::Button, true, chosen, title));
-        if chosen {
-            ui.painter().rect_filled(seg, 8.0, palette.accent.gamma_multiply(0.24));
-        } else if response.hovered() || response.has_focus() {
-            ui.painter().rect_filled(seg, 8.0, palette.hover);
-        }
-        let color = if chosen { palette.text } else { palette.muted };
-        let font = if chosen { theme::strong(13.5) } else { FontId::proportional(13.5) };
-        ui.painter().text(seg.center(), Align2::CENTER_CENTER, title, font, color);
-        if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            *current = tab;
-        }
+    if let Some(clicked) = theme::draw_segmented_glass_tabs(
+        ui,
+        ui.scope_id().with("settings_tabs"),
+        &labels,
+        active,
+        width,
+        34.0,
+        palette,
+    ) {
+        *current = Tab::ALL[clicked];
     }
 }
 

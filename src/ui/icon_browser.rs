@@ -9,7 +9,7 @@ use eframe::egui::{
 use super::{
     PageContext, glass, icon_font,
     theme::{self, Palette},
-    widgets::{dialog, open_folder, window_frame},
+    widgets::{dialog, open_folder},
 };
 use crate::core::icon_catalog::{Catalog, Group, Icon};
 
@@ -56,8 +56,7 @@ impl State {
         let mut close = false;
         let room = ctx.content_rect().size() - vec2(60.0, 60.0);
         let size = vec2(room.x.clamp(320.0, 840.0), room.y.clamp(240.0, 610.0));
-        let frame = window_frame(palette).inner_margin(Margin::ZERO);
-        let modal = dialog("icon_browser", palette).frame(frame).show(ctx, |ui| {
+        let modal = dialog("icon_browser", palette).margin(Margin::ZERO).show(ctx, |ui| {
             ui.set_min_size(size);
             ui.set_max_size(size);
             ui.spacing_mut().item_spacing = Vec2::ZERO;
