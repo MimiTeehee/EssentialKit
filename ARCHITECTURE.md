@@ -9,11 +9,13 @@ integration tests can use the engines and the shell without opening a window.
       logging.rs    rotating local log file
       config/       settings (TOML), shortcuts and file locations
       core/         logic with no GUI dependency
-        module.rs       the modules, their titles and summaries (including FlpScanner)
+        module.rs       the modules, their titles and summaries (`FL PROJECTS` + `KIT MAKER`)
         backup.rs       cancellable ZIP backup & restore for projects, drumkits, and settings
-        flp_parser.rs   hardened read-only binary FL Studio (.flp) parser
+        flp_parser.rs   hardened read-only binary FL Studio (.flp) parser (Summary + Full MIDI/playlist)
         flp_resolver.rs read-only FL Studio Registry discovery & moved-sample resolver (flags ambiguity)
         flp_analyzer.rs cancellable multi-folder .flp usage ranking, date filter, and EDM/Trap style
+        flp_synth.rs    pure-Rust 4-timbre synth + sample-locked resolved WAV playback engine (`FlpPlayer`)
+        flp_organizer.rs hierarchy inference, 3-stage recording detector, safe mover & persistent undo journal
         library.rs      an open project: samples and categories (images in library/)
         importer.rs     finds, checks and copies audio on a worker thread
         audio_file.rs   duration, validity and decoding of one audio file
@@ -53,8 +55,10 @@ integration tests can use the engines and the shell without opening a window.
         liquid_glass_gl.rs  GPU GLSL 330 Core Apple Liquid Glass refraction shader
         sf_svg.rs       Apple SF Symbols SVG rasterizer (resvg)
         fonts.rs        finds Apple SF Pro or Nexa on this computer, or falls back to Segoe UI
-        sidebar.rs      floating Liquid Glass navigation sidebar with traffic lights
+        sidebar.rs      floating Liquid Glass navigation sidebar (`FL PROJECTS` & `KIT MAKER`)
         flp_scanner.rs  dedicated FLP Scanner page with ranked table, waveforms, ambiguity resolver
+        flp_preview.rs  instant FLP Preview deck with timeline/piano-roll, transport pill & channel mixer
+        flp_organizer.rs guided 4-step FLP Organizer with convention inference, diff preview & 1-click undo
         backups.rs      Backups & Restore dialog for projects, drumkits, settings & templates
         widgets.rs      shared building blocks
         glass.rs        Tahoe backdrop, Liquid Glass panels, cards and rows
@@ -89,6 +93,8 @@ integration tests can use the engines and the shell without opening a window.
       utils/        filesystem helpers, number formats, filename checks
     tests/backup.rs     backs up and restores projects & settings in the real shell
     tests/flp_scanner.rs scans synthetic .flp projects and imports selected drums in the real shell
+    tests/flp_preview.rs auditions synthetic .flp beats with synth + real WAV drums & sibling bounce
+    tests/flp_organizer.rs infers hierarchy, moves beats/recordings safely, and verifies 1-click undo
     tests/shell.rs  drives the real shell: clicks, shortcuts, persistence
     tests/import.rs imports real audio into real projects
     tests/rename.rs renames real files, with clashes, undo and crashes
