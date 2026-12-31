@@ -7,8 +7,8 @@ A native Windows FL Studio drumkit studio, `.flp` usage scanner, customizer, and
 - **macOS 26 Tahoe Liquid Glass** (matching OpenExplorer & OpenSound):
   - Frameless Win11 rounded window with OS-DPI-locked macOS traffic lights (`Close`, `Minimize`, `Maximize`), native `WM_NCHITTEST` window dragging along empty sidebar regions, and `NyanWM_NativeChrome` integration.
   - GPU-accelerated GLSL 330 Core Apple Liquid Glass refraction (`src/ui/liquid_glass_gl.rs`) with hardware-mipmapped desktop/behind-window refraction on the floating sidebar and OpenExplorer Dark/Light palettes.
-  - Auto-syncs Dark/Light theme and glass opacity from OpenExplorer (`%APPDATA%\RustPilot\prefs.json`, read-only) — configurable under **Settings → Appearance**.
-  - Crisp Apple SF Symbols (`src/ui/sf_svg.rs`) and system Apple SF Pro / Nexa / Segoe UI typography.
+  - Auto-syncs Dark/Light theme and glass opacity from OpenExplorer (`%APPDATA%\RustPilot\prefs.json`, read-only) — configurable under **Settings → General → Advanced**.
+  - Crisp Apple SF Symbols (`src/ui/sf_svg.rs`), system Apple SF Pro / Nexa / Segoe UI typography with Windows CJK & Unicode symbol fallbacks (`YuGothM`, `meiryo`, `msyh`, `malgun`, `seguisym`), a producer-stage sidebar (`SAMPLES`, `BUILD & STYLE`, `DELIVER`), and a decluttered 3-tab **Settings** (`General`, `Kit Defaults`, `Shortcuts & Data`).
 
 ## FLP Scanner (Dedicated Sidebar Page)
 
@@ -26,8 +26,8 @@ A native Windows FL Studio drumkit studio, `.flp` usage scanner, customizer, and
 - **Library & Duplicates**: Search, filter, enhanced drum categorization, and acoustic duplicate detection.
 - **Bulk Renamer**: Rule-based renaming, word/Roman number formatting, sequential numbering (`Kick (1).wav`), full undo history, and crash-safe journaled exclusive renames (`renamore`).
 - **Audio Preview**: Low-latency playback with cached content-fingerprinted waveforms, zoom, and seek.
-- **Folder Builder, Image Manager, NFO Editor & Kit Studio**: Build nested kit layouts, crop/resize cover & folder artwork, edit FL Studio `.nfo` colors/icons/gradients/sort groups, and inspect a live **FL Studio Browser preview** with drag handles. See [docs/nfo-format.md](docs/nfo-format.md).
-- **Edit Existing Drumkits**: Edit any kit folder on disk with a preview of every change, automatic pre-save backups of changed/removed files, and crash-recoverable all-or-nothing transactions.
+- **Folder Builder, Image Manager, NFO Editor & Kit Studio**: Build nested kit layouts, drag and scroll directly on Image Manager artwork to pan & zoom the frame before opening Crop & Resize, style folders with 12 curated producer gradient presets (plus saveable custom gradients), click any sample in the FL Studio preview to audition it immediately (`Space` pause / `Shift+Space` or `■` stop / `Up`/`Down` step), and inspect live FL Studio Browser drag handles. See [docs/nfo-format.md](docs/nfo-format.md).
+- **Live Sync for Existing Drumkits**: Opening a drumkit folder via **Edit a drumkit…** enables debounced **Live Sync** by default — style, cover, and folder edits write directly to disk via crash-recoverable transactions with an automatic session backup + rolling backup. Any external file modification, sample deletion, or root kit rename automatically pauses Live Sync and opens the confirmation diff so nothing is ever overwritten silently. Toggle **Live Sync** anytime in Kit Studio’s header or **Settings → General**.
 - **Export Studio**: Atomic staged export to folder, ZIP, or both with full rollback on error/cancel and a one-click **Back up existing kit first** safeguard before replacing files. *(The legacy destructive `kit_builder.rs` folder wiper has been retired.)*
 
 ## Backups & Restore

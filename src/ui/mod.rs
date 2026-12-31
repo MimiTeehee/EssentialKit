@@ -88,6 +88,10 @@ pub enum Action {
     ChooseKit,
     /// Show what a save to the edited kit would change, and ask.
     SaveKit,
+    /// Toggle automatic Live Sync for opened drumkit folders.
+    ToggleLiveSync,
+    /// Run a Live Sync pass immediately (skipping debounce).
+    SyncKitNow,
     ChooseFiles,
     ChooseFolders,
     /// Ask for image files, and what they are for.
@@ -161,6 +165,8 @@ pub struct PageContext<'a> {
     pub library: Option<&'a mut Library>,
     /// An import, rename or export is running.
     pub busy: bool,
+    /// Live Sync status for an opened drumkit folder.
+    pub live_sync: kit_edit::LiveSyncState,
     pub templates: &'a TemplateStore<Template>,
     pub folder_templates: &'a TemplateStore<FolderTemplate>,
     pub nfo_templates: &'a TemplateStore<NfoTemplate>,

@@ -7,10 +7,14 @@ use super::{
     Action, ImageUse, PageContext, PageState, export, folder_builder, glass,
     nfo_preview::{self, Clicked},
     project::explain,
+    shortcuts,
     style_panel::{self, Ask},
     widgets::{empty_state, page_header, page_row, primary_button},
 };
-use crate::core::{library::Library, module::Module};
+use crate::{
+    config::Command,
+    core::{library::Library, module::Module},
+};
 
 /// Between two sheets.
 const GAP: f32 = glass::GAP as f32;
@@ -66,6 +70,19 @@ pub fn show(state: &mut PageState, ui: &mut Ui, cx: &mut PageContext<'_>) {
         // It has the choices to begin with.
         folders(state, ui, cx, library);
         return;
+    }
+
+    // Space toggles/pauses auditioned sample; Shift+Space stops playback cleanly.
+    let ctx = ui.ctx();
+    if ctx.memory(|m| m.top_modal_layer().is_none()) && !ctx.text_edit_focused() {
+        if shortcuts::pressed(ctx, Command::Stop) {
+            cx.audio.player.stop();
+        } else if shortcuts::pressed(ctx, Command::PlayPause)
+            && let Some(id) = cx.audio.player.sample()
+            && id >= 0
+        {
+            cx.audio.toggle(library, id);
+        }
     }
 
     let room = ui.available_rect_before_wrap();
@@ -141,8 +158,12 @@ fn widths(room: f32, columns: usize) -> Vec<f32> {
 }
 
 fn folders(state: &mut PageState, ui: &mut Ui, cx: &mut PageContext<'_>, library: &mut Library) {
+    let before = state.folders.selected(library);
     let rows = folder_builder::Rows::Folders;
     folder_builder::panel(&mut state.folders, &mut state.images, ui, cx, library, rows);
+    if state.folders.selected(library) != before {
+        state.preview.clear_sample_focus();
+    }
 }
 
 fn style(state: &mut PageState, ui: &mut Ui, cx: &mut PageContext<'_>, library: &mut Library) {
@@ -168,8 +189,13 @@ fn style(state: &mut PageState, ui: &mut Ui, cx: &mut PageContext<'_>, library: 
             let folders = selected.into_iter().map(Some).collect();
             return cx.actions.push(Action::CropImage(folders));
         }
+        Ask::Apply if library.edited().is_some() && cx.live_sync.is_active() => {
+            return cx.actions.push(Action::SyncKitNow);
+        }
         Ask::Apply if library.edited().is_some() => return cx.actions.push(Action::SaveKit),
         Ask::Apply => return export::start_apply(&mut state.export),
+        Ask::ToggleLiveSync => return cx.actions.push(Action::ToggleLiveSync),
+        Ask::ReviewKit => return cx.actions.push(Action::SaveKit),
     };
     let stored = looks.and_then(|looks| {
         state.folders.change_looks(library, looks).map_err(|error| explain(&error))
@@ -198,6 +224,8 @@ fn preview(state: &mut PageState, ui: &mut Ui, cx: &mut PageContext<'_>, library
     match clicked {
         Some(Clicked::Folder(folder)) => state.folders.open_folder(folder),
         Some(Clicked::Toggle(folder)) => state.folders.toggle_folder(library, folder),
+        Some(Clicked::Sample(id)) => cx.audio.play(library, id, 0.0),
+        Some(Clicked::StopAudio) => cx.audio.player.stop(),
         Some(Clicked::KeepOrder) => state.nfo.keep_order(library),
         Some(Clicked::Resize(fits)) => nfo_preview::resize(library, fits, cx.actions),
         Some(Clicked::Crop(folder)) => cx.actions.push(Action::CropImage(vec![folder])),

@@ -16,10 +16,14 @@ use eframe::egui::{
 
 use super::{
     PageContext,
-    folder_colors::{GRADIENTS, MAX_SAVED, add_saved, bar_image, fade, rgb},
+    folder_colors::{
+        GRADIENTS, MAX_SAVED, MAX_SAVED_GRADIENTS, add_saved, add_saved_gradient, bar_image, fade,
+        is_known_gradient, rgb,
+    },
     glass, icon_browser, icon_font,
     image_manager::{self, Thumbnail},
     image_previews::Shown,
+    kit_edit::LiveSyncState,
     nfo_editor::Pictures,
     theme::{self, Palette},
     widgets::{SAVE_KIT, checkbox, dialog, head_button, panel_title},
@@ -108,8 +112,12 @@ pub enum Ask {
     GradientBadge(Gradient),
     /// Crop and resize the image of the selected folders.
     CropBadge,
-    /// Write the kit for FL Studio.
+    /// Write the kit for FL Studio (or trigger immediate Live Sync).
     Apply,
+    /// Toggle automatic Live Sync for the edited drumkit.
+    ToggleLiveSync,
+    /// Open the diff/review dialog for a paused Live Sync conflict or review.
+    ReviewKit,
     Undo,
 }
 
@@ -155,9 +163,10 @@ pub fn show(
         }
         let changed = library.changed_looks();
         let shared = Shared::of(library, &state.folders);
+        let live_sync = cx.live_sync;
         inside(ui, top.shrink2(vec2(PAD, 0.0)), Layout::left_to_right(Align::Center), |ui| {
             let pending = state.folders.iter().any(|&id| changed.contains(&Some(id)));
-            ask = header(state, ui, palette, &shared, pending).or(ask.take());
+            ask = header(state, ui, palette, &shared, pending, live_sync).or(ask.take());
         });
         let middle = Rect::from_min_max(top.left_bottom(), bottom.right_top());
         if state.folders.is_empty() {
@@ -180,7 +189,7 @@ pub fn show(
             });
         }
         inside(ui, bottom.shrink2(vec2(PAD, 12.0)), Layout::left_to_right(Align::Center), |ui| {
-            ask = footer(ui, palette, subject, changed.len()).or(ask.take());
+            ask = footer(ui, palette, subject, changed.len(), live_sync).or(ask.take());
         });
         ask = windows(state, ui, cx, subject, &shared).or(ask.take());
     });
@@ -229,32 +238,111 @@ fn header(
     palette: Palette,
     shared: &Shared,
     pending: bool,
+    live_sync: LiveSyncState,
 ) -> Option<Ask> {
-    ui.label(panel_title("Style", palette.text));
-    if state.folders.is_empty() {
-        return None;
-    }
-    if pending {
-        let (dot, response) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-        ui.painter().circle_filled(dot.center(), 3.5, palette.accent);
-        response.on_hover_text("Changed since you last applied the kit");
-    }
-    ui.label(panel_title(&format!("{} selected", state.folders.len()), palette.accent));
     let mut ask = None;
+    ui.label(panel_title("Style", palette.text));
+    if !state.folders.is_empty() {
+        if pending {
+            let (dot, response) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+            ui.painter().circle_filled(dot.center(), 3.5, palette.accent);
+            response.on_hover_text("Changed since you last applied the kit");
+        }
+        ui.label(panel_title(&format!("{} selected", state.folders.len()), palette.accent));
+    }
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        let plain = shared.nfo.is_blank()
-            && shared.mixed.is_empty()
-            && shared.image.is_none()
-            && !shared.mixed_images;
-        ui.add_enabled_ui(!plain, |ui| {
-            let tip = "Takes color, icon, badge, tooltip and height away";
-            if quiet(ui, palette, "Reset all").on_hover_text(tip).clicked() {
-                let fields = [Field::Color, Field::IconIndex, Field::Tip, Field::HeightOfs];
-                ask = Some(Ask::Look(Looks::without(&state.folders, &fields, true)));
-            }
-        });
+        if !state.folders.is_empty() {
+            let plain = shared.nfo.is_blank()
+                && shared.mixed.is_empty()
+                && shared.image.is_none()
+                && !shared.mixed_images;
+            ui.add_enabled_ui(!plain, |ui| {
+                let tip = "Takes color, icon, badge, tooltip and height away";
+                if quiet(ui, palette, "Reset all").on_hover_text(tip).clicked() {
+                    let fields = [Field::Color, Field::IconIndex, Field::Tip, Field::HeightOfs];
+                    ask = Some(Ask::Look(Looks::without(&state.folders, &fields, true)));
+                }
+            });
+        }
+        if let Some(pill_ask) = live_sync_pill(ui, palette, live_sync) {
+            ask = Some(pill_ask);
+        }
     });
     ask
+}
+
+fn live_sync_pill(ui: &mut Ui, palette: Palette, state: LiveSyncState) -> Option<Ask> {
+    let (dot, label, tip, action) = match state {
+        LiveSyncState::NotLinked => return None,
+        LiveSyncState::Synced => (
+            palette.live,
+            "Live",
+            "Live Sync is on: edits write directly to the drumkit with automatic backups. Click to pause.",
+            Ask::ToggleLiveSync,
+        ),
+        LiveSyncState::Pending(_) => (
+            palette.accent,
+            "Live…",
+            "Changes waiting to sync live to the drumkit. Click to pause Live Sync.",
+            Ask::ToggleLiveSync,
+        ),
+        LiveSyncState::Syncing => (
+            palette.accent,
+            "Syncing…",
+            "Writing live edits to the drumkit folder…",
+            Ask::ToggleLiveSync,
+        ),
+        LiveSyncState::Off => (
+            palette.muted,
+            "Live: Off",
+            "Live Sync is off (manual save mode). Click to enable live drumkit updates.",
+            Ask::ToggleLiveSync,
+        ),
+        LiveSyncState::Conflict => (
+            palette.warning,
+            "Conflict",
+            "Files changed outside EssentialKit. Click to review changes before saving.",
+            Ask::ReviewKit,
+        ),
+        LiveSyncState::NeedsReview => (
+            palette.warning,
+            "Review",
+            "Live Sync paused for a change that needs confirmation. Click to review.",
+            Ask::ReviewKit,
+        ),
+    };
+    let font = theme::strong(11.5);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), palette.text);
+    let size = vec2(galley.size().x + 24.0, 22.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Live Sync: {label}")));
+    let fill = if response.hovered() {
+        palette.raised
+    } else if matches!(state, LiveSyncState::Conflict | LiveSyncState::NeedsReview) {
+        palette.warning.gamma_multiply(0.16)
+    } else {
+        palette.rail
+    };
+    ui.painter().rect_filled(rect, 11.0, fill);
+    let stroke_color = if matches!(state, LiveSyncState::Conflict | LiveSyncState::NeedsReview) {
+        palette.warning.gamma_multiply(0.65)
+    } else {
+        palette.line
+    };
+    ui.painter().rect_stroke(rect, 11.0, Stroke::new(1.0, stroke_color), StrokeKind::Inside);
+    ui.painter().circle_filled(pos2(rect.left() + 10.0, rect.center().y), 3.5, dot);
+    ui.painter().text(
+        pos2(rect.left() + 18.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        palette.text,
+    );
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tip)
+        .clicked()
+        .then_some(action)
 }
 
 fn nothing_selected(ui: &mut Ui, palette: Palette, room: Rect) {
@@ -435,28 +523,97 @@ fn color(
     if let Some(color) = picked {
         *(if state.at_end { &mut gradient.end } else { &mut gradient.start }) = color;
     }
-    ui.add_space(4.0);
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label(panel_title("Presets", palette.muted));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let can_save = !is_known_gradient(cx.settings, gradient)
+                && cx.settings.nfo.gradients.len() < MAX_SAVED_GRADIENTS;
+            if can_save {
+                let save = quiet(ui, palette, "+ Save");
+                save.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Save gradient"));
+                if save.on_hover_text("Save this gradient as a preset").clicked() {
+                    add_saved_gradient(cx.settings, gradient);
+                }
+            }
+        });
+    });
+    ui.add_space(3.0);
     let mut chosen = false;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        let count = GRADIENTS.len() as f32;
-        let width = (ui.available_width() - 0.1 - 6.0 * (count - 1.0)) / count;
-        let size = vec2(width.max(30.0), 20.0);
-        for (name, preset) in GRADIENTS {
-            let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-            response.widget_info(|| {
-                let same = state.gradient == preset;
-                WidgetInfo::selected(Role::Button, true, same, format!("{name} gradient"))
+    let mut forget_gradient = None;
+    let saved_gradients = cx.settings.nfo.gradients.clone();
+    let avail = ui.available_width();
+    let cols = if avail < 250.0 { 4 } else { 6 };
+    let gap = 6.0;
+    let tile_w = ((avail - 0.5 - gap * (cols - 1) as f32) / cols as f32).max(28.0);
+    let tile_size = vec2(tile_w, 22.0);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(gap, gap);
+        for row in GRADIENTS.chunks(cols) {
+            ui.horizontal(|ui| {
+                for &(name, preset) in row {
+                    let (rect, response) = ui.allocate_exact_size(tile_size, Sense::click());
+                    let is_active = gradient == preset;
+                    response.widget_info(|| {
+                        WidgetInfo::selected(
+                            Role::Button,
+                            true,
+                            state.gradient == preset,
+                            format!("{name} gradient"),
+                        )
+                    });
+                    fade(ui, rect.shrink(if is_active { 3.5 } else { 0.0 }), preset);
+                    let near = response.hovered() || response.has_focus();
+                    outline(ui, palette, rect, 7.0, is_active, near);
+                    if response
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(name)
+                        .clicked()
+                    {
+                        gradient = preset;
+                        chosen = true;
+                    }
+                }
             });
-            fade(ui, rect.shrink(if gradient == preset { 4.0 } else { 0.0 }), preset);
-            let near = response.hovered() || response.has_focus();
-            outline(ui, palette, rect, 7.0, gradient == preset, near);
-            if response.on_hover_text(name).clicked() {
-                gradient = preset;
-                chosen = true;
+        }
+        if !saved_gradients.is_empty() {
+            for (row_idx, row) in saved_gradients.chunks(cols).enumerate() {
+                ui.horizontal(|ui| {
+                    for (col_idx, saved) in row.iter().enumerate() {
+                        let idx = row_idx * cols + col_idx;
+                        let preset = Gradient::new(saved.start, saved.end);
+                        let name =
+                            format!("Saved {} → {}", saved.start.to_hex(), saved.end.to_hex());
+                        let (rect, response) = ui.allocate_exact_size(tile_size, Sense::click());
+                        let is_active = gradient == preset;
+                        response.widget_info(|| {
+                            WidgetInfo::selected(Role::Button, true, is_active, &name)
+                        });
+                        fade(ui, rect.shrink(if is_active { 3.5 } else { 0.0 }), preset);
+                        let near = response.hovered() || response.has_focus();
+                        outline(ui, palette, rect, 7.0, is_active, near);
+                        let clicked = response.clicked();
+                        response
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(format!("{name}\nRight-click to forget"))
+                            .context_menu(|ui| {
+                                if ui.button("Forget this gradient").clicked() {
+                                    forget_gradient = Some(idx);
+                                    ui.close();
+                                }
+                            });
+                        if clicked {
+                            gradient = preset;
+                            chosen = true;
+                        }
+                    }
+                });
             }
         }
     });
+    if let Some(idx) = forget_gradient {
+        cx.settings.nfo.gradients.remove(idx);
+    }
     if folders.len() < 2 {
         let text = "FL Studio gives a folder one color. Select more folders to run the gradient \
                     over them, or use the gradient as a badge below.";
@@ -986,7 +1143,13 @@ fn tooltip_and_height(
     ask
 }
 
-fn footer(ui: &mut Ui, palette: Palette, subject: &Subject<'_>, changed: usize) -> Option<Ask> {
+fn footer(
+    ui: &mut Ui,
+    palette: Palette,
+    subject: &Subject<'_>,
+    changed: usize,
+    live_sync: LiveSyncState,
+) -> Option<Ask> {
     let mut ask = None;
     let library = subject.library;
     let height = ui.available_height();
@@ -998,25 +1161,45 @@ fn footer(ui: &mut Ui, palette: Palette, subject: &Subject<'_>, changed: usize) 
     // Also without new looks, because samples and names may have changed.
     let can = !subject.applying && library.structure().is_some();
     let edited = library.edited().is_some();
+    let live = edited && live_sync.is_active();
     let changed = if edited { kit_edit::pending(library) } else { changed };
-    let text = match (subject.applying, changed) {
-        (true, _) if edited => "Please wait…".to_owned(),
-        (false, 0) if edited => "Save to kit".to_owned(),
-        (false, count) if edited => format!("Save to kit ({count})"),
-        (true, _) => "Applying…".to_owned(),
-        (false, 0) if narrow => "Apply".to_owned(),
-        (false, count) if narrow => format!("Apply ({count})"),
-        (false, 0) => "Apply to FL Studio".to_owned(),
-        (false, count) => format!("Apply to FL Studio ({count})"),
+    let text = if live {
+        match (subject.applying || live_sync == LiveSyncState::Syncing, changed) {
+            (true, _) => "Syncing…".to_owned(),
+            (false, 0) => "Synced".to_owned(),
+            (false, count) => format!("Sync now ({count})"),
+        }
+    } else {
+        match (subject.applying, changed) {
+            (true, _) if edited => "Please wait…".to_owned(),
+            (false, 0) if edited => "Save to kit".to_owned(),
+            (false, count) if edited => format!("Save to kit ({count})"),
+            (true, _) => "Applying…".to_owned(),
+            (false, 0) if narrow => "Apply".to_owned(),
+            (false, count) if narrow => format!("Apply ({count})"),
+            (false, 0) => "Apply to FL Studio".to_owned(),
+            (false, count) => format!("Apply to FL Studio ({count})"),
+        }
     };
-    let color = if can { palette.on_accent } else { palette.muted };
-    let fill = if can { palette.accent } else { palette.raised };
+    let (color, fill) = if live {
+        (if can { palette.text } else { palette.muted }, palette.raised)
+    } else if can {
+        (palette.on_accent, palette.accent)
+    } else {
+        (palette.muted, palette.raised)
+    };
     let button = Button::new(RichText::new(text).font(theme::strong(14.0)).color(color))
         .fill(fill)
         .corner_radius(10)
         .truncate();
     let apply = ui.add_enabled_ui(can, |ui| ui.add_sized(vec2(wide, height), button)).inner;
-    let tip = if edited { SAVE_KIT } else { "Writes the kit where FL Studio's browser shows it" };
+    let tip = if live {
+        "Live Sync writes edits automatically. Click to sync immediately."
+    } else if edited {
+        SAVE_KIT
+    } else {
+        "Writes the kit where FL Studio's browser shows it"
+    };
     if apply.on_hover_text(tip).clicked() {
         ask = Some(Ask::Apply);
     }
@@ -1198,6 +1381,7 @@ mod tests {
             settings: &mut host.settings,
             library: None,
             busy: false,
+            live_sync: LiveSyncState::NotLinked,
             templates: &templates,
             folder_templates: &folder_templates,
             nfo_templates: &nfo_templates,

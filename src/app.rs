@@ -50,6 +50,14 @@ use crate::{
 /// How long settings must stay unchanged before they are written, so dragging
 /// the sidebar or window does not hammer the disk.
 const SAVE_DELAY: Duration = Duration::from_millis(600);
+/// Debounce window before Live Sync writes edits to an opened drumkit folder.
+const LIVE_SYNC_DEBOUNCE: Duration = Duration::from_millis(800);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LivePause {
+    Conflict,
+    NeedsReview,
+}
 
 pub struct RumbleApp {
     paths: AppPaths,
@@ -74,6 +82,16 @@ pub struct RumbleApp {
     kit: Option<kit_edit::Job>,
     /// Waits for a yes before the drumkit folder changes.
     saving: Option<kit_edit::Confirm>,
+    /// When the next debounced Live Sync pass should fire.
+    live_sync_at: Option<Instant>,
+    /// Last project revision scheduled or synced by Live Sync.
+    live_sync_rev: Option<u64>,
+    /// Set when Live Sync pauses due to external disk conflicts or edits needing review.
+    live_sync_paused: Option<LivePause>,
+    /// First backup created during this Live Sync session (always kept).
+    live_session_backup: Option<PathBuf>,
+    /// Most recent rolling backup created by Live Sync (only the latest is kept).
+    live_rolling_backup: Option<PathBuf>,
     /// The project to go back to if a kit can't be opened.
     before: Option<PathBuf>,
     templates: TemplateStore<Template>,
@@ -193,6 +211,11 @@ impl RumbleApp {
             backups_ui: backups::State::default(),
             kit: None,
             saving: None,
+            live_sync_at: None,
+            live_sync_rev: None,
+            live_sync_paused: None,
+            live_session_backup: None,
+            live_rolling_backup: None,
             before: None,
             saved: settings.clone(),
             settings,
@@ -282,6 +305,35 @@ impl RumbleApp {
     /// A drumkit folder is being read or saved.
     pub fn is_on_kit(&self) -> bool {
         self.kit.is_some()
+    }
+
+    /// Current Live Sync status for the open project, if it edits a drumkit on disk.
+    pub fn live_sync_state(&self) -> kit_edit::LiveSyncState {
+        use kit_edit::LiveSyncState;
+        let Some(library) = &self.library else {
+            return LiveSyncState::NotLinked;
+        };
+        if library.edited().is_none() {
+            return LiveSyncState::NotLinked;
+        }
+        if let Some(paused) = self.live_sync_paused {
+            return match paused {
+                LivePause::Conflict => LiveSyncState::Conflict,
+                LivePause::NeedsReview => LiveSyncState::NeedsReview,
+            };
+        }
+        if !self.settings.live_kit_sync {
+            return LiveSyncState::Off;
+        }
+        if self.kit.as_ref().is_some_and(kit_edit::Job::is_silent) {
+            return LiveSyncState::Syncing;
+        }
+        let pending = core::kit_edit::pending(library);
+        if pending > 0 || self.live_sync_at.is_some() {
+            LiveSyncState::Pending(pending)
+        } else {
+            LiveSyncState::Synced
+        }
     }
 
     fn report(&mut self, text: impl Into<String>) {
@@ -538,6 +590,24 @@ impl RumbleApp {
                 }
             }
             Action::SaveKit => self.compare_kit(ctx),
+            Action::ToggleLiveSync => {
+                self.settings.live_kit_sync = !self.settings.live_kit_sync;
+                self.live_sync_paused = None;
+                self.live_sync_at = None;
+                if self.settings.live_kit_sync
+                    && let Some(library) = &self.library
+                    && library.edited().is_some()
+                    && core::kit_edit::pending(library) > 0
+                {
+                    self.live_sync_rev = Some(library.revision());
+                    self.live_sync_at = Some(Instant::now());
+                }
+            }
+            Action::SyncKitNow => {
+                self.live_sync_at = None;
+                self.live_sync_paused = None;
+                self.start_live_sync(ctx);
+            }
             Action::ChooseNfo(folder) => self.pick = Some(Pick::OpenNfo(folder)),
             Action::SaveNfo { name, text } => self.pick = Some(Pick::SaveNfo { name, text }),
             Action::ChooseFiles => self.pick = Some(Pick::SampleFiles),
@@ -877,6 +947,92 @@ impl RumbleApp {
         }
     }
 
+    /// Runs a quiet background Live Sync pass on the edited drumkit folder.
+    fn start_live_sync(&mut self, ctx: &Context) {
+        if self.import.is_some()
+            || self.rename.is_some()
+            || self.export.is_some()
+            || self.kit.is_some()
+            || self.backup.is_some()
+            || self.saving.is_some()
+            || self.pages.images.is_importing()
+        {
+            return;
+        }
+        let Some(library) = &self.library else { return };
+        if library.edited().is_none() {
+            return;
+        }
+        match core::kit_edit::snapshot(library) {
+            Ok(snapshot) => {
+                self.live_sync_rev = Some(library.revision());
+                match kit_edit::Job::live_sync(snapshot, ctx) {
+                    Ok(job) => self.kit = Some(job),
+                    Err(error) => {
+                        tracing::error!(%error, "live sync did not start");
+                        self.report(format!("Live sync could not start: {error}"));
+                    }
+                }
+            }
+            Err(error) => self.kit_failed("Live sync paused", &error),
+        }
+    }
+
+    /// Arms and triggers debounced Live Sync after edits settle (never mid-drag or mid-typing).
+    fn schedule_live_sync(&mut self, ctx: &Context) {
+        if !self.settings.live_kit_sync || self.live_sync_paused.is_some() {
+            self.live_sync_at = None;
+            return;
+        }
+        let busy = self.import.is_some()
+            || self.rename.is_some()
+            || self.export.is_some()
+            || self.kit.is_some()
+            || self.backup.is_some()
+            || self.saving.is_some()
+            || self.pages.images.is_importing()
+            || ctx.memory(|m| m.top_modal_layer().is_some());
+        if busy {
+            return;
+        }
+        let Some(library) = &self.library else {
+            self.live_sync_at = None;
+            return;
+        };
+        if library.edited().is_none() {
+            self.live_sync_at = None;
+            return;
+        }
+        let rev = library.revision();
+        let pending = core::kit_edit::pending(library);
+        let interacting = ctx.input(|i| i.pointer.any_down()) || ctx.text_edit_focused();
+
+        if pending > 0 && self.live_sync_rev != Some(rev) {
+            self.live_sync_rev = Some(rev);
+            self.live_sync_at = Some(Instant::now() + LIVE_SYNC_DEBOUNCE);
+        } else if pending == 0 {
+            self.live_sync_rev = Some(rev);
+            self.live_sync_at = None;
+        }
+
+        if interacting {
+            if self.live_sync_at.is_some() {
+                self.live_sync_at = Some(Instant::now() + LIVE_SYNC_DEBOUNCE);
+            }
+            return;
+        }
+
+        if let Some(when) = self.live_sync_at {
+            let now = Instant::now();
+            if now >= when {
+                self.live_sync_at = None;
+                self.start_live_sync(ctx);
+            } else {
+                ctx.request_repaint_after(when.saturating_duration_since(now));
+            }
+        }
+    }
+
     fn start_kit_job(&mut self, job: std::io::Result<kit_edit::Job>) {
         match job {
             Ok(job) => {
@@ -924,8 +1080,10 @@ impl RumbleApp {
                 }
             }
             Finished::Saved(Ok(saved)) => {
+                self.live_sync_paused = None;
                 let Some(library) = &mut self.library else { return };
                 let stored = core::kit_edit::finish(library, &saved);
+                self.live_sync_rev = Some(library.revision());
                 self.report(kit_edit::summary(&saved));
                 if let Err(error) = stored {
                     self.kit_failed("The drumkit was saved, but the project was not", &error);
@@ -933,6 +1091,58 @@ impl RumbleApp {
             }
             Finished::Saved(Err(KitError::Cancelled)) => {
                 self.report("Saving was cancelled. Nothing in the drumkit folder has changed.");
+            }
+            Finished::LiveSynced(Ok(core::kit_edit::LiveSyncOutcome::UpToDate)) => {
+                self.live_sync_rev = self.library.as_ref().map(Library::revision);
+            }
+            Finished::LiveSynced(Ok(core::kit_edit::LiveSyncOutcome::Saved(saved))) => {
+                self.live_sync_paused = None;
+                let Some(library) = &mut self.library else { return };
+                let stored = core::kit_edit::finish(library, &saved);
+                self.live_sync_rev = Some(library.revision());
+                // Retain the first session-start backup plus at most one rolling pre-sync backup
+                // inside the project's own backups directory.
+                if let Some(backup) = &saved.backup {
+                    let backups_root = library.folder().join("backups");
+                    if self.live_session_backup.is_none() {
+                        self.live_session_backup = Some(backup.clone());
+                    } else if let Some(prev) = self.live_rolling_backup.replace(backup.clone())
+                        && self.live_session_backup.as_ref() != Some(&prev)
+                        && prev.parent() == Some(backups_root.as_path())
+                    {
+                        let _ = std::fs::remove_dir_all(&prev);
+                    }
+                }
+                if !saved.notes.is_empty() {
+                    self.report(saved.notes.join(" "));
+                }
+                if let Err(error) = stored {
+                    self.kit_failed("The drumkit was synced, but the project was not", &error);
+                }
+            }
+            Finished::LiveSynced(Ok(core::kit_edit::LiveSyncOutcome::Conflict(compared))) => {
+                let (snapshot, changes) = *compared;
+                self.live_sync_paused = Some(LivePause::Conflict);
+                if let Some(edited) = self.library.as_ref().and_then(Library::edited) {
+                    self.saving =
+                        Some(kit_edit::Confirm { kit: edited.folder.clone(), snapshot, changes });
+                }
+                self.report(
+                    "Live sync paused: files in the drumkit changed outside EssentialKit. Review changes before saving.",
+                );
+            }
+            Finished::LiveSynced(Ok(core::kit_edit::LiveSyncOutcome::NeedsReview(compared))) => {
+                let (snapshot, changes) = *compared;
+                self.live_sync_paused = Some(LivePause::NeedsReview);
+                if let Some(edited) = self.library.as_ref().and_then(Library::edited) {
+                    self.saving =
+                        Some(kit_edit::Confirm { kit: edited.folder.clone(), snapshot, changes });
+                }
+            }
+            Finished::LiveSynced(Err(KitError::Cancelled)) => {}
+            Finished::LiveSynced(Err(error)) => {
+                self.live_sync_paused = Some(LivePause::NeedsReview);
+                self.kit_failed("Live sync paused", &error);
             }
             Finished::Compared(Err(error)) | Finished::Saved(Err(error)) => {
                 self.kit_failed("The drumkit was not saved", &error);
@@ -969,6 +1179,11 @@ impl RumbleApp {
             self.report(text);
         }
         self.saving = None;
+        self.live_sync_at = None;
+        self.live_sync_paused = None;
+        self.live_session_backup = None;
+        self.live_rolling_backup = None;
+        self.live_sync_rev = Some(library.revision());
         if let Some(report) = library.take_recovered() {
             self.report(format!(
                 "RUMBLE was closed during a rename. It is sorted out now: {} renamed, {} kept the old name.",
@@ -987,6 +1202,11 @@ impl RumbleApp {
         self.audio.player.clear();
         self.library = None;
         self.missing_check = None;
+        self.live_sync_at = None;
+        self.live_sync_rev = None;
+        self.live_sync_paused = None;
+        self.live_session_backup = None;
+        self.live_rolling_backup = None;
         self.settings.open_project = None;
     }
 
@@ -1673,7 +1893,9 @@ impl RumbleApp {
         {
             running.job.cancel();
         }
-        if let Some(job) = &self.kit {
+        if let Some(job) = &self.kit
+            && !job.is_silent()
+        {
             job.bar(ui, palette);
         }
         if let Some(running) = &self.rename {
@@ -1749,11 +1971,14 @@ impl RumbleApp {
         glass::backdrop(ui, palette, self.current as usize, self.audio.level());
 
         let mut actions = Vec::new();
+        let live_sync = self.live_sync_state();
         let (images, library) = (&mut self.pages.images, &mut self.library);
         let cover = |ui: &mut Ui, spare: Option<f32>| {
             let Some(library) = library else { return };
             match spare {
-                Some(spare) => cover::block(images, ui, palette, library, spare, &mut actions),
+                Some(spare) => {
+                    cover::block(images, ui, palette, library, spare, live_sync, &mut actions);
+                }
                 None => cover::small(images, ui, palette, library),
             }
         };
@@ -1789,6 +2014,7 @@ impl RumbleApp {
                         || self.export.is_some()
                         || self.kit.is_some()
                         || self.backup.is_some(),
+                    live_sync,
                     templates: &self.templates,
                     folder_templates: &self.folder_templates,
                     nfo_templates: &self.nfo_templates,
@@ -1854,6 +2080,7 @@ impl RumbleApp {
         self.save_when_settled(&ctx);
         self.store_naming(&ctx);
         self.store_nfos(&ctx);
+        self.schedule_live_sync(&ctx);
     }
 }
 

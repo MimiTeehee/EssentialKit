@@ -11,6 +11,7 @@ use super::{
     image_icons::{Icon, icon_button},
     image_manager::{Edit, State, apply, key},
     image_previews::{Previews, Shown, paint, paint_broken},
+    kit_edit::LiveSyncState,
     theme::{self, Palette},
     widgets::{OPEN, SAVE_KIT, dialog, panel_title, section_title},
 };
@@ -30,7 +31,7 @@ const PICTURE: std::ops::RangeInclusive<f32> = 60.0..=150.0;
 /// The block at the bottom of the sidebar, in the space that `ui` has left.
 pub fn sidebar(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, library: &mut Library) {
     let spare = ui.available_height();
-    block(state, ui, cx.palette, library, spare, cx.actions);
+    block(state, ui, cx.palette, library, spare, cx.live_sync, cx.actions);
 }
 
 /// The same without a page. `spare` is the height that nothing else needs.
@@ -40,6 +41,7 @@ pub fn block(
     palette: Palette,
     library: &mut Library,
     spare: f32,
+    live_sync: LiveSyncState,
     actions: &mut Vec<Action>,
 ) {
     let height = (spare - REST).clamp(*PICTURE.start(), *PICTURE.end());
@@ -76,14 +78,36 @@ pub fn block(
             });
             let line = ui.available_rect_before_wrap().x_range().shrink(14.0);
             ui.painter().hline(line, ui.cursor().top(), Stroke::new(1.0, palette.line));
-            let (text, hint, action) = match library.edited() {
-                Some(_) => ("Save to kit…", SAVE_KIT, Action::SaveKit),
-                None => {
-                    let action = Action::Navigate(Module::ExportStudio);
-                    ("Export kit…", "Opens the Export Studio", action)
-                }
+            let (text, hint, action) = match (library.edited(), live_sync) {
+                (Some(_), LiveSyncState::Synced) => (
+                    "Live · Synced".to_owned(),
+                    "Edits sync directly to the drumkit folder. Click to check or review."
+                        .to_owned(),
+                    Action::SyncKitNow,
+                ),
+                (Some(_), LiveSyncState::Syncing) => (
+                    "Live · Syncing…".to_owned(),
+                    "Writing live updates to the drumkit folder".to_owned(),
+                    Action::SyncKitNow,
+                ),
+                (Some(_), LiveSyncState::Pending(count)) => (
+                    format!("Sync now ({count})"),
+                    "Live Sync will write shortly, or click to sync now".to_owned(),
+                    Action::SyncKitNow,
+                ),
+                (Some(_), LiveSyncState::Conflict | LiveSyncState::NeedsReview) => (
+                    "Review changes…".to_owned(),
+                    "Live Sync paused so you can review changes before writing".to_owned(),
+                    Action::SaveKit,
+                ),
+                (Some(_), _) => ("Save to kit…".to_owned(), SAVE_KIT.to_owned(), Action::SaveKit),
+                (None, _) => (
+                    "Export kit…".to_owned(),
+                    "Opens the Export Studio".to_owned(),
+                    Action::Navigate(Module::ExportStudio),
+                ),
             };
-            if wide_button(ui, palette, text, hint).clicked() {
+            if wide_button(ui, palette, &text, &hint).clicked() {
                 actions.push(action);
             }
         });

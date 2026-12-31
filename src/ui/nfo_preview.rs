@@ -77,6 +77,10 @@ pub enum Clicked {
     Folder(Option<i64>),
     /// Put it in or out of the selection. For a click with Ctrl.
     Toggle(Option<i64>),
+    /// Click on a sample row to audition it immediately.
+    Sample(i64),
+    /// Click on the active sample's stop glyph to stop playback.
+    StopAudio,
     /// Number the folders, so that their order stays.
     KeepOrder,
     /// New sizes for the images of these folders. Comes once, after a drag.
@@ -105,6 +109,11 @@ pub struct State {
     moving: Vec<Item>,
     /// Bring the selected folder into view.
     reveal: bool,
+    /// Whether the user last interacted with sample rows in the preview (for Up/Down auditioning).
+    focused_samples: bool,
+    /// Last auditioned sample in the preview, and whether to scroll it into view.
+    active_sample: Option<i64>,
+    reveal_sample: bool,
     /// The window is too narrow for a page and the preview.
     narrow: bool,
     /// In a narrow window, the preview is there instead of the page.
@@ -191,6 +200,8 @@ pub fn dock(module: Module, state: &mut PageState, ui: &mut Ui, cx: &mut PageCon
             Module::FolderBuilder => state.folders.open_folder(folder),
             _ => state.images.select(library, folder),
         },
+        Some(Clicked::Sample(id)) => cx.audio.play(library, id, 0.0),
+        Some(Clicked::StopAudio) => cx.audio.player.stop(),
         Some(Clicked::KeepOrder) => state.nfo.keep_order(library),
         Some(Clicked::Resize(fits)) => resize(library, fits, cx.actions),
         Some(Clicked::Crop(folder)) => cx.actions.push(Action::CropImage(vec![folder])),
@@ -221,6 +232,10 @@ impl PageState {
 }
 
 impl State {
+    pub fn clear_sample_focus(&mut self) {
+        self.focused_samples = false;
+    }
+
     fn toggle(&mut self, cx: &mut PageContext<'_>) {
         self.flip(&mut cx.settings.preview.open);
     }
@@ -418,7 +433,10 @@ impl State {
                 ui.painter().hline(across, hint.response.rect.top(), line);
                 let (pointed, asked) = self.browser(ui, cx, library, listing, pictures, selected);
                 event = event.or(asked);
-                paint_hint(ui.painter(), hint.inner, pointed);
+                let pointed_playing = pointed.is_some_and(
+                    |row| matches!(row.item, Item::Sample(id) if cx.audio.is_playing(id)),
+                );
+                paint_hint(ui.painter(), hint.inner, pointed, pointed_playing);
             }
             Some(Err(problem)) => {
                 let text = RichText::new(problem).color(theme::Palette::DARK.error);
@@ -514,6 +532,44 @@ impl State {
         let mut pointed = None;
         let mut event = None;
         let fixed = fixed_order(library);
+        let modal_or_typing =
+            ui.ctx().memory(|m| m.top_modal_layer().is_some()) || ui.ctx().text_edit_focused();
+        // Up/Down steps through visible samples when the user is auditioning in the preview.
+        if self.focused_samples && !modal_or_typing {
+            let step = ui.input(|i| {
+                if i.modifiers.is_none() && i.key_pressed(Key::ArrowDown) {
+                    1_isize
+                } else if i.modifiers.is_none() && i.key_pressed(Key::ArrowUp) {
+                    -1_isize
+                } else {
+                    0
+                }
+            });
+            if step != 0 {
+                let sample_ids: Vec<i64> = places
+                    .iter()
+                    .filter_map(|p| match rows[p.index].item {
+                        Item::Sample(id) => Some(id),
+                        _ => None,
+                    })
+                    .collect();
+                if !sample_ids.is_empty() {
+                    let current_pos = self
+                        .active_sample
+                        .and_then(|id| sample_ids.iter().position(|&other| other == id));
+                    let next_idx = match current_pos {
+                        Some(pos) => {
+                            (pos as isize + step).clamp(0, (sample_ids.len() - 1) as isize) as usize
+                        }
+                        None => 0,
+                    };
+                    let next_id = sample_ids[next_idx];
+                    self.active_sample = Some(next_id);
+                    self.reveal_sample = true;
+                    event = Some(Clicked::Sample(next_id));
+                }
+            }
+        }
         let mut inside = ui.new_child(UiBuilder::new().max_rect(area));
         ScrollArea::both().id_salt("fl_browser").auto_shrink(false).show_viewport(
             &mut inside,
@@ -537,6 +593,11 @@ impl State {
                         );
                         ui.scroll_to_rect(line, None);
                     }
+                    if self.reveal_sample
+                        && matches!(row.item, Item::Sample(id) if Some(id) == self.active_sample)
+                    {
+                        ui.scroll_to_rect(rect, None);
+                    }
                     if let (Item::Folder(folder) | Item::Cover(folder), Some(image)) =
                         (&row.item, place.image)
                         && selected.contains(folder)
@@ -557,12 +618,63 @@ impl State {
                     if response.hovered() {
                         pointed = Some(row);
                     }
+                    let (playing, progress, stop_rect) = match row.item {
+                        Item::Sample(sample_id) => {
+                            let is_playing = cx.audio.is_playing(sample_id);
+                            let progress = if is_playing {
+                                let total = library
+                                    .sample(sample_id)
+                                    .and_then(|s| s.info.duration_ms)
+                                    .map(|ms| ms as f64 / 1000.0)
+                                    .filter(|&secs| secs > 0.0);
+                                cx.audio
+                                    .position(sample_id)
+                                    .zip(total)
+                                    .map(|(now, secs)| (now / secs).clamp(0.0, 1.0) as f32)
+                            } else {
+                                None
+                            };
+                            let stop = is_playing.then(|| {
+                                let right = (origin.x + viewport.right()).min(rect.right()) - 6.0;
+                                Rect::from_min_size(
+                                    pos2(right - 18.0, rect.top() + (place.line - 18.0) * 0.5),
+                                    vec2(18.0, 18.0),
+                                )
+                            });
+                            (is_playing, progress, stop)
+                        }
+                        _ => (false, None, None),
+                    };
+                    let stop_hovered = stop_rect
+                        .is_some_and(|sr| response.hover_pos().is_some_and(|pos| sr.contains(pos)));
                     let look = Look {
                         selected: is_selected(row),
                         hovered: response.hovered() || response.has_focus(),
                         open: is_open,
+                        playing,
+                        progress,
+                        stop_rect,
+                        stop_hovered,
                     };
                     paint_row(ui, rect, row, pictures, zoom, place, look);
+                    if let Item::Sample(sample_id) = row.item {
+                        if response.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if response.clicked() {
+                            let hit_stop = stop_rect.is_some_and(|sr| {
+                                response.interact_pointer_pos().is_some_and(|p| sr.contains(p))
+                            });
+                            if hit_stop {
+                                event = Some(Clicked::StopAudio);
+                            } else {
+                                self.focused_samples = true;
+                                self.active_sample = Some(sample_id);
+                                event = Some(Clicked::Sample(sample_id));
+                            }
+                        }
+                        continue;
+                    }
                     let (Item::Folder(folder) | Item::Cover(folder)) = row.item else { continue };
                     if response.drag_started()
                         && let Some(beside) = Siblings::of(rows, place.index)
@@ -583,6 +695,7 @@ impl State {
                     if response.double_clicked() && on_image {
                         event = Some(Clicked::Crop(folder));
                     } else if response.clicked() {
+                        self.focused_samples = false;
                         let add = ui.input(|input| input.modifiers.command);
                         // The image is for selecting and resizing.
                         let opens = matches!(row.item, Item::Folder(_));
@@ -605,6 +718,7 @@ impl State {
             },
         );
         self.reveal = false;
+        self.reveal_sample = false;
         let main = selected.first().map(|folder| Item::Folder(*folder));
         let shown = pointed.or_else(|| rows.iter().find(|row| Some(&row.item) == main.as_ref()));
         (shown, event)
@@ -612,10 +726,11 @@ impl State {
 
     fn row(&self, ui: &Ui, id: Id, rect: Rect, row: &Row, open: bool) -> egui::Response {
         let folder = matches!(row.item, Item::Folder(_));
+        let sample = matches!(row.item, Item::Sample(_));
         let sense = match row.item {
-            Item::Folder(None) => Sense::click(),
+            Item::Folder(None) | Item::Sample(_) => Sense::click(),
             Item::Folder(Some(_)) | Item::Cover(_) => Sense::click_and_drag(),
-            Item::Images(_) | Item::Sample(_) => Sense::hover(),
+            Item::Images(_) => Sense::hover(),
         };
         let response = ui.interact(rect, id, sense);
         response.widget_info(|| {
@@ -624,7 +739,7 @@ impl State {
                 (true, false) => ", closed",
                 _ => "",
             };
-            let role = if folder { Role::Button } else { Role::Label };
+            let role = if folder || sample { Role::Button } else { Role::Label };
             // Its name may be one that can't be seen.
             let name = if matches!(row.item, Item::Cover(_)) { "Cover" } else { &row.name };
             WidgetInfo::labeled(role, true, format!("Preview of {name}{state}"))
@@ -834,6 +949,10 @@ struct Look {
     selected: bool,
     hovered: bool,
     open: bool,
+    playing: bool,
+    progress: Option<f32>,
+    stop_rect: Option<Rect>,
+    stop_hovered: bool,
 }
 
 /// Where the name of a row starts, which is where its image starts too.
@@ -873,13 +992,24 @@ fn paint_row(
 ) {
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let line = Rect::from_min_size(rect.min, vec2(rect.width(), place.line));
-    if look.selected {
+    if look.selected || look.playing {
         painter.rect_filled(line, 0.0, SELECTED);
     } else if look.hovered {
         painter.rect_filled(line, 0.0, HOVERED);
     }
+    let live = theme::Palette::DARK.live;
+    if look.playing
+        && let Some(progress) = look.progress
+    {
+        let bar = Rect::from_min_size(
+            pos2(line.left(), line.bottom() - 2.0),
+            vec2(line.width() * progress, 2.0),
+        );
+        painter.rect_filled(bar, 0.0, live);
+    }
     let mut color = match row.item {
         Item::Folder(_) | Item::Cover(_) => NAME,
+        Item::Sample(_) if look.playing => Color32::from_rgb(0xF5, 0xF5, 0xF7),
         Item::Images(_) | Item::Sample(_) => FAINT,
     };
     if let Some(own) = row.nfo.color() {
@@ -892,11 +1022,22 @@ fn paint_row(
     let center = pos2(name.x - NAME_AT * zoom, name.y);
     let spot = Rect::from_center_size(center, Vec2::splat(14.0 * zoom));
     match row.item {
-        Item::Sample(_) => sample_icon(&painter, spot, color),
+        Item::Sample(_) => sample_icon(&painter, spot, if look.playing { live } else { color }),
         _ => icon(&painter, spot, row.nfo.number(Field::IconIndex), row.opens && !look.open, color),
     }
     let font = FontId::proportional(13.5 * zoom);
     let text = painter.text(name, Align2::LEFT_CENTER, &row.name, font, color);
+    if let Some(stop_rect) = look.stop_rect {
+        if look.stop_hovered {
+            painter.rect_filled(stop_rect, 4.0, HOVERED);
+        }
+        let sq = Rect::from_center_size(stop_rect.center(), vec2(7.5, 7.5));
+        painter.rect_filled(
+            sq,
+            1.5,
+            if look.stop_hovered { Color32::from_rgb(0xFF, 0x45, 0x3A) } else { live },
+        );
+    }
     if let (Some(picture), Some(size)) = (picture_of(row, pictures), place.image) {
         let image = Rect::from_min_size(pos2(name.x, line.bottom()), size * zoom);
         paint_picture(&painter, image, picture);
@@ -946,7 +1087,7 @@ fn sample_icon(painter: &Painter, rect: Rect, color: Color32) {
 }
 
 /// FL Studio's hint bar, with the tooltip of a folder.
-fn paint_hint(painter: &Painter, rect: Rect, row: Option<&Row>) {
+fn paint_hint(painter: &Painter, rect: Rect, row: Option<&Row>, playing: bool) {
     let tip = row.and_then(|row| row.nfo.get(Field::Tip)).filter(|tip| !tip.trim().is_empty());
     let (text, color) = match (tip, row) {
         (Some(tip), _) => (tip, NAME),
@@ -954,7 +1095,10 @@ fn paint_hint(painter: &Painter, rect: Rect, row: Option<&Row>) {
             ("Shows the image. Drag it to move it.", FAINT)
         }
         (None, Some(Row { item: Item::Images(_), .. })) => ("Holds the images of the kit", FAINT),
-        (None, Some(Row { item: Item::Sample(_), .. })) => ("", FAINT),
+        (None, Some(Row { item: Item::Sample(_), .. })) if playing => {
+            ("Playing · Click to replay, Space to pause, ■ to stop", NAME)
+        }
+        (None, Some(Row { item: Item::Sample(_), .. })) => ("Click to audition sample", FAINT),
         (None, Some(Row { item: Item::Folder(Some(_)), .. })) => {
             ("No tooltip. Drag to change the order.", FAINT)
         }

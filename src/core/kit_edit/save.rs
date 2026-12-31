@@ -1101,6 +1101,51 @@ fn note(edited: &EditedKit) -> Result<String> {
     toml::to_string(edited).map_err(|error| KitError::Refused(error.to_string()))
 }
 
+/// Result of a background Live Sync pass on an edited drumkit folder.
+#[derive(Debug, Clone)]
+pub enum LiveSyncOutcome {
+    /// Kit folder is already up to date with the project.
+    UpToDate,
+    /// Changes met the safety allowlist and were applied transactionally.
+    Saved(Box<Saved>),
+    /// Files in the drumkit changed outside EssentialKit; Live Sync paused for review.
+    Conflict(Box<(Snapshot, Changes)>),
+    /// Changes include a sample deletion, root rename, warning, or blocking issue;
+    /// Live Sync paused so the user can review and confirm.
+    NeedsReview(Box<(Snapshot, Changes)>),
+}
+
+/// Evaluates and (if strictly safe) applies edits directly to the opened drumkit folder.
+/// Runs entirely off the GUI thread (including [`EditedKit::is_current`]).
+pub fn live_sync(
+    snapshot: Snapshot,
+    cancel: &AtomicBool,
+    progress: impl FnMut(usize, usize, &str),
+) -> Result<LiveSyncOutcome> {
+    let current = snapshot.before.is_current();
+    let changes = compare(&snapshot)?;
+    if !current {
+        return Ok(LiveSyncOutcome::Conflict(Box::new((snapshot, changes))));
+    }
+    if changes.is_empty() && !changes.blocked() {
+        return Ok(LiveSyncOutcome::UpToDate);
+    }
+    let deletes_sample = snapshot
+        .before
+        .samples
+        .iter()
+        .any(|old| !snapshot.after.samples.iter().any(|after| after.id == old.id));
+    let safe_to_auto_apply = !changes.blocked()
+        && changes.findings.is_empty()
+        && changes.work.rename_to.is_none()
+        && !deletes_sample;
+    if !safe_to_auto_apply {
+        return Ok(LiveSyncOutcome::NeedsReview(Box::new((snapshot, changes))));
+    }
+    let saved = run(&snapshot, &changes, cancel, progress)?;
+    Ok(LiveSyncOutcome::Saved(Box::new(saved)))
+}
+
 /// Saves the kit. When this fails, the kit is as it was before, unless the error
 /// is [`KitError::NotRestored`]. `progress` is called before each step.
 pub fn run(

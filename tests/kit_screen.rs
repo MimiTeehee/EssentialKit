@@ -265,3 +265,24 @@ fn heads_of_the_columns_are_level() {
     let level = titles.map(|title| app.get_by_label(title).rect().center().y);
     assert!(level.iter().all(|y| (y - level[0]).abs() < 0.6), "{level:?}");
 }
+
+#[test]
+fn clicking_a_sample_in_kit_studio_auditions_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(dir.path(), [1440.0, 900.0], None);
+    let sample_id = app.state().library().unwrap().samples()[0].id;
+    assert_eq!(app.state().audio().player.sample(), None);
+
+    // Open the Kicks folder inside the FL Studio preview and click the sample row.
+    click(&mut app, "Preview of Kicks, closed");
+    click(&mut app, "Preview of Kick 1");
+    assert_eq!(app.state().audio().player.sample(), Some(sample_id));
+
+    // Shift+Space stops audition playback.
+    app.key_press_modifiers(Modifiers::SHIFT, eframe::egui::Key::Space);
+    app.run_steps(4);
+    assert_eq!(
+        app.state().audio().player.status(),
+        essentialkit::core::audio_engine::Status::Stopped
+    );
+}

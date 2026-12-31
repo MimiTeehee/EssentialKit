@@ -24,7 +24,8 @@ use walkdir::WalkDir;
 
 pub use open::{Opened, open};
 pub use save::{
-    Change, Changes, Saved, Snapshot, What, compare, finish, pending, recover, run, snapshot,
+    Change, Changes, LiveSyncOutcome, Saved, Snapshot, What, compare, finish, live_sync, pending,
+    recover, run, snapshot,
 };
 
 use super::{

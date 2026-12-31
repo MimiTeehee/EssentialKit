@@ -24,10 +24,38 @@ use super::{
 use crate::{
     core::{
         export_engine::Finding,
-        kit_edit::{self, Change, Changes, KitError, Opened, Saved, Snapshot, What},
+        kit_edit::{
+            self, Change, Changes, KitError, LiveSyncOutcome, Opened, Saved, Snapshot, What,
+        },
     },
     utils::format,
 };
+
+/// Live Sync state shown in Kit Studio and the sidebar cover card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LiveSyncState {
+    /// Not editing an existing drumkit folder on disk.
+    #[default]
+    NotLinked,
+    /// Live Sync is toggled off (manual "Save to kit" mode).
+    Off,
+    /// Live Sync is on and the drumkit folder matches the project.
+    Synced,
+    /// Live Sync is on and waiting for debounce before writing `N` pending edits.
+    Pending(usize),
+    /// A background Live Sync transaction is running right now.
+    Syncing,
+    /// Paused because files in the drumkit changed outside EssentialKit.
+    Conflict,
+    /// Paused because an edit needs explicit user confirmation (e.g. sample removal).
+    NeedsReview,
+}
+
+impl LiveSyncState {
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Synced | Self::Pending(_) | Self::Syncing)
+    }
+}
 
 const UPDATE_EVERY: Duration = Duration::from_millis(80);
 
@@ -41,6 +69,7 @@ pub enum Finished {
     Opened(Result<Box<Opened>, KitError>),
     Compared(Result<Box<(Snapshot, Changes)>, KitError>),
     Saved(Result<Box<Saved>, KitError>),
+    LiveSynced(Result<LiveSyncOutcome, KitError>),
     /// The worker is gone without an answer.
     Broken,
 }
@@ -49,6 +78,8 @@ pub enum Finished {
 pub struct Job {
     /// What the bar says.
     title: &'static str,
+    /// Background Live Sync jobs stay quiet in the header pill instead of popping a bottom bar.
+    silent: bool,
     events: Receiver<Event>,
     cancel: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -60,6 +91,7 @@ type Tell<'a> = &'a mut dyn FnMut(usize, usize, &str);
 impl Job {
     fn start(
         title: &'static str,
+        silent: bool,
         ctx: &Context,
         work: impl FnOnce(&AtomicBool, Tell<'_>) -> Finished + Send + 'static,
     ) -> std::io::Result<Self> {
@@ -82,7 +114,14 @@ impl Job {
                 let _ = sender.send(Event::Finished(Box::new(finished)));
                 ctx.request_repaint();
             })?;
-        Ok(Self { title, events, cancel, worker: Some(worker), progress: Progress::default() })
+        Ok(Self {
+            title,
+            silent,
+            events,
+            cancel,
+            worker: Some(worker),
+            progress: Progress::default(),
+        })
     }
 
     pub fn open(
@@ -91,7 +130,7 @@ impl Job {
         categories: Vec<String>,
         ctx: &Context,
     ) -> std::io::Result<Self> {
-        Self::start("Reading the drumkit", ctx, move |cancel, tell| {
+        Self::start("Reading the drumkit", false, ctx, move |cancel, tell| {
             Finished::Opened(
                 kit_edit::open(&folder, &projects, &categories, cancel, tell).map(Box::new),
             )
@@ -99,7 +138,7 @@ impl Job {
     }
 
     pub fn compare(snapshot: Snapshot, ctx: &Context) -> std::io::Result<Self> {
-        Self::start("Looking at what changed", ctx, move |_, _| {
+        Self::start("Looking at what changed", false, ctx, move |_, _| {
             Finished::Compared(
                 kit_edit::compare(&snapshot).map(|changes| Box::new((snapshot, changes))),
             )
@@ -107,9 +146,19 @@ impl Job {
     }
 
     pub fn save(snapshot: Snapshot, changes: Changes, ctx: &Context) -> std::io::Result<Self> {
-        Self::start("Saving the drumkit", ctx, move |cancel, tell| {
+        Self::start("Saving the drumkit", false, ctx, move |cancel, tell| {
             Finished::Saved(kit_edit::run(&snapshot, &changes, cancel, tell).map(Box::new))
         })
+    }
+
+    pub fn live_sync(snapshot: Snapshot, ctx: &Context) -> std::io::Result<Self> {
+        Self::start("Syncing drumkit", true, ctx, move |cancel, tell| {
+            Finished::LiveSynced(kit_edit::live_sync(snapshot, cancel, tell))
+        })
+    }
+
+    pub const fn is_silent(&self) -> bool {
+        self.silent
     }
 
     /// The result, once.

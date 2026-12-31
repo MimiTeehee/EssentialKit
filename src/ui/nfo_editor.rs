@@ -385,6 +385,8 @@ pub fn show(
     });
     match event {
         Some(Clicked::Folder(folder) | Clicked::Toggle(folder)) => state.go_to(folder),
+        Some(Clicked::Sample(id)) => cx.audio.play(library, id, 0.0),
+        Some(Clicked::StopAudio) => cx.audio.player.stop(),
         Some(Clicked::Resize(fits)) => nfo_preview::resize(library, fits, cx.actions),
         Some(Clicked::Crop(folder)) => cx.actions.push(Action::OpenImages(folder)),
         Some(Clicked::KeepOrder) => {
