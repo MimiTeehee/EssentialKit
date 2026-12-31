@@ -2,7 +2,8 @@
 
 Image-Line does not publish a formal specification for `.flp` project files.
 `src/core/flp_parser.rs` is a read-only binary parser covering FL Studio 12
-through FL Studio 2026+ for extracting channel rack samples and usage counts.
+through FL Studio 2026+ for extracting channel rack samples, usage counts,
+tempo, patterns, MIDI notes, playlist arrangements, and project timestamps.
 
 Everything below is read-only. EssentialKit never writes to `.flp` files.
 
@@ -20,14 +21,21 @@ Everything below is read-only. EssentialKit never writes to `.flp` files.
 | Event ID | Meaning assumed | Confidence |
 |---|---|---|
 | `199` | FL Studio version string (first occurrence) | High |
+| `156` / `66` | Fine tempo (`u32 / 1000.0`, FL 11–2026) and legacy integer tempo (`u16` fallback) | High |
+| `17` / `18` | Time signature: beats per bar and steps per beat (clamped `1..=16`) | High |
+| `202` | FL 21+ project data folder path (`DataPath`) | High |
+| `237` | Project timestamp: Delphi `TDateTime` (`f64` LE days since 1899-12-30), clamped to `2000..=2035` | High |
 | `64` | Selects or creates channel by 16-bit IID | High |
 | `21` | Channel type on current channel (`0` Sampler, `2` Generator, `3` Layer, `4` Audio Clip, `5` Automation) | High |
-| `0` | Channel enabled flag (`!= 0`) | High |
-| `201` | Plugin name on current channel | High |
+| `0` / `128` | Channel enabled flag (`!= 0`) and `COLORREF` (`0x00BBGGRR`) color | High |
+| `201` | Plugin name on current channel (or mixer FX plugin when outside channel setup) | High |
 | `203` / `192` | Channel display name (fallback `192` only if printable and non-empty) | Medium-High |
 | `196` | Referenced sample file path on current channel | High |
-| `224` | Pattern note records: fixed 24-byte records in FL 12+ (or 20-byte in older versions), channel IID as little-endian `u16` at byte offset `+6` | Medium-High (heuristically chosen by divisibility) |
-| `233` | Playlist clip records: fixed record stride from `[88, 80, 76, 72, 68, 64, 60, 56, 32]`, `pattern_base` (`pbase`) as `u16` at offset `+4`, item ID as `u16` at offset `+6`; values `< pbase` are treated as Audio/Automation channel IIDs | Medium (stride inferred by divisibility and repeated `pbase` across up to 8 records) |
+| `65` / `193` / `150` | Active pattern ID (`1`-indexed, merged on re-entry), pattern name (`PatName`), and pattern color | High |
+| `99` / `241` | Arrangement ID and arrangement display name | High |
+| `238` / `239` | Playlist track header index (`u32`, 1-based) and track display name | Medium-High |
+| `224` | Pattern note records: 24-byte records in FL 11+ (20-byte legacy, disambiguated on `LCM(24,20)=120` via FL version & field bounds): `+0 pos`, `+4 flags`, `+6 channel_iid`, `+8 duration` (`0` = step-sequencer one-shot), `+12 key` (`0..=131`, C5=60), `+16 fine_pitch`, `+20 pan`, `+21 velocity` | Medium-High |
+| `233` | Playlist clip records: fixed stride from `[88, 80, 76, 72, 68, 64, 60, 56, 32]`: `+0 pos`, `+4 pbase`, `+6 item_id` (`< pbase` = Audio/Automation channel IID, `>= pbase` = `pat_id = item_id - pbase`), `+8 length`, `+12 inverted track_rvidx`, `+18 flags` (bit `13` `0x2000` = muted), `+24` audio start offset (`f32` beats) | Medium |
 
 ## Text decoding
 
@@ -42,6 +50,6 @@ as UTF-16LE, and falls back to UTF-8 / Latin-1 otherwise.
 - Every offset, length, and varint shift is bounds-checked with saturating or
   checked arithmetic; truncated, corrupt, or adversarial files return a
   per-file `parse_error` without panicking.
-- Verify counts against copies of real FL Studio projects whenever FL Studio
-  releases a new major version, as playlist record strides or event IDs can
-  change without notice.
+- Verify counts and playback against copies of real FL Studio projects whenever
+  FL Studio releases a new major version, as playlist record strides or event IDs
+  can change without notice.
