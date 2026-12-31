@@ -61,9 +61,11 @@ integration tests can use the engines and the shell without opening a window.
         fonts.rs        finds Apple SF Pro or Nexa on this computer, or falls back to Segoe UI
         sidebar.rs      floating Liquid Glass navigation sidebar (`FL PROJECTS` & `KIT MAKER`)
         flp_scanner.rs  dedicated Scanner page with ranked table, waveforms, ambiguity resolver
-        flp_preview.rs  instant FLP Preview deck with timeline/piano-roll, transport pill & channel mixer
+        flp_preview.rs  parts of the Manager: its file browser (“Folders”), and the preview window with
+                    timeline/piano-roll, transport pill & channel mixer
         flp_organizer.rs guided 4-step Organizer with convention inference, diff preview & 1-click undo
-        flp_manager.rs  Manager: list of projects by phase, with an inspector for notes and to-dos
+        flp_manager.rs  Manager: list of projects by phase or the file browser, with an inspector for notes
+                    and to-dos. The preview window shows the same editor
         backups.rs      Backups & Restore dialog for projects, drumkits, settings & templates
         widgets.rs      shared building blocks
         glass.rs        Tahoe backdrop, Liquid Glass panels, cards and rows
@@ -99,7 +101,8 @@ integration tests can use the engines and the shell without opening a window.
       utils/        filesystem helpers, number formats, filename checks
     tests/backup.rs     backs up and restores projects & settings in the real shell
     tests/flp_scanner.rs scans synthetic .flp projects and imports selected drums in the real shell
-    tests/flp_preview.rs auditions synthetic .flp beats with synth + real WAV drums & sibling bounce
+    tests/flp_preview.rs auditions synthetic .flp beats with synth + real WAV drums & sibling bounce,
+                    and the views of the Manager around the preview
     tests/flp_organizer.rs infers hierarchy, moves beats/recordings safely, and verifies 1-click undo
     tests/flp_manager.rs tracks projects of several DAWs in the real shell, and finds the notes again
     tests/shell.rs  drives the real shell: clicks, shortcuts, persistence

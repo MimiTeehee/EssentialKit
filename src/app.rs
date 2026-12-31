@@ -286,8 +286,8 @@ impl RumbleApp {
     }
 
     pub fn preview_flp(&mut self, path: PathBuf, ctx: &Context) {
-        self.pages.flp_preview.open_file(path, &self.settings.flp_scanner, ctx, true);
-        self.navigate(Module::FlpPreview);
+        self.pages.flp_preview.open_file(path, &self.settings, ctx, true);
+        self.navigate(Module::FlpManager);
     }
 
     pub fn flp_manager(&self) -> &ui::flp_manager::State {
@@ -524,6 +524,10 @@ impl RumbleApp {
         if let Some(module) = pages.find(|page| shortcuts::pressed(ctx, Command::page(*page))) {
             self.navigate(module);
         }
+        if shortcuts::pressed(ctx, Command::FlpPreview) {
+            self.pages.flp_manager.set_view(ui::flp_manager::View::Folders);
+            self.navigate(Module::FlpManager);
+        }
         if ui::has_preview(self.current) && shortcuts::pressed(ctx, Command::Preview) {
             self.pages.toggle_preview(&mut self.settings.preview.open);
         }
@@ -695,10 +699,7 @@ impl RumbleApp {
             Action::Export(work) => self.start_export(*work, ctx),
             Action::ChooseFlpFolders => self.pick = Some(Pick::FlpFolders),
             Action::ChooseFlpFile => self.pick = Some(Pick::FlpFile),
-            Action::PreviewFlp(path) => {
-                self.pages.flp_preview.open_file(path, &self.settings.flp_scanner, ctx, true);
-                self.navigate(Module::FlpPreview);
-            }
+            Action::PreviewFlp(path) => self.preview_flp(path, ctx),
             Action::ExportFlpMidiZip { name, flp_path } => {
                 self.pick = Some(Pick::SaveFlpMidiZip { name, flp_path });
             }
@@ -1817,15 +1818,7 @@ impl RumbleApp {
                         }
                     }
                 }
-                (Pick::FlpFile, Some(file)) => {
-                    self.pages.flp_preview.open_file(
-                        file.clone(),
-                        &self.settings.flp_scanner,
-                        ctx,
-                        true,
-                    );
-                    self.navigate(Module::FlpPreview);
-                }
+                (Pick::FlpFile, Some(file)) => self.preview_flp(file.clone(), ctx),
                 (Pick::SaveFlpMidiZip { flp_path, .. }, Some(dest)) => {
                     let res = if let Some(loaded) = self.pages.flp_preview.loaded_project()
                         && loaded.project.path == flp_path
@@ -1908,10 +1901,9 @@ impl RumbleApp {
         };
         if only_flps(&dropped) {
             if let Some(first) = dropped.into_iter().next() {
-                self.pages.flp_preview.open_file(first, &self.settings.flp_scanner, ctx, true);
-                self.navigate(Module::FlpPreview);
+                self.preview_flp(first, ctx);
             }
-        } else if matches!(self.current, Module::FlpScanner | Module::FlpPreview)
+        } else if self.current == Module::FlpScanner
             && !dropped.is_empty()
             && dropped.iter().all(|p| p.is_dir())
         {

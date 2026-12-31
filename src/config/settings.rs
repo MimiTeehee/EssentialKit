@@ -395,6 +395,13 @@ mod tests {
     }
 
     #[test]
+    fn the_page_that_moved_into_the_manager_still_loads() {
+        let old = "last_page = \"flp_preview\"\nscale_percent = 125";
+        let settings: Settings = toml::from_str(old).unwrap();
+        assert_eq!((settings.last_page, settings.scale_percent), (Module::FlpManager, 125));
+    }
+
+    #[test]
     fn round_trips_through_disk() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested/settings.toml");

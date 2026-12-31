@@ -134,11 +134,11 @@ pub enum Action {
     Paste,
     /// Show a problem to the user in the notice bar.
     Report(String),
-    /// Add one or more `.flp` project folders to the Scanner / Preview.
+    /// Add one or more `.flp` project folders to the Scanner.
     ChooseFlpFolders,
-    /// Pick a single `.flp` project file to audition in FLP Preview.
+    /// Pick a single `.flp` project file to preview.
     ChooseFlpFile,
-    /// Jump to FLP Preview and audition a specific `.flp` project immediately.
+    /// Show the Manager and preview a specific `.flp` project immediately.
     PreviewFlp(PathBuf),
     /// Save an `.flp` project's MIDI tracks & patterns as a `.zip` archive.
     ExportFlpMidiZip {
@@ -254,9 +254,10 @@ pub fn show_page(module: Module, state: &mut PageState, ui: &mut Ui, cx: &mut Pa
     match module {
         Module::Dashboard => dashboard::show(ui, cx),
         Module::FlpScanner => flp_scanner::show(&mut state.flp_scanner, ui, cx),
-        Module::FlpPreview => flp_preview::show(&mut state.flp_preview, ui, cx),
         Module::FlpOrganizer => flp_organizer::show(&mut state.flp_organizer, ui, cx),
-        Module::FlpManager => flp_manager::show(&mut state.flp_manager, ui, cx),
+        Module::FlpManager => {
+            flp_manager::show(&mut state.flp_manager, &mut state.flp_preview, ui, cx);
+        }
         Module::Kit => kit_screen::show(state, ui, cx),
         Module::Library => library::show(&mut state.library, ui, cx),
         Module::BulkRenamer => renamer::show(&mut state.renamer, ui, cx),

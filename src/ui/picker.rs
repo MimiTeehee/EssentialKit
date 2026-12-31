@@ -41,7 +41,7 @@ pub enum Pick {
     },
     /// Folders containing `.flp` projects to scan.
     FlpFolders,
-    /// Single `.flp` project file to audition in FLP Preview.
+    /// Single `.flp` project file to preview.
     FlpFile,
     /// Save destination for an exported `.flp` MIDI `.zip` archive.
     SaveFlpMidiZip {

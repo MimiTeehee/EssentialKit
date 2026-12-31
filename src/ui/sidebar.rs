@@ -1,7 +1,7 @@
 //! Floating macOS 26 Tahoe Liquid Glass navigation sidebar (1:1 OpenSound & OpenExplorer).
 //!
 //! Organizes EssentialKit into two clear top-level studio workspaces — **`FL PROJECTS`**
-//! (Scanner, Preview, Organizer, Manager) and **`KIT MAKER`** (Prep · Build · Ship) — framed by
+//! (Scanner, Organizer, Manager) and **`KIT MAKER`** (Prep · Build · Ship) — framed by
 //! `Dashboard` at top and `Settings` at bottom, with OS-DPI-locked traffic lights,
 //! GPU desktop wallpaper refraction, and native Win32 `HTCAPTION` window-drag hit zones.
 
@@ -29,8 +29,8 @@ const HEADER_HEIGHT: f32 = 20.0;
 const SUB_DIVIDER_HEIGHT: f32 = 6.0;
 const SEPARATOR_HEIGHT: f32 = 12.0;
 
-const FL_MODULES: [Module; 4] =
-    [Module::FlpScanner, Module::FlpPreview, Module::FlpOrganizer, Module::FlpManager];
+const FL_MODULES: [Module; 3] =
+    [Module::FlpScanner, Module::FlpOrganizer, Module::FlpManager];
 
 const KIT_PREP: [Module; 3] = [Module::Library, Module::AudioPreview, Module::BulkRenamer];
 const KIT_BUILD: [Module; 3] = [Module::FolderBuilder, Module::ImageManager, Module::Kit];

@@ -1,8 +1,9 @@
-//! FLP Preview page: OpenExplorer-style `.flp` file browser that opens a clean,
-//! floating macOS 26 Tahoe Liquid Glass MIDI/Audio preview window on file selection.
+//! Two parts of the Manager page: the OpenExplorer-style `.flp` file browser of its
+//! “Folders” view, and the floating macOS 26 Tahoe Liquid Glass window that plays a
+//! project over either view.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -13,24 +14,23 @@ use std::{
 
 use eframe::egui::{
     Align, Align2, Color32, ComboBox, Context, CornerRadius, CursorIcon, FontId, Frame, Id, Key,
-    Label, Layout, Margin, Modal, Pos2, Rect, RichText, Role, ScrollArea, Sense, Shape, Stroke,
-    StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
+    Label, Layout, Margin, Modal, Modifiers, Pos2, Rect, RichText, Role, ScrollArea, Sense, Shape,
+    Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
 };
 
 use super::{
-    Action, PageContext, glass, player,
+    Action, PageContext, flp_manager, glass, player,
     sf_svg::{SfSymbol, paint_sf, paint_sf_rotated},
     theme,
-    widgets::{choice, empty_state, page_header, primary_button},
+    widgets::{choice, empty_state, primary_button},
 };
 use crate::{
-    config::FlpScannerSettings,
+    config::Settings,
     core::{
         audio_engine::Status,
         flp_analyzer::SimpleDate,
         flp_parser::{PlaylistClipKind, find_flp_files},
         flp_synth::{ChannelSourceKind, FlpLoadJob, PreparedFlp, PreviewMode, StemMacro},
-        module::Module,
     },
     utils::filesystem::{self, safe_component},
 };
@@ -111,6 +111,10 @@ pub struct State {
     search: String,
     sort_order: SortOrder,
     drag_arm: Option<(PathBuf, Pos2)>,
+    /// What the browser lists, kept because there can be thousands of files.
+    rows: Vec<BrowserRow>,
+    /// The search that the rows are for. `None` when the files have changed since.
+    rows_for: Option<String>,
 
     // Floating preview window state
     preview_open: bool,
@@ -121,6 +125,14 @@ pub struct State {
     pending_autoplay: bool,
     source_tab: AudioSourceTab,
     muted: bool,
+    /// The window shows the notes on the project instead of its channels.
+    show_notes: bool,
+    /// A text field had the focus in the last frame.
+    was_typing: bool,
+    /// The project to go on to: 1 for the next, -1 for the previous one.
+    step: isize,
+    /// Opened since the Manager last asked.
+    opened: Option<PathBuf>,
 }
 
 impl Default for State {
@@ -141,6 +153,8 @@ impl Default for State {
             search: String::new(),
             sort_order: SortOrder::NewestFirst,
             drag_arm: None,
+            rows: Vec::new(),
+            rows_for: None,
             preview_open: false,
             selected_path: None,
             load_job: None,
@@ -149,6 +163,10 @@ impl Default for State {
             pending_autoplay: false,
             source_tab: AudioSourceTab::MidiSynth,
             muted: false,
+            show_notes: false,
+            was_typing: false,
+            step: 0,
+            opened: None,
         }
     }
 }
@@ -157,7 +175,7 @@ impl State {
     pub fn open_file(
         &mut self,
         path: PathBuf,
-        cfg: &FlpScannerSettings,
+        settings: &Settings,
         ctx: &Context,
         autoplay: bool,
     ) {
@@ -165,7 +183,7 @@ impl State {
             self.pinned_files.insert(0, path.clone());
         }
         if !self.entries.iter().any(|e| e.path == path) {
-            self.entries.insert(0, build_entry(&path, &cfg.flp_dirs));
+            self.entries.insert(0, build_entry(&path, &roots(settings)));
             self.apply_sort();
         }
         if self.current_dir.is_none()
@@ -176,7 +194,12 @@ impl State {
             self.cached_dir_path = None;
         }
         self.preview_open = true;
-        self.select_and_load(path, cfg, ctx, autoplay);
+        self.select_and_load(path, settings, ctx, autoplay);
+    }
+
+    /// The project that was opened since the last call, for the Manager to select.
+    pub fn take_opened(&mut self) -> Option<PathBuf> {
+        self.opened.take()
     }
 
     pub fn close_preview(&mut self, audio: &mut player::Audio) {
@@ -213,17 +236,18 @@ impl State {
         sort_entries(&mut self.entries, self.sort_order);
         sort_entries(&mut self.dir_flps, self.sort_order);
         sort_subdirs(&mut self.dir_subdirs, self.sort_order);
+        self.rows_for = None;
     }
 
-    pub fn refresh_list(&mut self, cfg: &FlpScannerSettings, ctx: &Context) {
-        self.scanned_dirs = cfg.flp_dirs.clone();
+    pub fn refresh_list(&mut self, settings: &Settings, ctx: &Context) {
+        let (dirs, cfg) = (roots(settings), &settings.flp_scanner);
+        self.scanned_dirs = dirs.clone();
         self.scanned_backups = cfg.include_backups;
         self.cached_dir_path = None;
         if self.current_dir.as_ref().is_none_or(|d| !d.is_dir()) {
-            self.current_dir = cfg.flp_dirs.iter().find(|d| d.is_dir()).cloned();
+            self.current_dir = dirs.iter().find(|d| d.is_dir()).cloned();
         }
 
-        let dirs = cfg.flp_dirs.clone();
         let recursive = cfg.recursive;
         let include_backups = cfg.include_backups;
         let pinned = self.pinned_files.clone();
@@ -231,15 +255,12 @@ impl State {
         let wake_ctx = ctx.clone();
         let _ = std::thread::Builder::new().name("flp-preview-index".to_owned()).spawn(move || {
             let mut found = Vec::new();
-            for dir in &dirs {
-                for p in find_flp_files(dir, recursive, include_backups) {
-                    if !found.iter().any(|existing| existing == &p) {
-                        found.push(p);
-                    }
-                }
-            }
-            for p in pinned {
-                if p.is_file() && !found.iter().any(|existing| existing == &p) {
+            // Folders in the list can be inside each other.
+            let mut seen = HashSet::new();
+            let in_folders =
+                dirs.iter().flat_map(|dir| find_flp_files(dir, recursive, include_backups));
+            for p in in_folders.chain(pinned.into_iter().filter(|p| p.is_file())) {
+                if seen.insert(flp_manager::key(&p)) {
                     found.push(p);
                 }
             }
@@ -299,9 +320,9 @@ impl State {
         }
     }
 
-    fn ensure_dir_loaded(&mut self, cfg: &FlpScannerSettings) {
+    fn ensure_dir_loaded(&mut self, roots: &[PathBuf], include_backups: bool) {
         if self.current_dir.as_ref().is_none_or(|d| !d.is_dir()) {
-            self.current_dir = cfg.flp_dirs.iter().find(|d| d.is_dir()).cloned().or_else(|| {
+            self.current_dir = roots.iter().find(|d| d.is_dir()).cloned().or_else(|| {
                 self.selected_path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf)
             });
         }
@@ -309,31 +330,91 @@ impl State {
             self.dir_subdirs.clear();
             self.dir_flps.clear();
             self.cached_dir_path = None;
+            self.rows_for = None;
             return;
         };
-        if self.cached_dir_path.as_ref() == Some(&dir)
-            && self.cached_dir_backups == cfg.include_backups
+        if self.cached_dir_path.as_ref() == Some(&dir) && self.cached_dir_backups == include_backups
         {
             return;
         }
-        let (mut subdirs, mut flps) =
-            read_directory_contents(&dir, &cfg.flp_dirs, cfg.include_backups);
+        let (mut subdirs, mut flps) = read_directory_contents(&dir, roots, include_backups);
         sort_subdirs(&mut subdirs, self.sort_order);
         sort_entries(&mut flps, self.sort_order);
         self.dir_subdirs = subdirs;
         self.dir_flps = flps;
         self.cached_dir_path = Some(dir);
-        self.cached_dir_backups = cfg.include_backups;
+        self.cached_dir_backups = include_backups;
+        self.rows_for = None;
+    }
+
+    fn update_rows(&mut self) {
+        let query = self.search.trim().to_lowercase();
+        if self.rows_for.as_ref() == Some(&query) {
+            return;
+        }
+        self.rows.clear();
+        if query.is_empty() {
+            if let Some(par) = self.current_dir.as_ref().and_then(|d| d.parent())
+                && par.is_dir()
+            {
+                self.rows.push(BrowserRow::ParentDir(par.to_path_buf()));
+            }
+            self.rows.extend(self.dir_subdirs.iter().cloned().map(BrowserRow::SubDir));
+            self.rows.extend(self.dir_flps.iter().cloned().map(BrowserRow::Flp));
+        } else {
+            let fits = |e: &&FlpEntry| {
+                e.name.to_lowercase().contains(&query)
+                    || e.folder_hint.to_lowercase().contains(&query)
+            };
+            self.rows.extend(self.entries.iter().filter(fits).cloned().map(BrowserRow::Flp));
+        }
+        self.rows_for = Some(query);
+    }
+
+    /// The projects that the browser lists.
+    pub fn playlist(&mut self) -> Vec<PathBuf> {
+        self.update_rows();
+        let listed = self.rows.iter().filter_map(|row| match row {
+            BrowserRow::Flp(entry) => Some(entry.path.clone()),
+            _ => None,
+        });
+        let listed: Vec<_> = listed.collect();
+        if listed.is_empty() && self.search.trim().is_empty() {
+            return self.entries.iter().map(|e| e.path.clone()).collect();
+        }
+        listed
+    }
+
+    /// Whether the user asked for the previous or next project. See [`step`](Self::step).
+    pub fn wants_step(&self) -> bool {
+        self.step != 0
+    }
+
+    pub fn step(&mut self, playlist: &[PathBuf], settings: &Settings, ctx: &Context) {
+        let delta = std::mem::take(&mut self.step);
+        if playlist.is_empty() {
+            return;
+        }
+        let selected = self.selected_path.as_deref().map(flp_manager::key);
+        let cur_pos =
+            selected.and_then(|sel| playlist.iter().position(|p| flp_manager::key(p) == sel));
+        let next_pos = match cur_pos {
+            Some(pos) => ((pos as isize + delta).rem_euclid(playlist.len() as isize)) as usize,
+            None => 0,
+        };
+        self.select_and_load(playlist[next_pos].clone(), settings, ctx, true);
     }
 
     fn select_and_load(
         &mut self,
         path: PathBuf,
-        cfg: &FlpScannerSettings,
+        settings: &Settings,
         ctx: &Context,
         autoplay: bool,
     ) {
+        let cfg = &settings.flp_scanner;
         self.selected_path = Some(path.clone());
+        self.opened = Some(path.clone());
         self.load_error = None;
         self.pending_autoplay = autoplay;
         self.source_tab = AudioSourceTab::MidiSynth;
@@ -353,6 +434,7 @@ impl State {
         {
             sort_entries(&mut entries, self.sort_order);
             self.entries = entries;
+            self.rows_for = None;
             self.dir_scan_rx = None;
         }
         if let Some(job) = &mut self.load_job
@@ -380,6 +462,13 @@ impl State {
     pub fn loaded_project(&self) -> Option<&Arc<PreparedFlp>> {
         self.loaded.as_ref()
     }
+}
+
+/// Where the browser can start: the folders of the Manager, then those of the Scanner.
+fn roots(settings: &Settings) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let folders = settings.flp_manager.folders.iter().chain(&settings.flp_scanner.flp_dirs);
+    folders.filter(|folder| seen.insert(flp_manager::key(folder))).cloned().collect()
 }
 
 fn is_backup_dir_name(name: &str) -> bool {
@@ -525,44 +614,6 @@ fn build_path_segments(dir: &Path) -> Vec<(String, PathBuf)> {
     segs
 }
 
-fn active_flp_playlist(state: &State) -> Vec<PathBuf> {
-    let searching = !state.search.trim().is_empty();
-    if searching {
-        let q = state.search.trim().to_lowercase();
-        state
-            .entries
-            .iter()
-            .filter(|e| {
-                e.name.to_lowercase().contains(&q) || e.folder_hint.to_lowercase().contains(&q)
-            })
-            .map(|e| e.path.clone())
-            .collect()
-    } else if !state.dir_flps.is_empty() {
-        state.dir_flps.iter().map(|e| e.path.clone()).collect()
-    } else {
-        state.entries.iter().map(|e| e.path.clone()).collect()
-    }
-}
-
-fn step_playlist(
-    state: &mut State,
-    playlist: &[PathBuf],
-    delta: isize,
-    cfg: &FlpScannerSettings,
-    ctx: &Context,
-) {
-    if playlist.is_empty() {
-        return;
-    }
-    let cur_pos =
-        state.selected_path.as_ref().and_then(|sel| playlist.iter().position(|p| p == sel));
-    let next_pos = match cur_pos {
-        Some(pos) => ((pos as isize + delta).rem_euclid(playlist.len() as isize)) as usize,
-        None => 0,
-    };
-    state.select_and_load(playlist[next_pos].clone(), cfg, ctx, true);
-}
-
 fn toggle_active_playback(state: &State, audio: &mut player::Audio) {
     match state.source_tab {
         AudioSourceTab::MidiSynth => {
@@ -588,17 +639,23 @@ fn toggle_active_playback(state: &State, audio: &mut player::Audio) {
     }
 }
 
-pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
-    page_header(ui, cx.palette, Module::FlpPreview);
+/// The file browser, in the sheet that the Manager gives it. `selected` is the project
+/// that the Manager shows beside it.
+pub fn browser(
+    state: &mut State,
+    selected: Option<&Path>,
+    ui: &mut Ui,
+    cx: &mut PageContext<'_>,
+) {
     let palette = cx.palette;
-
+    let roots = roots(cx.settings);
+    let include_backups = cx.settings.flp_scanner.include_backups;
     if state.dir_scan_rx.is_none()
-        && (state.scanned_dirs != cx.settings.flp_scanner.flp_dirs
-            || state.scanned_backups != cx.settings.flp_scanner.include_backups)
+        && (state.scanned_dirs != roots || state.scanned_backups != include_backups)
     {
-        state.refresh_list(&cx.settings.flp_scanner, ui.ctx());
+        state.refresh_list(cx.settings, ui.ctx());
     }
-    state.ensure_dir_loaded(&cx.settings.flp_scanner);
+    state.ensure_dir_loaded(&roots, include_backups);
 
     let has_content = state.current_dir.is_some()
         || !state.entries.is_empty()
@@ -606,32 +663,30 @@ pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
         || state.dir_scan_rx.is_some();
 
     if !has_content {
-        glass::main_sheet(ui, palette, Margin::ZERO, |ui| {
-            empty_state(
-                ui,
-                palette,
-                "No FL Studio projects",
-                "Add a projects folder or open a .flp file.",
-                |ui| {
-                    if primary_button(ui, palette, "Open .flp…").clicked() {
-                        cx.actions.push(Action::ChooseFlpFile);
-                    }
-                    if theme::draw_glass_capsule_button(
-                        ui,
-                        Some(SfSymbol::Folder),
-                        "Add Folder…",
-                        28.0,
-                        false,
-                        false,
-                        palette,
-                    )
-                    .clicked()
-                    {
-                        cx.actions.push(Action::ChooseFlpFolders);
-                    }
-                },
-            );
-        });
+        empty_state(
+            ui,
+            palette,
+            "No FL Studio projects",
+            "Add a projects folder or open a .flp file.",
+            |ui| {
+                if primary_button(ui, palette, "Open .flp…").clicked() {
+                    cx.actions.push(Action::ChooseFlpFile);
+                }
+                if theme::draw_glass_capsule_button(
+                    ui,
+                    Some(SfSymbol::Folder),
+                    "Add Folder…",
+                    28.0,
+                    false,
+                    false,
+                    palette,
+                )
+                .clicked()
+                {
+                    cx.actions.push(Action::ChooseProjectFolders);
+                }
+            },
+        );
         return;
     }
 
@@ -661,52 +716,27 @@ pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
         }
     }
 
-    // Full-width OpenExplorer-style file browser (single clean Tier 1 glass sheet!)
-    glass::main_sheet(ui, palette, Margin::ZERO, |ui| {
-        if state.preview_open {
-            ui.disable();
-        }
-        explorer_view(state, ui, cx);
-    });
-
-    // Floating macOS 26 Tahoe Preview Window when a `.flp` is selected
-    if state.preview_open {
-        let playlist = active_flp_playlist(state);
-        preview_modal_window(state, &playlist, ui.ctx(), cx);
-    }
+    explorer_view(state, &roots, selected, ui, cx);
 }
 
-/// Full-width OpenExplorer-style directory & project browser.
-fn explorer_view(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
+/// OpenExplorer-style directory & project browser.
+fn explorer_view(
+    state: &mut State,
+    roots: &[PathBuf],
+    selected: Option<&Path>,
+    ui: &mut Ui,
+    cx: &mut PageContext<'_>,
+) {
     let palette = cx.palette;
-    let searching = !state.search.trim().is_empty();
 
     // ── 1. Top OpenExplorer Navigation + Breadcrumb + Search + Sort Toolbar ──
-    explorer_toolbar(state, ui, cx);
+    explorer_toolbar(state, roots, ui, cx);
     ui.add_space(6.0);
 
     // ── 2. Build visible rows (Folder Explorer vs Recursive Search) ──
-    let mut rows: Vec<BrowserRow> = Vec::new();
-    if searching {
-        let q = state.search.trim().to_lowercase();
-        for e in &state.entries {
-            if e.name.to_lowercase().contains(&q) || e.folder_hint.to_lowercase().contains(&q) {
-                rows.push(BrowserRow::Flp(e.clone()));
-            }
-        }
-    } else {
-        if let Some(par) = state.current_dir.as_ref().and_then(|d| d.parent())
-            && par.is_dir()
-        {
-            rows.push(BrowserRow::ParentDir(par.to_path_buf()));
-        }
-        for sd in &state.dir_subdirs {
-            rows.push(BrowserRow::SubDir(sd.clone()));
-        }
-        for flp in &state.dir_flps {
-            rows.push(BrowserRow::Flp(flp.clone()));
-        }
-    }
+    let searching = !state.search.trim().is_empty();
+    state.update_rows();
+    let rows = std::mem::take(&mut state.rows);
 
     // ── 3. Column Header Strip ──
     let total_w = ui.available_width().max(260.0);
@@ -886,7 +916,8 @@ fn explorer_view(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                     }
                     let pill_r = outer_r.shrink2(vec2(1.0, 1.5));
 
-                    let is_active_flp = matches!(row, BrowserRow::Flp(e) if state.selected_path.as_ref() == Some(&e.path));
+                    let is_active_flp =
+                        matches!(row, BrowserRow::Flp(e) if selected == Some(e.path.as_path()));
                     if is_active_flp {
                         let sel_fill = Color32::from_rgba_unmultiplied(
                             palette.accent.r(),
@@ -1100,6 +1131,7 @@ fn explorer_view(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             );
         });
     });
+    state.rows = rows;
 
     if let Some(path) = drag_launch {
         cx.actions.push(Action::DragFlpFile(path));
@@ -1107,7 +1139,7 @@ fn explorer_view(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
         state.navigate_to(dest, true);
     } else if let Some(flp) = open_flp {
         state.preview_open = true;
-        state.select_and_load(flp, &cx.settings.flp_scanner, ui.ctx(), true);
+        state.select_and_load(flp, cx.settings, ui.ctx(), true);
     }
     if let Some(flp) = ctx_open_fl
         && let Err(err) = filesystem::open_default(&flp)
@@ -1125,7 +1157,12 @@ fn explorer_view(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
 }
 
 /// Single-line OpenExplorer-style toolbar: Back / Forward / Up + Clickable Breadcrumbs + Search + Sort + Actions.
-fn explorer_toolbar(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
+fn explorer_toolbar(
+    state: &mut State,
+    roots: &[PathBuf],
+    ui: &mut Ui,
+    cx: &mut PageContext<'_>,
+) {
     let palette = cx.palette;
     let mut nav_back = false;
     let mut nav_fwd = false;
@@ -1165,8 +1202,7 @@ fn explorer_toolbar(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
         }
 
         // Root switcher when multiple FLP folders are configured
-        if cx.settings.flp_scanner.flp_dirs.len() > 1 {
-            let roots = cx.settings.flp_scanner.flp_dirs.clone();
+        if roots.len() > 1 {
             let cur_label = state
                 .current_dir
                 .as_ref()
@@ -1179,7 +1215,7 @@ fn explorer_toolbar(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                 .width(106.0)
                 .show_ui(ui, |ui| {
                     let mut chosen = state.current_dir.clone().unwrap_or_default();
-                    for root in &roots {
+                    for root in roots {
                         let lbl = root
                             .file_name()
                             .and_then(|s| s.to_str())
@@ -1312,7 +1348,7 @@ fn explorer_toolbar(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             .on_hover_text("Refresh")
             .clicked()
             {
-                state.refresh_list(&cx.settings.flp_scanner, ui.ctx());
+                state.refresh_list(cx.settings, ui.ctx());
             }
 
             if theme::draw_glass_icon_circle(
@@ -1333,7 +1369,7 @@ fn explorer_toolbar(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             if theme::draw_glass_icon_circle(
                 ui,
                 SfSymbol::Plus,
-                "Add FLP folder",
+                "Add projects folder",
                 26.0,
                 false,
                 false,
@@ -1342,7 +1378,7 @@ fn explorer_toolbar(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             .on_hover_text("Add projects folder…")
             .clicked()
             {
-                cx.actions.push(Action::ChooseFlpFolders);
+                cx.actions.push(Action::ChooseProjectFolders);
             }
 
             let mut order = state.sort_order;
@@ -1380,9 +1416,9 @@ fn explorer_toolbar(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
 }
 
 /// Floating macOS 26 Tahoe Liquid Glass Preview Window (opens on selecting an `.flp` file).
-fn preview_modal_window(
+pub fn window(
     state: &mut State,
-    playlist: &[PathBuf],
+    manager: &mut flp_manager::State,
     ctx: &Context,
     cx: &mut PageContext<'_>,
 ) {
@@ -1396,13 +1432,15 @@ fn preview_modal_window(
         if ctx.input(|i| i.key_pressed(Key::Space)) {
             toggle_active_playback(state, cx.audio);
         }
-        if !playlist.is_empty() {
-            if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
-                step_playlist(state, playlist, 1, &cx.settings.flp_scanner, ctx);
-            } else if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
-                step_playlist(state, playlist, -1, &cx.settings.flp_scanner, ctx);
-            }
+        if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
+            state.step = 1;
+        } else if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
+            state.step = -1;
         }
+    }
+    // Escape only leaves a text field, which has lost the focus already.
+    if state.was_typing {
+        ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
     }
 
     let scrim =
@@ -1418,12 +1456,13 @@ fn preview_modal_window(
             let shown = Frame::new().inner_margin(Margin::symmetric(20, 16)).show(ui, |ui| {
                 ui.set_min_size(vec2(win_w, win_h));
                 ui.set_max_size(vec2(win_w, win_h));
-                preview_window_contents(state, playlist, ui, cx, &mut close_requested);
+                preview_window_contents(state, manager, ui, cx, &mut close_requested);
             });
             let rect = shown.response.rect;
             bg.set(slot, glass::overlay_shape(rect, palette, f32::from(glass::RADIUS)));
         });
 
+    state.was_typing = ctx.text_edit_focused();
     if close_requested || modal_resp.should_close() {
         state.close_preview(cx.audio);
     }
@@ -1431,7 +1470,7 @@ fn preview_modal_window(
 
 fn preview_window_contents(
     state: &mut State,
-    playlist: &[PathBuf],
+    manager: &mut flp_manager::State,
     ui: &mut Ui,
     cx: &mut PageContext<'_>,
     close_requested: &mut bool,
@@ -1508,11 +1547,35 @@ fn preview_window_contents(
     ui.add_space(12.0);
 
     // ── 3. OpenSound 1:1 macOS 26 Tahoe Playbar ──
-    opensound_playbar(state, &prepared, playlist, ui, cx);
+    opensound_playbar(state, &prepared, ui, cx);
     ui.add_space(12.0);
 
-    // ── 4. Clean Channels Section (No `+ Kit`, No Clutter) ──
-    channel_mixer(&prepared, ui, cx);
+    // ── 4. Clean Channels Section (No `+ Kit`, No Clutter), or the user's notes ──
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if let Some(tab) = theme::draw_segmented_glass_tabs(
+            ui,
+            Id::unique("flp_preview_lower_tabs"),
+            &["Channels", "Notes"],
+            usize::from(state.show_notes),
+            168.0,
+            26.0,
+            palette,
+        ) {
+            state.show_notes = tab == 1;
+        }
+        if !state.show_notes {
+            ui.add_space(4.0);
+            stem_macros(ui, cx);
+        }
+    });
+    ui.add_space(4.0);
+    ui.separator();
+    if state.show_notes {
+        flp_manager::notes_on(manager, &prepared.project.path, ui, cx);
+    } else {
+        channel_mixer(&prepared, ui, cx);
+    }
 }
 
 /// Everything above the timeline on ONE single breathable line:
@@ -1951,7 +2014,6 @@ fn arrangement_canvas(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<
 fn opensound_playbar(
     state: &mut State,
     prepared: &PreparedFlp,
-    playlist: &[PathBuf],
     ui: &mut Ui,
     cx: &mut PageContext<'_>,
 ) {
@@ -2148,7 +2210,7 @@ fn opensound_playbar(
     });
 
     if step_delta != 0 {
-        step_playlist(state, playlist, step_delta, &cx.settings.flp_scanner, ui.ctx());
+        state.step = step_delta;
     }
     if toggle_play {
         toggle_active_playback(state, cx.audio);
@@ -2159,30 +2221,25 @@ fn opensound_playbar(
     }
 }
 
+/// Buttons that solo or mute a kind of channel.
+fn stem_macros(ui: &mut Ui, cx: &mut PageContext<'_>) {
+    for (label, m) in [
+        ("All", StemMacro::All),
+        ("Drums Only", StemMacro::DrumsOnly),
+        ("Melody Only", StemMacro::MelodyOnly),
+        ("Mute Vocals", StemMacro::MuteVocals),
+    ] {
+        if theme::draw_glass_capsule_button(ui, None, label, 24.0, false, false, cx.palette)
+            .clicked()
+        {
+            cx.audio.flp_player.apply_stem_macro(m);
+        }
+    }
+}
+
 /// Clean channel strip list (strictly FLP viewing/auditioning — zero drumkit import buttons).
 fn channel_mixer(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<'_>) {
     let palette = cx.palette;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(RichText::new("CHANNELS").font(theme::strong(11.0)).color(palette.muted));
-        ui.add_space(4.0);
-        for (label, m) in [
-            ("All", StemMacro::All),
-            ("Drums Only", StemMacro::DrumsOnly),
-            ("Melody Only", StemMacro::MelodyOnly),
-            ("Mute Vocals", StemMacro::MuteVocals),
-        ] {
-            if theme::draw_glass_capsule_button(ui, None, label, 24.0, false, false, palette)
-                .clicked()
-            {
-                cx.audio.flp_player.apply_stem_macro(m);
-            }
-        }
-    });
-
-    ui.add_space(4.0);
-    ui.separator();
-
     let visible_channels: Vec<usize> = prepared
         .channels
         .iter()
@@ -2347,4 +2404,18 @@ fn indexed_accent(index: usize) -> Color32 {
 fn fmt_mmss(secs: f64) -> String {
     let total = secs.max(0.0).round() as u64;
     format!("{}:{:02}", total / 60, total % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_of_the_manager_and_the_scanner_is_listed_once() {
+        let mut settings = Settings::default();
+        settings.flp_scanner.flp_dirs = ["C:/Music", "C:/Old"].map(PathBuf::from).to_vec();
+        assert_eq!(roots(&settings), settings.flp_scanner.flp_dirs);
+        settings.flp_manager.folders = ["C:/New", "c:/music/"].map(PathBuf::from).to_vec();
+        assert_eq!(roots(&settings), ["C:/New", "c:/music/", "C:/Old"].map(PathBuf::from));
+    }
 }
