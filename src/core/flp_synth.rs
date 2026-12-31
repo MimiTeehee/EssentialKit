@@ -6,14 +6,13 @@
 //!   audio files pitch-shifted by MIDI note key + fine pitch.
 //! - Resolved `AudioClip` playlist items play their actual decoded audio starting at the
 //!   clip's beat offset.
-//! - Generator/VST channels (and unresolved samplers) play through a clean 4-timbre
-//!   polyphonic synth (`Keys`, `Pluck`, `Bass`, `Bell`) sample-locked to the exact same
-//!   audio clock as the drums.
+//! - Generator/VST channels (and unresolved samplers) play through a small synth with
+//!   the sounds of [`SynthTimbre`] (`flp_voices.rs`), sample-locked to the exact same audio
+//!   clock as the drums.
 //! - Supports `Output::Silent` for deterministic headless testing with no audio hardware.
 
 use std::{
     collections::{HashMap, HashSet},
-    f32::consts::TAU,
     io,
     num::NonZero,
     ops::ControlFlow,
@@ -41,6 +40,7 @@ use super::{
     },
     flp_resolver::{AUDIO_EXTENSIONS, Resolved, SampleResolver},
     flp_sounds,
+    flp_voices::{self, MAX_SYNTH_VOICES, SynthTrigger, SynthVoice},
 };
 use crate::database::models::CategoryKind;
 
@@ -51,7 +51,6 @@ const CHANNELS: u16 = 2;
 const MAX_SAMPLE_FRAMES: usize = MIX_RATE as usize * 90;
 /// Total decoded PCM sample budget per loaded project (~128 MiB of `f32`).
 const MAX_PROJECT_PCM_SAMPLES: usize = 32 * 1024 * 1024;
-const MAX_SYNTH_VOICES: usize = 40;
 const MAX_SAMPLE_VOICES: usize = 32;
 const CONTROL_BLOCK_FRAMES: usize = 128;
 const RAMP_SECONDS: f32 = 0.005;
@@ -767,159 +766,6 @@ impl Transport {
     }
 }
 
-/// Active polyphonic synth voice.
-#[derive(Debug, Clone)]
-struct SynthVoice {
-    channel_iid: u16,
-    timbre: SynthTimbre,
-    phase: f32,
-    phase2: f32,
-    freq: f32,
-    age: f32,
-    gate_secs: f32,
-    release_secs: f32,
-    gain_l: f32,
-    gain_r: f32,
-    lp_state: f32,
-    percussion_click: bool,
-}
-
-struct SynthTrigger {
-    channel_iid: u16,
-    timbre: SynthTimbre,
-    key: u16,
-    fine_pitch: u8,
-    pan: u8,
-    velocity: u8,
-    gate_secs: f32,
-    percussion_click: bool,
-}
-
-impl SynthVoice {
-    fn trigger(req: SynthTrigger) -> Self {
-        let SynthTrigger {
-            channel_iid,
-            timbre,
-            key,
-            fine_pitch,
-            pan,
-            velocity,
-            gate_secs,
-            percussion_click,
-        } = req;
-        let semitones = f32::from(key) - 69.0 + (f32::from(fine_pitch) - 120.0) / 100.0;
-        let mut freq = 440.0 * 2.0_f32.powf(semitones / 12.0);
-        if percussion_click {
-            freq = 180.0;
-        } else if timbre == SynthTimbre::Bass && freq > 320.0 {
-            freq *= 0.5;
-        }
-        freq = freq.clamp(28.0, 9_500.0);
-
-        let vel = (f32::from(velocity.min(128)) / 128.0).powf(1.35) * 0.24;
-        let pan_norm = (f32::from(pan.min(128)) / 128.0).clamp(0.0, 1.0);
-        let angle = pan_norm * std::f32::consts::FRAC_PI_2;
-        let release_secs = if percussion_click {
-            0.055
-        } else {
-            match timbre {
-                SynthTimbre::Piano => 0.24,
-                SynthTimbre::Pluck => 0.14,
-                SynthTimbre::Bass => 0.12,
-                SynthTimbre::Lead | SynthTimbre::Strings | SynthTimbre::Bell | SynthTimbre::Drumkit => 0.55,
-            }
-        };
-        Self {
-            channel_iid,
-            timbre,
-            phase: 0.0,
-            phase2: 0.0,
-            freq,
-            age: 0.0,
-            gate_secs: gate_secs.max(0.04),
-            release_secs,
-            gain_l: vel * angle.cos(),
-            gain_r: vel * angle.sin(),
-            lp_state: 0.0,
-            percussion_click,
-        }
-    }
-
-    fn is_done(&self) -> bool {
-        self.age >= self.gate_secs + self.release_secs
-    }
-
-    fn next_stereo(&mut self, inv_rate: f32) -> (f32, f32) {
-        let dt = inv_rate;
-        let t = self.age;
-        self.age += dt;
-
-        let attack = if self.percussion_click { 0.001 } else { 0.004 };
-        let atk_env = (t / attack).min(1.0);
-        let rel_env = if t > self.gate_secs {
-            (1.0 - (t - self.gate_secs) / self.release_secs).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-
-        let sample = if self.percussion_click {
-            // Short woody percussive tick for missing sampler files so rhythm stays audible.
-            let p_freq = self.freq * (1.0 + 2.2 * (-t * 65.0).exp());
-            self.phase = (self.phase + p_freq * dt).fract();
-            let env = (-t * 38.0).exp();
-            (self.phase * TAU).sin() * env * 0.75
-        } else {
-            let inc = self.freq * dt;
-            self.phase = (self.phase + inc).fract();
-            match self.timbre {
-                SynthTimbre::Piano => {
-                    // Warm Rhodes-style electric piano: fundamental + gentle 2nd/3rd + decaying tine
-                    let p = self.phase * TAU;
-                    let tine = (-t * 14.0).exp() * 0.25 * (p * 4.0).sin();
-                    let body = p.sin() * 0.78 + (p * 2.0).sin() * 0.18 + (p * 3.0).sin() * 0.06;
-                    let sustain_decay = (-t * 1.4).exp() * 0.65 + 0.35;
-                    let raw = (body + tine) * sustain_decay;
-                    self.lp_state += 0.38 * (raw - self.lp_state);
-                    self.lp_state
-                }
-                SynthTimbre::Pluck => {
-                    // Bright plucked triangle + filtered sawtooth with snappy filter envelope
-                    let saw = 2.0 * self.phase - 1.0;
-                    let tri = 4.0 * (self.phase - 0.5).abs() - 1.0;
-                    let raw = saw * 0.55 + tri * 0.45;
-                    let bright = 0.08 + 0.62 * (-t * 11.0).exp();
-                    self.lp_state += bright * (raw - self.lp_state);
-                    self.lp_state * ((-t * 3.4).exp() * 0.8 + 0.2)
-                }
-                SynthTimbre::Bass => {
-                    // Punchy warm sub + soft saturated 2nd harmonic
-                    let p = self.phase * TAU;
-                    let sub = p.sin() * 0.85;
-                    let tri = (4.0 * (self.phase - 0.5).abs() - 1.0) * 0.35;
-                    let raw = (sub + tri) * 1.35;
-                    self.lp_state += 0.22 * (raw - self.lp_state);
-                    (self.lp_state * 1.25).tanh() * ((-t * 0.8).exp() * 0.35 + 0.65)
-                }
-                SynthTimbre::Lead
-                | SynthTimbre::Strings
-                | SynthTimbre::Bell
-                | SynthTimbre::Drumkit => {
-                    // Shimmering FM bell / soft pad
-                    self.phase2 = (self.phase2 + self.freq * 2.005 * dt).fract();
-                    let mod_index = 1.6 * (-t * 5.0).exp() + 0.15;
-                    let carrier = (self.phase * TAU + mod_index * (self.phase2 * TAU).sin()).sin();
-                    let shimmer = (self.phase * TAU * 0.5).sin() * 0.25;
-                    (carrier * 0.72 + shimmer) * ((-t * 1.8).exp() * 0.7 + 0.3)
-                }
-            }
-        };
-
-        let env = atk_env * rel_env * rel_env;
-        let out = sample * env;
-        (out * self.gain_l, out * self.gain_r)
-    }
-}
-
 /// Active decoded sample playback voice (pitch-shifted sampler or playlist audio clip).
 struct SampleVoice {
     channel_iid: u16,
@@ -1160,24 +1006,19 @@ impl FlpMixSource {
                         .unwrap_or(ch.default_timbre);
                     let percussion_click = ch.source == ChannelSourceKind::MissingSample
                         && ch.role == ChannelRole::Drums;
-                    let gate_secs = if *duration_ticks == 0 {
-                        0.12
-                    } else {
-                        (f64::from(*duration_ticks) / self.ticks_per_sec) as f32
-                    };
-                    if self.synth_voices.len() >= MAX_SYNTH_VOICES {
-                        self.synth_voices.remove(0);
-                    }
-                    self.synth_voices.push(SynthVoice::trigger(SynthTrigger {
+                    let length_secs = (*duration_ticks > 0)
+                        .then(|| (f64::from(*duration_ticks) / self.ticks_per_sec) as f32);
+                    let trigger = SynthTrigger {
                         channel_iid: *channel_iid,
                         timbre,
                         key: *key,
                         fine_pitch: *fine_pitch,
                         pan: *pan,
                         velocity: *velocity,
-                        gate_secs,
+                        length_secs,
                         percussion_click,
-                    }));
+                    };
+                    flp_voices::play(&mut self.synth_voices, &trigger);
                 }
             }
             ScheduledEvent::AudioClip { start_tick, length_ticks, channel_iid, offset_beats } => {
@@ -1264,13 +1105,12 @@ impl FlpMixSource {
             self.fire_event(&ev);
         }
 
-        let inv_rate = 1.0 / MIX_RATE as f32;
         let (mut sum_l, mut sum_r) = (0.0f32, 0.0f32);
 
         let mut i = 0;
         while i < self.synth_voices.len() {
             let v = &mut self.synth_voices[i];
-            let (l, r) = v.next_stereo(inv_rate);
+            let (l, r) = v.next_stereo();
             if self.controls_cache.is_audible(v.channel_iid) {
                 sum_l += l;
                 sum_r += r;
@@ -1990,6 +1830,35 @@ mod tests {
         let src2 = FlpMixSource::new(prepared, PreviewMode::Pattern(1), 0, t2);
         let peak2 = src2.take(16_000).fold(0.0f32, |a, b| a.max(b.abs()));
         assert!(peak2 > 0.05, "soloed synth should be audible, got {peak2}");
+    }
+
+    #[test]
+    fn the_sound_of_a_channel_can_change_in_the_middle_of_a_note() {
+        let controls = Arc::new(Mutex::new(MixerControls::default()));
+        let transport = Arc::new(Transport::new(
+            true,
+            true,
+            0,
+            Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            Arc::clone(&controls),
+        ));
+        let mut src =
+            FlpMixSource::new(synthetic_prepared(None), PreviewMode::Pattern(1), 0, transport);
+        let mut timbre = SynthTimbre::Piano;
+        // Shorter than a note, so that each sound starts while another one still plays.
+        for _ in 0..40 {
+            controls.lock().unwrap().timbres.insert(0, timbre);
+            timbre = timbre.next();
+            assert!(src.by_ref().take(30_000).all(|x| x.abs() < 1.0));
+        }
+
+        // From here on it is a lead, also where the pattern starts again.
+        controls.lock().unwrap().timbres.insert(0, SynthTimbre::Lead);
+        src.by_ref().take(400_000).for_each(drop);
+        for _ in 0..400_000 {
+            src.next();
+            assert!(src.synth_voices.iter().filter(|v| v.channel_iid == 0).count() <= 1);
+        }
     }
 
     #[test]
