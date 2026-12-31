@@ -303,16 +303,18 @@ fn deleted_samples_and_categories_take_their_trims_along() {
     let name = setup.library.sample(last).unwrap().info.name.clone();
     setup.library.set_trim(last, Some(Trim::from_seconds(0.1, 0.2))).unwrap();
     setup.library.remove_samples(&HashSet::from([last])).unwrap();
+    let file = setup.library.file();
+    drop(setup.library);
+    setup.library = Library::open(&file).unwrap();
     import(&mut setup.library, vec![setup.dir.path().join("source")], ImportMode::Reference);
     let again = sample(&setup.library, &name);
-    assert_eq!(again, last, "ids are given out again");
+    assert_eq!(again, last, "ids are given out again after opening");
     assert_eq!(setup.library.trim_of(setup.library.sample(again).unwrap()), None);
 
     let kicks = setup.category("Kick 1.wav");
     setup.library.set_category_length(kicks, Some(100_000)).unwrap();
     setup.library.delete_category(kicks).unwrap();
     assert_eq!(setup.library.category_length(kicks), None);
-    let file = setup.library.file();
     drop(setup.library);
     let library = Library::open(&file).unwrap();
     assert!(library.samples().iter().all(|sample| library.trim_of(sample).is_none()));
