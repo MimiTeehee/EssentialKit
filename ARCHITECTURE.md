@@ -17,6 +17,7 @@ integration tests can use the engines and the shell without opening a window.
         flp_synth.rs    pure-Rust 4-timbre synth + sample-locked resolved WAV playback engine (`FlpPlayer`)
         flp_organizer.rs hierarchy inference, 3-stage recording detector, safe mover & persistent undo journal
         flp_manager.rs  finds projects of any DAW, and keeps phase, notes, to-dos and deadline of each
+        daw_files.rs    which program a project file belongs to, and its tempo, key and version (see docs/daw-formats.md)
         library.rs      an open project: samples and categories (images in library/)
         importer.rs     finds, checks and copies audio on a worker thread
         audio_file.rs   duration, validity and decoding of one audio file
