@@ -39,8 +39,10 @@ use crate::{
 
 const ROW: f32 = 46.0;
 /// What the phase, deadline and to-dos of a row take next to its name.
-const ROW_END: f32 = 312.0;
+const ROW_END: f32 = 318.0;
 const SCROLL_BAR: f32 = 10.0;
+/// An example would look like a value that was found in the file.
+const UNKNOWN: &str = "–";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Sort {
@@ -620,7 +622,7 @@ fn rows(state: &mut State, ui: &mut Ui, palette: Palette, range: Range<usize>) {
                     });
                 });
                 let label = format!("Phase of {name}");
-                combo(ui, "phase", &label, phase.label(), 100.0, |ui| {
+                combo(ui, "phase", &label, phase.label(), 106.0, |ui| {
                     for one in Phase::ALL {
                         choice(ui, &mut phase, one, one.label());
                     }
@@ -809,14 +811,14 @@ fn progress(state: &mut State, ui: &mut Ui, palette: Palette, index: usize, proj
     let (bad_bpm, bad_key) = ui
         .horizontal(|ui| {
             let hint = found.bpm.map(|bpm| bpm_text(bpm).replace(" BPM", ""));
-            let hint = hint.as_deref().unwrap_or("140");
+            let hint = hint.as_deref().unwrap_or(UNKNOWN);
             let edit = field(ui, palette, "BPM", hint, &mut state.drafts.bpm, 52.0);
             let bpm = typed(&state.drafts.bpm, read_bpm);
             let bad_bpm = bpm.is_none() && !edit.has_focus();
             if let Some(bpm) = bpm.filter(|_| edit.changed()) {
                 state.change(index, |project| project.own_bpm = bpm);
             }
-            let hint = found.key.as_deref().unwrap_or("C# minor");
+            let hint = found.key.as_deref().unwrap_or(UNKNOWN);
             let edit = field(ui, palette, "Key", hint, &mut state.drafts.key, 90.0);
             let key = typed(&state.drafts.key, read_key);
             let bad_key = key.is_none() && !edit.has_focus();
