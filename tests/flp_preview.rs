@@ -206,11 +206,16 @@ fn previews_flp_with_synth_and_real_wav_controls_and_sibling_bounce() {
     assert_eq!(harness.state().audio().flp_player.status(), Status::Playing);
     assert_eq!(harness.state().audio().flp_player.mode(), PreviewMode::Song);
 
-    // Beat identity pills & channels render cleanly
+    // Beat identity & channels render cleanly inside the floating preview window
+    assert!(harness.state().flp_preview().is_preview_open());
     harness.get_by_label("144 BPM");
     harness.get_by_label("A min");
     harness.get_by_label("Dark Keys");
     harness.get_by_label("Punch Kick");
+    // Decluttered viewer: FL version and drumkit import buttons are gone
+    assert!(harness.query_by_label("FL 24.1.2").is_none());
+    assert!(harness.query_by_role_and_label(Role::Button, "Add 1 to Kit").is_none());
+    assert!(harness.query_by_role_and_label(Role::Button, "Kit").is_none());
 
     // Cycle synth timbre from Keys -> Pluck
     harness.get_by_role_and_label(Role::Button, "Synth: Keys").click();
@@ -245,6 +250,17 @@ fn previews_flp_with_synth_and_real_wav_controls_and_sibling_bounce() {
     assert_eq!(done.midi_files_written, 4);
     assert!(midi_zip.is_file());
 
+    // Closing the floating preview window returns to the OpenExplorer file browser
+    harness.get_by_role_and_label(Role::Button, "Close").click();
+    harness.run_steps(3);
+    assert!(!harness.state().flp_preview().is_preview_open());
+
+    // Explorer navigates into subfolders and opens nested `.flp` files in the preview window
+    let sub_dir = root.path().join("beats").join("2025");
+    fs::create_dir_all(&sub_dir).unwrap();
+    let nested_flp = sub_dir.join("Nested_Beat.flp");
+    fs::write(&nested_flp, make_rich_flp(&kick_wav.display().to_string())).unwrap();
+
     // Sorting orders projects by date (Newest/Oldest) and name cleanly
     let older_flp = root.path().join("beats").join("Alpha_Old.flp");
     fs::write(&older_flp, make_rich_flp(&kick_wav.display().to_string())).unwrap();
@@ -254,25 +270,36 @@ fn previews_flp_with_synth_and_real_wav_controls_and_sibling_bounce() {
     let ctx2 = harness.ctx.clone();
     let cfg_clone = harness.state().settings().flp_scanner.clone();
     harness.state_mut().flp_preview_mut().refresh_list(&cfg_clone, &ctx2);
-    wait_until(&mut harness, |app| app.flp_preview().entry_names().len() >= 2);
-    // Default is NewestFirst -> Midnight_144 before Alpha_Old
+    wait_until(&mut harness, |app| app.flp_preview().entry_names().len() >= 3);
+    // Default is NewestFirst -> Alpha_Old is last (30 days old)
     assert_eq!(
-        harness.state().flp_preview().entry_names(),
-        vec!["Midnight_144".to_owned(), "Alpha_Old".to_owned()]
+        harness.state().flp_preview().entry_names().last().map(String::as_str),
+        Some("Alpha_Old")
     );
     harness.state_mut().flp_preview_mut().set_sort_order(SortOrder::OldestFirst);
     assert_eq!(
-        harness.state().flp_preview().entry_names(),
-        vec!["Alpha_Old".to_owned(), "Midnight_144".to_owned()]
+        harness.state().flp_preview().entry_names().first().map(String::as_str),
+        Some("Alpha_Old")
     );
     harness.state_mut().flp_preview_mut().set_sort_order(SortOrder::NameAsc);
     assert_eq!(
         harness.state().flp_preview().entry_names(),
-        vec!["Alpha_Old".to_owned(), "Midnight_144".to_owned()]
+        vec!["Alpha_Old".to_owned(), "Midnight_144".to_owned(), "Nested_Beat".to_owned()]
     );
     harness.state_mut().flp_preview_mut().set_sort_order(SortOrder::NameDesc);
     assert_eq!(
         harness.state().flp_preview().entry_names(),
-        vec!["Midnight_144".to_owned(), "Alpha_Old".to_owned()]
+        vec!["Nested_Beat".to_owned(), "Midnight_144".to_owned(), "Alpha_Old".to_owned()]
     );
+
+    // Click into the `2025` subfolder in the explorer and click `Nested_Beat` to re-open preview
+    harness.get_by_role_and_label(Role::Button, "2025").click();
+    harness.run_steps(3);
+    assert_eq!(harness.state().flp_preview().current_dir(), Some(sub_dir.as_path()));
+    harness.get_by_role_and_label(Role::Button, "Nested_Beat").click();
+    harness.run_steps(2);
+    wait_until(&mut harness, |app| {
+        app.flp_preview().loaded_project().is_some_and(|p| p.project.name() == "Nested_Beat")
+    });
+    assert!(harness.state().flp_preview().is_preview_open());
 }

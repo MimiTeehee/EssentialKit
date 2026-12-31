@@ -338,22 +338,34 @@ impl SfSymbol {
     }
 }
 
-/// Rasterizes an SF Symbol SVG into a crisp 36×36 white-on-transparent `ColorImage`
-/// (exact 2× supersample for 18px UI display without mipmap downscale aliasing!)
-/// using Apple's unified SF Symbols optical em-box (`72.0` SVG units) and stripping the
-/// artificial outer `stroke='black'` from `sfsymbols-svg` so strokes stay razor-sharp.
-pub fn rasterize_sf_symbol(sym: SfSymbol) -> Option<ColorImage> {
-    const TEX_PX: u32 = 36;
-    const PAD_PX: f32 = 1.5;
+/// Rasterizes an SF Symbol SVG into a crisp `tex_px × tex_px` white-on-transparent `ColorImage`
+/// directly at its target physical pixel size so small icons (`10–18px`) get analytical vector
+/// anti-aliasing without bilinear downscale aliasing (which can otherwise drop thin bars like `+`).
+pub fn rasterize_sf_symbol_px(sym: SfSymbol, tex_px: u32) -> Option<ColorImage> {
+    let tex_px = tex_px.clamp(10, 128);
+    let pad_px = (tex_px as f32 * 0.045).clamp(0.5, 2.5);
     const SF_OPTICAL_EM: f32 = 72.0;
-    let usable = TEX_PX as f32 - PAD_PX * 2.0;
+    let usable = (tex_px as f32 - pad_px * 2.0).max(4.0);
 
-    // Strip the artificial 1px outer stroke present in brendanballon/sfsymbols-svg exports
-    // so Apple's pure filled vector outlines stay razor-sharp and never bloat on 1080p!
     let raw_svg = std::str::from_utf8(sym.svg_bytes()).ok()?;
-    let cleaned_svg = raw_svg
-        .replace("stroke='black'", "stroke='none'")
-        .replace("stroke=\"black\"", "stroke=\"none\"");
+    let has_black_fill = raw_svg.contains("fill='black'") || raw_svg.contains("fill=\"black\"");
+    let cleaned_svg = if has_black_fill {
+        if tex_px <= 22 {
+            // Preserve a subtle optical stroke at small physical sizes so thin strokes (`+`,
+            // `document`, `xmark`) keep Apple SF Medium legibility on 1080p displays.
+            raw_svg
+                .replace("stroke-width='1.0'", "stroke-width='1.2'")
+                .replace("stroke-width=\"1.0\"", "stroke-width=\"1.2\"")
+        } else {
+            // Strip the artificial outer stroke at larger sizes so vector outlines stay razor-sharp.
+            raw_svg
+                .replace("stroke='black'", "stroke='none'")
+                .replace("stroke=\"black\"", "stroke=\"none\"")
+        }
+    } else {
+        // Never strip strokes from stroke-only SVGs (`fill="none"`).
+        raw_svg.to_owned()
+    };
 
     let opt = resvg::usvg::Options::default();
     let tree = resvg::usvg::Tree::from_data(cleaned_svg.as_bytes(), &opt).ok()?;
@@ -367,39 +379,75 @@ pub fn rasterize_sf_symbol(sym: SfSymbol) -> Option<ColorImage> {
 
     // Unified Apple SF optical scale (clamped only if an unusually wide/tall glyph exceeds the em-box)
     let scale = (usable / SF_OPTICAL_EM).min(usable / bw).min(usable / bh);
-    let tx = (TEX_PX as f32 - bw * scale) * 0.5 - bx * scale;
-    let ty = (TEX_PX as f32 - bh * scale) * 0.5 - by * scale;
+    let tx = (tex_px as f32 - bw * scale) * 0.5 - bx * scale;
+    let ty = (tex_px as f32 - bh * scale) * 0.5 - by * scale;
 
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(TEX_PX, TEX_PX)?;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(tex_px, tex_px)?;
     let transform = resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(tx, ty);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
     let raw = pixmap.data();
-    let mut pixels = Vec::with_capacity((TEX_PX * TEX_PX) as usize);
+    let mut pixels = Vec::with_capacity((tex_px * tex_px) as usize);
+    let optical_gamma = if tex_px <= 18 { 0.75f32 } else { 1.0f32 };
     for px in raw.chunks_exact(4) {
-        pixels.push(Color32::from_rgba_unmultiplied(255, 255, 255, px[3]));
+        let a = if optical_gamma < 0.99 && px[3] > 0 && px[3] < 255 {
+            ((f32::from(px[3]) / 255.0).powf(optical_gamma) * 255.0).round().clamp(0.0, 255.0) as u8
+        } else {
+            px[3]
+        };
+        pixels.push(Color32::from_rgba_unmultiplied(255, 255, 255, a));
     }
 
-    Some(ColorImage::new([TEX_PX as usize, TEX_PX as usize], pixels))
+    Some(ColorImage::new([tex_px as usize, tex_px as usize], pixels))
 }
 
-fn tex_cache() -> &'static Mutex<HashMap<SfSymbol, TextureHandle>> {
-    static CACHE: OnceLock<Mutex<HashMap<SfSymbol, TextureHandle>>> = OnceLock::new();
+/// Rasterizes an SF Symbol SVG at the default 36×36 resolution.
+pub fn rasterize_sf_symbol(sym: SfSymbol) -> Option<ColorImage> {
+    rasterize_sf_symbol_px(sym, 36)
+}
+
+fn image_cache() -> &'static Mutex<HashMap<(SfSymbol, u32), ColorImage>> {
+    static CACHE: OnceLock<Mutex<HashMap<(SfSymbol, u32), ColorImage>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_rasterize(sym: SfSymbol, tex_px: u32) -> Option<ColorImage> {
+    if let Ok(guard) = image_cache().lock()
+        && let Some(img) = guard.get(&(sym, tex_px))
+    {
+        return Some(img.clone());
+    }
+    let img = rasterize_sf_symbol_px(sym, tex_px)?;
+    if let Ok(mut guard) = image_cache().lock() {
+        guard.insert((sym, tex_px), img.clone());
+    }
+    Some(img)
+}
+
+#[derive(Clone, Default)]
+struct CtxTexCache(std::sync::Arc<Mutex<HashMap<(SfSymbol, u32), TextureHandle>>>);
+
+fn target_tex_px(ctx: &eframe::egui::Context, logical_side: f32) -> u32 {
+    let phys = (logical_side * ctx.pixels_per_point()).round().clamp(10.0, 96.0) as u32;
+    if phys <= 24 { phys } else { ((phys + 1) / 2) * 2 }
 }
 
 fn get_or_upload_texture(
     ctx: &eframe::egui::Context,
     sym: SfSymbol,
+    tex_px: u32,
 ) -> Option<eframe::egui::TextureId> {
-    let mut guard = tex_cache().lock().ok()?;
-    if let Some(handle) = guard.get(&sym) {
+    let cache_id = eframe::egui::Id::unique("essentialkit_sf_svg_cache");
+    let cache = ctx.data_mut(|d| d.get_temp_mut_or_default::<CtxTexCache>(cache_id).clone());
+    let mut guard = cache.0.lock().ok()?;
+    if let Some(handle) = guard.get(&(sym, tex_px)) {
         return Some(handle.id());
     }
-    let img = rasterize_sf_symbol(sym)?;
-    let handle = ctx.load_texture(format!("sf_svg_{:?}", sym), img, TextureOptions::LINEAR);
+    let img = cached_rasterize(sym, tex_px)?;
+    let handle =
+        ctx.load_texture(format!("sf_svg_{:?}_{}", sym, tex_px), img, TextureOptions::LINEAR);
     let id = handle.id();
-    guard.insert(sym, handle);
+    guard.insert((sym, tex_px), handle);
     Some(id)
 }
 
@@ -408,7 +456,8 @@ fn get_or_upload_texture(
 pub fn paint_sf(p: &Painter, sym: SfSymbol, rect: Rect, color: Color32) {
     let side = rect.width().min(rect.height());
     let draw_r = Rect::from_center_size(rect.center(), Vec2::splat(side));
-    if let Some(tex_id) = get_or_upload_texture(p.ctx(), sym) {
+    let tex_px = target_tex_px(p.ctx(), side);
+    if let Some(tex_id) = get_or_upload_texture(p.ctx(), sym, tex_px) {
         p.image(tex_id, draw_r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), color);
     }
 }
@@ -417,10 +466,12 @@ pub fn paint_sf(p: &Painter, sym: SfSymbol, rect: Rect, color: Color32) {
 /// (used for smooth animated disclosure chevrons & vertical ellipsis!).
 #[allow(dead_code)]
 pub fn paint_sf_rotated(p: &Painter, sym: SfSymbol, rect: Rect, color: Color32, angle_rad: f32) {
-    let Some(tex_id) = get_or_upload_texture(p.ctx(), sym) else {
+    let side = rect.width().min(rect.height());
+    let tex_px = target_tex_px(p.ctx(), side);
+    let Some(tex_id) = get_or_upload_texture(p.ctx(), sym, tex_px) else {
         return;
     };
-    let half = rect.width().min(rect.height()) * 0.5;
+    let half = side * 0.5;
     let c = rect.center();
     let (sin_a, cos_a) = angle_rad.sin_cos();
     let rot = |dx: f32, dy: f32| -> Pos2 {
@@ -446,12 +497,37 @@ mod tests {
 
     #[test]
     fn test_all_embedded_sf_svgs_rasterize() {
-        for &sym in SfSymbol::ALL {
-            let img = rasterize_sf_symbol(sym)
-                .unwrap_or_else(|| panic!("Failed to rasterize SF symbol {:?}", sym));
-            assert_eq!(img.resolution(), [36, 36]);
-            let non_empty = img.pixels().iter().filter(|c| c.a() > 20).count();
-            assert!(non_empty > 8, "SF symbol {:?} rendered blank ({} lit pixels)", sym, non_empty);
+        for &tex_px in &[12u32, 14, 18, 36] {
+            for &sym in SfSymbol::ALL {
+                let img = rasterize_sf_symbol_px(sym, tex_px).unwrap_or_else(|| {
+                    panic!("Failed to rasterize SF symbol {:?} at {}px", sym, tex_px)
+                });
+                assert_eq!(img.resolution(), [tex_px as usize, tex_px as usize]);
+                let max_alpha = img.pixels().iter().map(|c| c.a()).max().unwrap_or(0);
+                let non_empty = img.pixels().iter().filter(|c| c.a() > 20).count();
+                assert!(
+                    max_alpha >= 140,
+                    "SF symbol {:?} at {}px too faint (max_alpha={})",
+                    sym,
+                    tex_px,
+                    max_alpha
+                );
+                assert!(
+                    non_empty >= 8,
+                    "SF symbol {:?} at {}px rendered blank ({} lit pixels)",
+                    sym,
+                    tex_px,
+                    non_empty
+                );
+            }
         }
+        // Regression guard: `SfSymbol::Plus` must stay sharp and visible at 12px & 13px
+        // (previously vanished under fixed 36px->12px bilinear downsampling).
+        let plus_12 = rasterize_sf_symbol_px(SfSymbol::Plus, 12).unwrap();
+        let plus_12_max = plus_12.pixels().iter().map(|c| c.a()).max().unwrap_or(0);
+        assert!(plus_12_max >= 160, "Plus at 12px too faint: max_alpha={plus_12_max}");
+        let plus_13 = rasterize_sf_symbol_px(SfSymbol::Plus, 13).unwrap();
+        let plus_13_max = plus_13.pixels().iter().map(|c| c.a()).max().unwrap_or(0);
+        assert!(plus_13_max >= 210, "Plus at 13px too faint: max_alpha={plus_13_max}");
     }
 }
