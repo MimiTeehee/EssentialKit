@@ -153,6 +153,12 @@ pub enum Action {
     ChooseFlpOrganizerInbox,
     /// Pick an additional subfolder to exclude from Organizer.
     ChooseFlpOrganizerExclude,
+    /// Add global project folders shared across Manager, Scanner, Organizer, and Folders view.
+    ChooseGlobalProjectFolders,
+    /// Add global sample/drumkit folders shared across Scanner and FLP Preview resolver.
+    ChooseGlobalSampleFolders,
+    /// Import a finished WAV/MP3/FLAC audio export and link it to the given project file path.
+    ChooseProjectAudio(PathBuf),
     /// Add folders with projects of any DAW to the Manager.
     ChooseProjectFolders,
     /// Add an extra sample search folder to the Scanner.
@@ -205,6 +211,7 @@ pub struct PageContext<'a> {
 /// UI state that belongs to one page and is not worth saving.
 #[derive(Default)]
 pub struct PageState {
+    pub dashboard: dashboard::State,
     pub flp_scanner: flp_scanner::State,
     pub flp_preview: flp_preview::State,
     pub flp_organizer: flp_organizer::State,
@@ -252,7 +259,13 @@ pub fn show_page(module: Module, state: &mut PageState, ui: &mut Ui, cx: &mut Pa
         return;
     }
     match module {
-        Module::Dashboard => dashboard::show(ui, cx),
+        Module::Dashboard => dashboard::show(
+            &mut state.dashboard,
+            &mut state.flp_manager,
+            &mut state.flp_scanner,
+            ui,
+            cx,
+        ),
         Module::FlpScanner => flp_scanner::show(&mut state.flp_scanner, ui, cx),
         Module::FlpOrganizer => flp_organizer::show(&mut state.flp_organizer, ui, cx),
         Module::FlpManager => {

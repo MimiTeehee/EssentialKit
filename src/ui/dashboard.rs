@@ -1,77 +1,397 @@
-//! Start page: the open project, recent projects and the way to every module.
+//! Start page: unified overview for both **Projects** and **Kit Maker**,
+//! including the live FL Project Scanner card right on the Dashboard.
 
 use std::collections::HashMap;
 
 use eframe::egui::{
-    Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Label, Layout, Rect, RichText, Role,
-    Sense, Shadow, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, WidgetInfo, WidgetText, pos2,
-    vec2,
+    Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Label, Layout, Rect, RichText,
+    Role, Sense, Shadow, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, WidgetInfo, WidgetText,
+    pos2, vec2,
 };
 
 use super::{
-    Action, PageContext, glass, motion,
+    Action, PageContext, flp_manager, flp_scanner, glass, motion,
+    sf_svg::SfSymbol,
     theme::{self, Palette},
     widgets::{
         card, import_menu, page_header, page_scroll, primary_button, project_menu, section_title,
     },
 };
 use crate::core::{
+    flp_analyzer::SimpleDate,
+    flp_manager::{Phase, Project},
     library::{Library, project_name},
     module::Module,
 };
 
 const RECENT_SAMPLES: usize = 6;
+const RECENT_DAW_PROJECTS: usize = 6;
 
-pub fn show(ui: &mut Ui, cx: &mut PageContext<'_>) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DashboardTab {
+    #[default]
+    All,
+    Projects,
+    KitMaker,
+}
+
+impl DashboardTab {
+    const ALL: [Self; 3] = [Self::All, Self::Projects, Self::KitMaker];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Projects => "Projects",
+            Self::KitMaker => "Kit Maker",
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct State {
+    pub tab: DashboardTab,
+}
+
+pub fn show(
+    state: &mut State,
+    manager: &mut flp_manager::State,
+    scanner: &mut flp_scanner::State,
+    ui: &mut Ui,
+    cx: &mut PageContext<'_>,
+) {
     page_header(ui, cx.palette, Module::Dashboard);
+    let active_tab = DashboardTab::ALL.iter().position(|&t| t == state.tab).unwrap_or(0);
+    let labels = DashboardTab::ALL.map(DashboardTab::label);
+    if let Some(clicked) = theme::draw_segmented_glass_tabs(
+        ui,
+        Id::unique("dashboard_workspace_tabs"),
+        &labels,
+        active_tab,
+        ui.available_width().min(360.0),
+        32.0,
+        cx.palette,
+    ) {
+        state.tab = DashboardTab::ALL[clicked];
+    }
+    ui.add_space(10.0);
+
     page_scroll(ui, "dashboard", |ui| {
         ui.spacing_mut().item_spacing = eframe::egui::Vec2::splat(f32::from(glass::GAP));
-        match cx.library.take() {
-            Some(library) => {
-                current_project(ui, cx, library);
-                totals(ui, cx.palette, library);
-                if !library.samples().is_empty() {
-                    pads(ui, cx, library);
-                    side_by_side(
-                        ui,
-                        |ui, height| categories(ui, cx.palette, library, height),
-                        |ui, height| recent_samples(ui, cx.palette, library, height),
-                    );
+        let show_projects = matches!(state.tab, DashboardTab::All | DashboardTab::Projects);
+        let show_kit = matches!(state.tab, DashboardTab::All | DashboardTab::KitMaker);
+
+        if show_projects {
+            projects_dashboard(manager, ui, cx);
+        }
+
+        if show_kit {
+            scanner_dashboard_card(scanner, ui, cx);
+            match cx.library.take() {
+                Some(library) => {
+                    current_project(ui, cx, library);
+                    totals(ui, cx.palette, library);
+                    if !library.samples().is_empty() {
+                        pads(ui, cx, library);
+                        side_by_side(
+                            ui,
+                            |ui, height| categories(ui, cx.palette, library, height),
+                            |ui, height| recent_samples(ui, cx.palette, library, height),
+                        );
+                    }
+                }
+                None => {
+                    let palette = cx.palette;
+                    card(ui, palette, |ui| {
+                        section_title(ui, palette, "Start a drumkit");
+                        ui.label(
+                            RichText::new(
+                                "Create a project, or drop a folder or ZIP of samples here.",
+                            )
+                            .color(palette.muted),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if primary_button(ui, palette, "New project…").clicked() {
+                                cx.actions.push(Action::NewProject);
+                            }
+                            if ui.button("Scan FLP projects").clicked() {
+                                cx.actions.push(Action::Navigate(Module::FlpScanner));
+                            }
+                            if ui
+                                .button("Edit a drumkit…")
+                                .on_hover_text(super::widgets::EDIT_KIT)
+                                .clicked()
+                            {
+                                cx.actions.push(Action::ChooseKit);
+                            }
+                            if ui.button("Open project…").clicked() {
+                                cx.actions.push(Action::ChooseProject);
+                            }
+                            if ui.button("Backups…").clicked() {
+                                cx.actions.push(Action::OpenBackups);
+                            }
+                        });
+                    });
                 }
             }
-            None => {
-                let palette = cx.palette;
-                card(ui, palette, |ui| {
-                    section_title(ui, palette, "Start a drumkit");
-                    ui.label(
-                        RichText::new("Create a project, or drop a folder or ZIP of samples here.")
-                            .color(palette.muted),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        if primary_button(ui, palette, "New project…").clicked() {
-                            cx.actions.push(Action::NewProject);
-                        }
-                        if ui.button("Scan FLP projects").clicked() {
-                            cx.actions.push(Action::Navigate(Module::FlpScanner));
-                        }
-                        if ui
-                            .button("Edit a drumkit…")
-                            .on_hover_text(super::widgets::EDIT_KIT)
-                            .clicked()
-                        {
-                            cx.actions.push(Action::ChooseKit);
-                        }
-                        if ui.button("Open project…").clicked() {
-                            cx.actions.push(Action::ChooseProject);
-                        }
-                        if ui.button("Backups…").clicked() {
-                            cx.actions.push(Action::OpenBackups);
+            recent_projects(ui, cx);
+        }
+    });
+}
+
+fn projects_dashboard(manager: &flp_manager::State, ui: &mut Ui, cx: &mut PageContext<'_>) {
+    let palette = cx.palette;
+    let all = manager.projects();
+    let visible: Vec<&Project> = all.iter().filter(|p| !p.hidden).collect();
+    let total_count = visible.len();
+    let finished_count = visible.iter().filter(|p| p.phase == Phase::Finished).count();
+    let in_progress_count = total_count.saturating_sub(finished_count);
+    let today = SimpleDate::today_utc().to_string();
+    let overdue_count = visible
+        .iter()
+        .filter(|p| {
+            p.phase != Phase::Finished
+                && p.deadline.as_deref().is_some_and(|d| d < today.as_str())
+        })
+        .count();
+
+    if visible.is_empty() {
+        card(ui, palette, |ui| {
+            ui.horizontal(|ui| {
+                section_title(ui, palette, "Projects");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Global folders…").clicked() {
+                        cx.actions.push(Action::Navigate(Module::Settings));
+                    }
+                    if ui.button("Organize").clicked() {
+                        cx.actions.push(Action::Navigate(Module::FlpOrganizer));
+                    }
+                    if primary_button(ui, palette, "Open Manager").clicked() {
+                        cx.actions.push(Action::Navigate(Module::FlpManager));
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(
+                    "No projects indexed yet. Add global project folders in Settings or scan inside Manager.",
+                )
+                .color(palette.muted),
+            );
+        });
+        return;
+    }
+
+    ui.columns(4, |columns| {
+        for (col, (num, lbl)) in columns.iter_mut().zip([
+            (total_count, "projects"),
+            (in_progress_count, "in progress"),
+            (finished_count, "finished"),
+            (overdue_count, "overdue"),
+        ]) {
+            card(col, palette, |ui| total(ui, palette, num, lbl));
+        }
+    });
+
+    let mut counts = [0usize; Phase::ALL.len()];
+    for p in &visible {
+        counts[p.phase as usize] += 1;
+    }
+    let most = counts.iter().copied().max().unwrap_or(1).max(1) as f32;
+    let mut recent = visible;
+    recent.sort_by_key(|p| std::cmp::Reverse(p.modified));
+    let recent_paths: Vec<(String, String, Option<String>, std::path::PathBuf, Phase)> = recent
+        .into_iter()
+        .take(RECENT_DAW_PROJECTS)
+        .map(|p| {
+            let meta = match (p.bpm(), p.key()) {
+                (Some(b), Some(k)) => Some(format!("{b:.0} BPM · {k}")),
+                (Some(b), None) => Some(format!("{b:.0} BPM")),
+                (None, Some(k)) => Some(k.to_owned()),
+                (None, None) => None,
+            };
+            (p.name(), p.phase.label().to_owned(), meta, p.path.clone(), p.phase)
+        })
+        .collect();
+
+    let mut open_manager = false;
+    let mut open_organizer = false;
+    let mut preview_flp: Option<std::path::PathBuf> = None;
+
+    side_by_side(
+        ui,
+        |ui, height| {
+            high_card(ui, palette, height, |ui| {
+                ui.horizontal(|ui| {
+                    section_title(ui, palette, "Projects by phase");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Open Manager").clicked() {
+                            open_manager = true;
                         }
                     });
                 });
-            }
+                ui.spacing_mut().item_spacing.y = 8.0;
+                let grown = motion::since_page(ui.ctx(), 0.7);
+                for (idx, phase) in Phase::ALL.into_iter().enumerate() {
+                    let count = counts[idx];
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(count.to_string()).color(palette.muted));
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.label(phase.label());
+                                });
+                            });
+                        });
+                        let (track, _) =
+                            ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+                        ui.painter().rect_filled(track, 3.0, palette.rail);
+                        if count > 0 {
+                            let mut bar = track;
+                            bar.set_width((track.width() * grown * count as f32 / most).max(6.0));
+                            let col = if phase == Phase::Finished {
+                                palette.live
+                            } else {
+                                color_of(palette, idx)
+                            };
+                            ui.painter().rect_filled(bar, 3.0, col);
+                        }
+                    });
+                }
+            })
+        },
+        |ui, height| {
+            high_card(ui, palette, height, |ui| {
+                ui.horizontal(|ui| {
+                    section_title(ui, palette, "Recent projects");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Organize").clicked() {
+                            open_organizer = true;
+                        }
+                    });
+                });
+                ui.spacing_mut().item_spacing.y = 5.0;
+                for (name, phase_lbl, meta, path, phase) in recent_paths {
+                    ui.horizontal(|ui| {
+                        let is_flp =
+                            path.extension().is_some_and(|e| e.eq_ignore_ascii_case("flp"));
+                        if is_flp
+                            && theme::draw_glass_icon_circle(
+                                ui,
+                                SfSymbol::PlayFill,
+                                &format!("Preview {name}"),
+                                22.0,
+                                false,
+                                false,
+                                palette,
+                            )
+                            .on_hover_text("Preview project")
+                            .clicked()
+                        {
+                            preview_flp = Some(path);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let ph_col = if phase == Phase::Finished {
+                                palette.live
+                            } else {
+                                palette.muted
+                            };
+                            ui.label(RichText::new(phase_lbl).small().color(ph_col));
+                            if let Some(meta) = meta {
+                                ui.label(RichText::new(meta).small().color(palette.muted));
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(Label::new(name).truncate());
+                            });
+                        });
+                    });
+                }
+            })
+        },
+    );
+
+    if open_manager {
+        cx.actions.push(Action::Navigate(Module::FlpManager));
+    }
+    if open_organizer {
+        cx.actions.push(Action::Navigate(Module::FlpOrganizer));
+    }
+    if let Some(path) = preview_flp {
+        cx.actions.push(Action::PreviewFlp(path));
+    }
+}
+
+fn scanner_dashboard_card(scanner: &mut flp_scanner::State, ui: &mut Ui, cx: &mut PageContext<'_>) {
+    let palette = cx.palette;
+    let folder_count = cx.settings.effective_scanner_flp_dirs().len();
+    let scanning = scanner.is_scanning();
+
+    card(ui, palette, |ui| {
+        ui.horizontal(|ui| {
+            section_title(ui, palette, "FL Project Scanner");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Open full Scanner").clicked() {
+                    cx.actions.push(Action::Navigate(Module::FlpScanner));
+                }
+                if folder_count > 0 && !scanning {
+                    if primary_button(ui, palette, "Scan now").clicked() {
+                        scanner.start_scan_with_settings(cx.settings, ui.ctx());
+                    }
+                } else if folder_count == 0 && ui.button("Add folders…").clicked() {
+                    cx.actions.push(Action::Navigate(Module::Settings));
+                }
+            });
+        });
+
+        if scanning {
+            let frac = scanner
+                .progress()
+                .map(|(d, t)| if t == 0 { 0.0 } else { d as f32 / t as f32 })
+                .unwrap_or(0.0);
+            let w = ui.available_width();
+            theme::progress_bar(ui, palette, frac, scanner.phase(), w);
+            return;
         }
-        recent_projects(ui, cx);
+
+        if let Some(result) = scanner.result() {
+            let found = result.samples.len();
+            ui.label(
+                RichText::new(format!(
+                    "{} project(s) scanned · {found} ranked sample(s)",
+                    result.parsed_flps
+                ))
+                .small()
+                .color(palette.muted),
+            );
+            ui.add_space(4.0);
+            for sample in result.samples.iter().take(5) {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{} projects", sample.project_count))
+                                .small()
+                                .color(palette.muted),
+                        );
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(Label::new(&sample.filename).truncate());
+                        });
+                    });
+                });
+            }
+        } else if folder_count > 0 {
+            ui.label(
+                RichText::new(format!(
+                    "{folder_count} project folder(s) configured — click Scan now to rank your most-used samples."
+                ))
+                .color(palette.muted),
+            );
+        } else {
+            ui.label(
+                RichText::new(
+                    "Scan .flp projects to rank your most-used drum samples and import them into a kit.",
+                )
+                .color(palette.muted),
+            );
+        }
     });
 }
 

@@ -194,10 +194,13 @@ fn short_windows_keep_every_module_reachable() {
     harness.run_steps(2);
     let collapse = harness.get_by_label("Collapse sidebar").rect();
     assert!(collapse.bottom() <= 380.0, "collapse button is off screen: {collapse:?}");
-    harness.get_by_role_and_label(Role::Button, "Settings").scroll_to_me();
-    harness.run_steps(20);
     let settings = harness.get_by_role_and_label(Role::Button, "Settings");
-    assert!(settings.rect().bottom() <= collapse.top(), "Settings is under the collapse button");
+    assert!(
+        settings.rect().top() >= collapse.bottom() - 1.0 && settings.rect().bottom() <= 380.0,
+        "Settings should sit under the collapse button inside the footer: settings={:?} collapse={:?}",
+        settings.rect(),
+        collapse
+    );
     settings.click();
     harness.run_steps(3);
     assert_eq!(harness.state().current(), Module::Settings);

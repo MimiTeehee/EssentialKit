@@ -126,6 +126,10 @@ pub struct FlpChannel {
     pub name: String,
     /// For a VST its own name, or "Fruity Wrapper" if the project does not tell it.
     pub plugin_name: String,
+    /// Extracted VST or native plugin preset name, when available in `ev=213`.
+    pub preset_name: Option<String>,
+    /// Extracted library name (e.g. Kontakt library from SNPID or Spectrasonics library).
+    pub library_name: Option<String>,
     pub sample_path: String,
     pub color: Option<[u8; 3]>,
     pub note_count: usize,
@@ -142,6 +146,8 @@ impl FlpChannel {
             enabled: true,
             name: String::new(),
             plugin_name: String::new(),
+            preset_name: None,
+            library_name: None,
             sample_path: String::new(),
             color: None,
             note_count: 0,
@@ -488,6 +494,7 @@ fn is_wrapper(plugin_name: &str) -> bool {
 
 /// The name of the VST inside a "Fruity Wrapper", from the wrapper's saved state (`ev=213`):
 /// a `u32` version, then records of `u32 id, u64 length, bytes`.
+#[cfg(test)]
 fn wrapped_plugin_name(state: &[u8]) -> Option<String> {
     const PLUGIN_NAME: u32 = 54;
     let mut rest = state.get(4..)?;
@@ -981,10 +988,22 @@ pub fn parse_flp_bytes_with_mode(data: &[u8], project: &mut FlpProject, mode: Pa
             (213, EventVal::Bytes(raw)) => {
                 if let Some(iid) = current_iid
                     && let Some(ch) = channels.get_mut(&iid)
-                    && is_wrapper(&ch.plugin_name)
-                    && let Some(name) = wrapped_plugin_name(raw)
                 {
-                    ch.plugin_name = name;
+                    if is_wrapper(&ch.plugin_name) {
+                        let info = super::vst_inspect::inspect_wrapper_state(raw);
+                        if let Some(name) = info.plugin_name {
+                            ch.plugin_name = name;
+                        }
+                        if ch.preset_name.is_none() {
+                            ch.preset_name = info.preset_name;
+                        }
+                        if ch.library_name.is_none() {
+                            ch.library_name = info.library_name;
+                        }
+                    } else if ch.preset_name.is_none() && !ch.plugin_name.is_empty() {
+                        ch.preset_name =
+                            super::vst_inspect::inspect_native_state(&ch.plugin_name, raw);
+                    }
                 }
             }
             // The mixer starts here: its effects must not end up on the last channel.

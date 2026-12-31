@@ -71,6 +71,15 @@ pub(super) struct SynthVoice {
 enum Sound {
     Plain(Plain),
     Piano(Piano),
+    Guitar(Guitar),
+    Keys(Keys),
+    Organ(Organ),
+    Mallet(Mallet),
+    Brass(Brass),
+    Flute(Flute),
+    Choir(Choir),
+    Pad(Pad),
+    Sub808(Sub808),
     Lead(Lead),
     Strings(Strings),
     Drum(DrumHit),
@@ -91,7 +100,19 @@ impl SynthVoice {
         } else {
             match req.timbre {
                 SynthTimbre::Piano => (Sound::Piano(Piano::new(freq, velocity)), 0.0015, 0.24),
+                SynthTimbre::Guitar => (Sound::Guitar(Guitar::new(freq, velocity)), 0.0012, 0.28),
+                SynthTimbre::Keys => (Sound::Keys(Keys::new(freq, velocity)), 0.003, 0.28),
+                SynthTimbre::Organ => (Sound::Organ(Organ::new(freq)), 0.004, 0.06),
                 SynthTimbre::Pluck => (Sound::Plain(Plain::new(Wave::Pluck, freq)), 0.004, 0.14),
+                SynthTimbre::Mallet => (Sound::Mallet(Mallet::new(freq, velocity)), 0.0015, 0.35),
+                SynthTimbre::Brass => (Sound::Brass(Brass::new(freq, velocity)), 0.032, 0.16),
+                SynthTimbre::Flute => (Sound::Flute(Flute::new(freq)), 0.035, 0.14),
+                SynthTimbre::Choir => (Sound::Choir(Choir::new(freq)), 0.12, 0.48),
+                SynthTimbre::Pad => (Sound::Pad(Pad::new(freq)), 0.18, 0.65),
+                SynthTimbre::Sub808 => {
+                    let f = if freq > 180.0 { freq * 0.25 } else if freq > 95.0 { freq * 0.5 } else { freq };
+                    (Sound::Sub808(Sub808::new(f)), 0.002, 0.18)
+                }
                 SynthTimbre::Bass => {
                     let freq = if freq > 320.0 { freq * 0.5 } else { freq };
                     (Sound::Plain(Plain::new(Wave::Bass, freq)), 0.004, 0.12)
@@ -186,6 +207,15 @@ impl SynthVoice {
         let (l, r) = match &mut self.sound {
             Sound::Plain(plain) => mono(plain.next(t)),
             Sound::Piano(piano) => mono(piano.next(self.age)),
+            Sound::Guitar(guitar) => guitar.next(self.age),
+            Sound::Keys(keys) => keys.next(t),
+            Sound::Organ(organ) => organ.next(t),
+            Sound::Mallet(mallet) => mono(mallet.next(t)),
+            Sound::Brass(brass) => mono(brass.next(t)),
+            Sound::Flute(flute) => mono(flute.next(t)),
+            Sound::Choir(choir) => choir.next(),
+            Sound::Pad(pad) => pad.next(t),
+            Sound::Sub808(sub) => mono(sub.next(t)),
             Sound::Lead(lead) => mono(lead.next(t, &mut self.gain)),
             Sound::Strings(strings) => strings.next(),
             Sound::Drum(hit) => mono(hit.next(t)),
@@ -373,6 +403,307 @@ impl Piano {
         self.knock += 0.12 * (self.noise.next() - self.knock);
         let hammer = self.strike * self.strike * self.strike;
         string * (0.7 + 0.5 * self.strike) + self.knock * hammer * hammer * 0.5
+    }
+}
+
+const GUITAR_PARTIALS: usize = 14;
+const PICK_FADE: f32 = 1.0 - 18.0 * SAMPLE_SECS;
+
+/// A plucked guitar string: pick-position comb shaping at ~1/5 string length,
+/// warm body resonance, crisp pick transient, and progressive high-partial decay.
+struct Guitar {
+    partials: [Partial; GUITAR_PARTIALS],
+    sounding: usize,
+    pick: f32,
+    body_lp: f32,
+    noise: Noise,
+}
+
+impl Guitar {
+    fn new(freq: f32, velocity: f32) -> Self {
+        let mut g = Self {
+            partials: [Partial::default(); GUITAR_PARTIALS],
+            sounding: 0,
+            pick: 1.0,
+            body_lp: 0.0,
+            noise: Noise::new(),
+        };
+        let height = freq / 196.0; // relative to open G3
+        let brightness = 1.55 - 0.65 * velocity + 0.25 * height.log2().clamp(-1.5, 2.5);
+        let base_fade = 0.85 * height.powf(0.65);
+        let pick_pos = 0.19_f32; // bridge-neck sweet spot
+        let mut power = 0.0;
+        for i in 0..GUITAR_PARTIALS {
+            let n = i as f32 + 1.0;
+            let partial = freq * n * (1.0 + 0.00015 * n * n).sqrt();
+            if partial > 12_000.0 {
+                break;
+            }
+            let comb = (std::f32::consts::PI * n * pick_pos).sin().abs().max(0.08);
+            let level = comb * n.powf(-brightness);
+            power += level * level;
+            let shrink = fade(base_fade * (1.0 + 0.42 * i as f32));
+            let (sin, cos) = (TAU * partial * SAMPLE_SECS).sin_cos();
+            g.partials[i] = Partial {
+                x: if i % 2 == 0 { level } else { -level },
+                y: 0.0,
+                turn_x: cos * shrink,
+                turn_y: sin * shrink,
+            };
+            g.sounding = i + 1;
+        }
+        let norm = 0.88 / power.max(1e-6).sqrt();
+        g.partials.iter_mut().for_each(|p| p.x *= norm);
+        g
+    }
+
+    fn next(&mut self, age: u32) -> (f32, f32) {
+        if age.is_multiple_of(256) {
+            while let Some(last) = self.partials[..self.sounding].last()
+                && last.x.abs() + last.y.abs() < 1e-4
+            {
+                self.sounding -= 1;
+            }
+        }
+        let mut string = 0.0;
+        for p in &mut self.partials[..self.sounding] {
+            let x = p.x * p.turn_x - p.y * p.turn_y;
+            p.y = p.x * p.turn_y + p.y * p.turn_x;
+            p.x = x;
+            string += p.y;
+        }
+        self.pick = (self.pick * PICK_FADE).max(SILENCE);
+        let transient = self.noise.next() * self.pick * self.pick * 0.28;
+        // Subtle body warmth
+        self.body_lp += 0.18 * (string - self.body_lp);
+        let main = string * 0.78 + self.body_lp * 0.32 + transient;
+        // Very slight stereo width
+        (main * 1.02, main * 0.96 + self.body_lp * 0.06)
+    }
+}
+
+/// Electric piano / Rhodes: warm sine body + soft FM tine strike + gentle stereo tremolo.
+struct Keys {
+    freq: f32,
+    phase: f32,
+    tine_phase: f32,
+    tine_amt: f32,
+}
+
+impl Keys {
+    fn new(freq: f32, velocity: f32) -> Self {
+        Self { freq, phase: 0.0, tine_phase: 0.0, tine_amt: 0.55 + 0.65 * velocity }
+    }
+
+    fn next(&mut self, t: f32) -> (f32, f32) {
+        let step = self.freq * SAMPLE_SECS;
+        advance(&mut self.phase, step);
+        advance(&mut self.tine_phase, (self.freq * 7.0).min(12_000.0) * SAMPLE_SECS);
+        let body = (self.phase * TAU).sin() * 0.72 + (self.phase * TAU * 2.0).sin() * 0.22;
+        let tine = (self.tine_phase * TAU).sin() * (-t * 14.0).exp() * 0.16 * self.tine_amt;
+        let decay = (-t * 1.15).exp() * 0.55 + 0.45;
+        let pan_lfo = (t * 4.2 * TAU).sin() * 0.16;
+        let sig = (body + tine) * decay * 0.85;
+        (sig * (1.0 - pan_lfo), sig * (1.0 + pan_lfo))
+    }
+}
+
+/// Hammond-style tonewheel organ: drawbars 1, 2, 3, 4, 6, 8 + subtle stereo rotary shimmer.
+struct Organ {
+    freq: f32,
+    phase: f32,
+}
+
+impl Organ {
+    fn new(freq: f32) -> Self {
+        Self { freq, phase: 0.0 }
+    }
+
+    fn next(&mut self, t: f32) -> (f32, f32) {
+        advance(&mut self.phase, self.freq * SAMPLE_SECS);
+        let p = self.phase * TAU;
+        let s = (p.sin() * 0.42
+            + (p * 2.0).sin() * 0.26
+            + (p * 3.0).sin() * 0.18
+            + (p * 4.0).sin() * 0.10
+            + (p * 6.0).sin() * 0.06
+            + (p * 8.0).sin() * 0.04)
+            * 1.12;
+        let rot = (t * 5.8 * TAU).sin() * 0.14;
+        (s * (1.0 - rot), s * (1.0 + rot))
+    }
+}
+
+/// Marimba / Vibraphone / Kalimba: rounded fundamental + fast-decaying ~3.98x woody overtone.
+struct Mallet {
+    freq: f32,
+    phase: f32,
+    over_phase: f32,
+    bright: f32,
+    noise: Noise,
+}
+
+impl Mallet {
+    fn new(freq: f32, velocity: f32) -> Self {
+        Self { freq, phase: 0.0, over_phase: 0.0, bright: 0.4 + 0.5 * velocity, noise: Noise::new() }
+    }
+
+    fn next(&mut self, t: f32) -> f32 {
+        advance(&mut self.phase, self.freq * SAMPLE_SECS);
+        advance(&mut self.over_phase, (self.freq * 3.98).min(13_000.0) * SAMPLE_SECS);
+        let body = (self.phase * TAU).sin() * (-t * 3.6).exp();
+        let bar = (self.over_phase * TAU).sin() * (-t * 16.0).exp() * 0.34 * self.bright;
+        let knock = self.noise.next() * (-t * 95.0).exp() * 0.12;
+        (body * 0.86 + bar + knock) * 1.05
+    }
+}
+
+/// Warm brass / horns: detuned saw+pulse with swelling low-pass filter envelope.
+struct Brass {
+    left: Saw,
+    right: Saw,
+    filtered: [f32; 2],
+    base_lp: f32,
+    open_amt: f32,
+}
+
+impl Brass {
+    fn new(freq: f32, velocity: f32) -> Self {
+        let step = freq * SAMPLE_SECS;
+        Self {
+            left: Saw { phase: 0.0, step: step * 0.9975 },
+            right: Saw { phase: 0.41, step: step * 1.0025 },
+            filtered: [0.0; 2],
+            base_lp: (freq * 1.8).clamp(450.0, 2600.0),
+            open_amt: 0.55 + 0.45 * velocity,
+        }
+    }
+
+    fn next(&mut self, t: f32) -> f32 {
+        let raw = (self.left.next() + self.right.next()) * 0.48;
+        let swell = ((t / 0.065).min(1.0)) * ((-t * 1.4).exp() * 0.65 + 0.35);
+        let cutoff = (self.base_lp + 3600.0 * swell * self.open_amt).min(9500.0);
+        let a = low_pass(cutoff);
+        self.filtered[0] += a * (raw - self.filtered[0]);
+        self.filtered[1] += a * (self.filtered[0] - self.filtered[1]);
+        self.filtered[1] * 1.65
+    }
+}
+
+/// Flute / woodwind: clean fundamental + soft 2nd/3rd harmonics + subtle breath chiff + vibrato.
+struct Flute {
+    freq: f32,
+    phase: f32,
+    breath_lp: f32,
+    noise: Noise,
+}
+
+impl Flute {
+    fn new(freq: f32) -> Self {
+        Self { freq, phase: 0.0, breath_lp: 0.0, noise: Noise::new() }
+    }
+
+    fn next(&mut self, t: f32) -> f32 {
+        let vib = if t > 0.18 {
+            ((t - 0.18) / 0.25).min(1.0) * 0.006 * ((t - 0.18) * 5.2 * TAU).sin()
+        } else {
+            0.0
+        };
+        advance(&mut self.phase, self.freq * (1.0 + vib) * SAMPLE_SECS);
+        let p = self.phase * TAU;
+        let tone = p.sin() * 0.78 + (p * 2.0).sin() * 0.18 + (p * 3.0).sin() * 0.06;
+        self.breath_lp += 0.18 * (self.noise.next() - self.breath_lp);
+        let chiff = self.breath_lp * ((-t * 18.0).exp() * 0.16 + 0.03);
+        (tone + chiff) * 0.92
+    }
+}
+
+/// Stereo choir / vocal formant synth using dual bandpass-like formant poles.
+struct Choir {
+    left: Saw,
+    right: Saw,
+    f1: [f32; 2],
+    f2: [f32; 2],
+    f1_a: f32,
+    f2_a: f32,
+}
+
+impl Choir {
+    fn new(freq: f32) -> Self {
+        let step = freq * SAMPLE_SECS;
+        Self {
+            left: Saw { phase: 0.12, step: step * 0.996 },
+            right: Saw { phase: 0.63, step: step * 1.004 },
+            f1: [0.0; 2],
+            f2: [0.0; 2],
+            f1_a: low_pass(720.0),
+            f2_a: low_pass(1280.0),
+        }
+    }
+
+    fn next(&mut self) -> (f32, f32) {
+        let l_raw = self.left.next();
+        let r_raw = self.right.next();
+        self.f1[0] += self.f1_a * (l_raw - self.f1[0]);
+        self.f2[0] += self.f2_a * (self.f1[0] - self.f2[0]);
+        self.f1[1] += self.f1_a * (r_raw - self.f1[1]);
+        self.f2[1] += self.f2_a * (self.f1[1] - self.f2[1]);
+        let l = (self.f1[0] * 0.45 + self.f2[0] * 0.55) * 1.22;
+        let r = (self.f1[1] * 0.45 + self.f2[1] * 0.55) * 1.22;
+        (l, r)
+    }
+}
+
+/// Lush detuned ambient stereo pad with gentle low-pass movement.
+struct Pad {
+    a: Saw,
+    b: Saw,
+    c: Saw,
+    lp: [f32; 4],
+    base_hz: f32,
+}
+
+impl Pad {
+    fn new(freq: f32) -> Self {
+        let step = freq * SAMPLE_SECS;
+        Self {
+            a: Saw { phase: 0.0, step: step * 0.994 },
+            b: Saw { phase: 0.33, step },
+            c: Saw { phase: 0.67, step: step * 1.006 },
+            lp: [0.0; 4],
+            base_hz: (950.0 + freq * 1.4).min(3800.0),
+        }
+    }
+
+    fn next(&mut self, t: f32) -> (f32, f32) {
+        let mid = self.b.next() * 0.55;
+        let l = self.a.next() * 0.45 + mid;
+        let r = self.c.next() * 0.45 + mid;
+        let a = low_pass((self.base_hz + 600.0 * (t * 0.7 * TAU).sin()).max(320.0));
+        self.lp[0] += a * (l - self.lp[0]);
+        self.lp[1] += a * (self.lp[0] - self.lp[1]);
+        self.lp[2] += a * (r - self.lp[2]);
+        self.lp[3] += a * (self.lp[2] - self.lp[3]);
+        (self.lp[1] * 1.15, self.lp[3] * 1.15)
+    }
+}
+
+/// Pitched 808 sub bass: clean sine body with punchy initial pitch drop + gentle soft-clip.
+struct Sub808 {
+    freq: f32,
+    phase: f32,
+}
+
+impl Sub808 {
+    fn new(freq: f32) -> Self {
+        Self { freq: freq.clamp(28.0, 140.0), phase: 0.0 }
+    }
+
+    fn next(&mut self, t: f32) -> f32 {
+        let pitch_env = 1.0 + 1.85 * (-t * 36.0).exp();
+        advance(&mut self.phase, self.freq * pitch_env * SAMPLE_SECS);
+        let raw = (self.phase * TAU).sin() * 1.32;
+        raw.tanh() * ((-t * 0.75).exp() * 0.3 + 0.7) * 0.9
     }
 }
 
@@ -680,15 +1011,7 @@ impl Noise {
 mod tests {
     use super::*;
 
-    const ALL: [SynthTimbre; 7] = [
-        SynthTimbre::Piano,
-        SynthTimbre::Pluck,
-        SynthTimbre::Bass,
-        SynthTimbre::Lead,
-        SynthTimbre::Strings,
-        SynthTimbre::Bell,
-        SynthTimbre::Drumkit,
-    ];
+    const ALL: [SynthTimbre; 16] = SynthTimbre::ALL;
 
     fn note(timbre: SynthTimbre, key: u16, length_secs: Option<f32>) -> SynthTrigger {
         SynthTrigger {

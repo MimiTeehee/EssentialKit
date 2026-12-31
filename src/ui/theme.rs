@@ -257,6 +257,12 @@ pub fn apply(ctx: &Context, choice: ThemeChoice, animations: bool) {
         style.spacing.item_spacing = vec2(8.0, 7.0);
         style.spacing.button_padding = vec2(11.0, 5.0);
         style.spacing.interact_size.y = 26.0;
+        // Thick borderless macOS 26 Tahoe scrollbars with reserved space so they never overlap text.
+        style.spacing.scroll.floating = false;
+        style.spacing.scroll.bar_width = 11.0;
+        style.spacing.scroll.bar_inner_margin = 5.0;
+        style.spacing.scroll.bar_outer_margin = 2.0;
+        style.spacing.scroll.handle_min_length = 34.0;
         // The fade is painted in one solid colour, which would show on glass.
         style.spacing.scroll.fade.strength = 0.0;
     });
@@ -294,12 +300,10 @@ fn visuals(p: &Palette) -> Visuals {
     v.warn_fg_color = p.warning;
     v.error_fg_color = p.error;
     v.slider_trailing_fill = true;
-    v.selection.bg_fill = if p.dark {
-        Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 190)
-    } else {
-        Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 210)
-    };
-    v.selection.stroke = Stroke::new(1.0, p.on_accent);
+    v.selection.bg_fill = p.accent.gamma_multiply(0.35);
+    v.selection.stroke = Stroke::new(1.5, p.accent);
+    v.text_cursor.stroke = Stroke::new(1.8, p.accent);
+    v.text_cursor.blink = true;
 
     let (btn_bg, btn_hov, btn_act, btn_rim, btn_hov_rim) = if p.dark {
         (
@@ -307,7 +311,7 @@ fn visuals(p: &Palette) -> Visuals {
             Color32::from_white_alpha(30),
             Color32::from_white_alpha(40),
             Color32::from_white_alpha(24),
-            Color32::from_white_alpha(44),
+            p.accent.gamma_multiply(0.55),
         )
     } else {
         (
@@ -315,21 +319,21 @@ fn visuals(p: &Palette) -> Visuals {
             Color32::from_black_alpha(19),
             Color32::from_black_alpha(28),
             Color32::from_black_alpha(18),
-            Color32::from_black_alpha(30),
+            p.accent.gamma_multiply(0.55),
         )
     };
 
     let w = &mut v.widgets;
-    for (widget, fill, weak_fill, border, text) in [
-        (&mut w.noninteractive, p.surface, Color32::TRANSPARENT, p.line, p.text),
-        (&mut w.inactive, btn_bg, btn_bg, btn_rim, p.text),
-        (&mut w.hovered, btn_hov, btn_hov, btn_hov_rim, p.text),
-        (&mut w.active, btn_act, btn_act, p.accent, p.text),
-        (&mut w.open, btn_hov, btn_hov, btn_hov_rim, p.text),
+    for (widget, fill, weak_fill, stroke_w, border, text) in [
+        (&mut w.noninteractive, p.surface, Color32::TRANSPARENT, 0.85, p.line, p.text),
+        (&mut w.inactive, btn_bg, btn_bg, 0.85, btn_rim, p.text),
+        (&mut w.hovered, btn_hov, btn_hov, 1.0, btn_hov_rim, p.text),
+        (&mut w.active, btn_act, btn_act, 1.5, p.accent, p.text),
+        (&mut w.open, btn_hov, btn_hov, 1.0, btn_hov_rim, p.text),
     ] {
         widget.bg_fill = fill;
         widget.weak_bg_fill = weak_fill;
-        widget.bg_stroke = Stroke::new(0.85, border);
+        widget.bg_stroke = Stroke::new(stroke_w, border);
         widget.fg_stroke = Stroke::new(1.0, text);
         widget.corner_radius = radius;
         widget.expansion = 0.0;
@@ -654,6 +658,22 @@ pub fn draw_glass_capsule_button(
     accent_fill: bool,
     palette: Palette,
 ) -> Response {
+    draw_glass_capsule_button_sized(ui, sym, label, None, height, active, accent_fill, palette)
+}
+
+/// Variant of [`draw_glass_capsule_button`] that optionally enforces a fixed pill width so
+/// right-aligned columns of badges line up on both edges.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_glass_capsule_button_sized(
+    ui: &mut Ui,
+    sym: Option<SfSymbol>,
+    label: &str,
+    fixed_width: Option<f32>,
+    height: f32,
+    active: bool,
+    accent_fill: bool,
+    palette: Palette,
+) -> Response {
     let font = if accent_fill || active { strong(12.5) } else { FontId::proportional(12.5) };
     let txt_w = if label.is_empty() {
         0.0
@@ -663,11 +683,12 @@ pub fn draw_glass_capsule_button(
     let icon_w = if sym.is_some() { 13.5 } else { 0.0 };
     let gap = if sym.is_some() && !label.is_empty() { 5.0 } else { 0.0 };
     let pad_x = if label.is_empty() { 0.0 } else { 11.0 };
-    let w = if label.is_empty() {
+    let auto_w = if label.is_empty() {
         height
     } else {
         (pad_x * 2.0 + icon_w + gap + txt_w).max(height + 14.0)
     };
+    let w = fixed_width.unwrap_or(auto_w);
     let enabled = ui.is_enabled();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
     resp.widget_info(|| WidgetInfo::selected(Role::Button, enabled, active, label));
@@ -695,18 +716,19 @@ pub fn draw_glass_capsule_button(
         palette.text.gamma_multiply(0.90)
     };
 
+    let clip = rect.shrink2(vec2(6.0, 0.0)).intersect(ui.clip_rect());
     if let Some(s) = sym {
         if label.is_empty() {
             draw_sf(ui.painter(), s, rect, (height * 0.54).min(14.5), fg);
         } else {
-            let content_w = icon_w + gap + txt_w;
+            let content_w = (icon_w + gap + txt_w).min((rect.width() - 12.0).max(0.0));
             let start_x = rect.center().x - content_w * 0.5;
             let ic_r = Rect::from_center_size(
                 Pos2::new(start_x + icon_w * 0.5, rect.center().y),
                 Vec2::splat(icon_w),
             );
             draw_sf(ui.painter(), s, ic_r, 13.0, fg);
-            ui.painter().text(
+            ui.painter().with_clip_rect(clip).text(
                 Pos2::new(start_x + icon_w + gap, rect.center().y),
                 Align2::LEFT_CENTER,
                 label,
@@ -715,7 +737,7 @@ pub fn draw_glass_capsule_button(
             );
         }
     } else if !label.is_empty() {
-        ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+        ui.painter().with_clip_rect(clip).text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
     }
     resp
 }
@@ -853,21 +875,24 @@ pub fn draw_search_pill(
     let safe_w = width.max(96.0);
     let (fr, _) = ui.allocate_exact_size(vec2(safe_w, 28.0), Sense::hover());
     let focused = ui.ctx().memory(|m| m.has_focus(id));
+    let hovered = ui.rect_contains_pointer(fr);
     let bg =
         if palette.dark { Color32::from_white_alpha(16) } else { Color32::from_black_alpha(10) };
-    let rim = if focused {
-        palette.accent
+    let (rim, rim_w) = if focused {
+        (palette.accent, 1.5)
+    } else if hovered {
+        (palette.accent.gamma_multiply(0.55), 1.0)
     } else if palette.dark {
-        Color32::from_white_alpha(26)
+        (Color32::from_white_alpha(26), 0.85)
     } else {
-        Color32::from_black_alpha(20)
+        (Color32::from_black_alpha(20), 0.85)
     };
     let rad = CornerRadius::same(14);
     ui.painter().rect_filled(fr, rad, bg);
     ui.painter().rect_stroke(
         fr.shrink(0.5),
         CornerRadius::same(13),
-        Stroke::new(if focused { 1.3 } else { 0.85 }, rim),
+        Stroke::new(rim_w, rim),
         StrokeKind::Middle,
     );
 
@@ -910,6 +935,49 @@ pub fn draw_search_pill(
         );
         if clr_resp.clicked() {
             text.clear();
+        }
+    }
+    resp
+}
+
+/// High-contrast macOS 26 Tahoe progress bar with readable dual-clipped label text.
+pub fn progress_bar(ui: &mut Ui, palette: Palette, fraction: f32, text: &str, width: f32) -> Response {
+    let frac = if fraction.is_finite() { fraction.clamp(0.0, 1.0) } else { 0.0 };
+    let h = 20.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(width.max(40.0), h), Sense::hover());
+    let r = h * 0.5;
+    let painter = ui.painter();
+    paint_squircle_filled(painter, rect, r, palette.rail);
+    let rim = if palette.dark {
+        Color32::from_white_alpha(20)
+    } else {
+        Color32::from_black_alpha(16)
+    };
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        CornerRadius::same(r.floor().clamp(0.0, 255.0) as u8),
+        Stroke::new(0.75, rim),
+        StrokeKind::Middle,
+    );
+    let fill_w = if frac > 0.0 { (rect.width() * frac).max(h.min(rect.width())) } else { 0.0 };
+    let fill_rect = Rect::from_min_size(rect.min, vec2(fill_w, rect.height()));
+    if fill_w > 0.5 {
+        paint_squircle_filled(painter, fill_rect, r, palette.accent);
+    }
+    if !text.is_empty() {
+        let galley = painter.layout_no_wrap(text.to_owned(), FontId::proportional(11.5), palette.text);
+        let text_pos = Pos2::new(rect.left() + 10.0, rect.center().y - galley.size().y * 0.5);
+        // Unfilled portion in crisp body text color.
+        painter.with_clip_rect(rect.intersect(ui.clip_rect())).galley(
+            text_pos,
+            galley.clone(),
+            palette.text,
+        );
+        // Filled portion in crisp high-contrast on_accent color.
+        if fill_w > 0.5 {
+            painter
+                .with_clip_rect(fill_rect.intersect(ui.clip_rect()))
+                .galley(text_pos, galley, palette.on_accent);
         }
     }
     resp

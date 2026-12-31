@@ -10,6 +10,13 @@ use essentialkit::{
 };
 
 fn main() -> eframe::Result {
+    // Lightweight headless mode launched at Windows login when FL Studio auto-start is opted in.
+    if std::env::args().any(|arg| arg == "--fl-watcher") {
+        essentialkit::utils::fl_startup::run_fl_watcher_loop();
+        return Ok(());
+    }
+    let _gui_guard = essentialkit::utils::fl_startup::GuiInstanceGuard::acquire();
+
     let paths = AppPaths::discover();
     // Held until exit so buffered log lines are flushed.
     let _log_guard = logging::init(&paths.logs_dir);

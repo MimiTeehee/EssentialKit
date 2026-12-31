@@ -9,7 +9,7 @@ use std::{
 
 use eframe::egui::{
     Align, ComboBox, Context, CornerRadius, CursorIcon, FontId, Frame, Id, Label, Layout, Margin,
-    ProgressBar, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, vec2,
+    RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, vec2,
 };
 
 use super::{
@@ -454,16 +454,23 @@ fn step_folder(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     let palette = cx.palette;
     let analyzing = state.is_analyzing();
 
+    if state.root_dir.is_none()
+        && let Some(first) = cx.settings.global_project_folders.first().cloned()
+    {
+        state.set_root_dir(first);
+    }
+
     ScrollArea::vertical().id_salt("flp_org_step1").auto_shrink(false).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 10.0;
 
         // Folder selection card
         section_title(ui, palette, "Projects folder");
 
-        if !cx.settings.flp_scanner.flp_dirs.is_empty() {
+        let quick_roots = cx.settings.effective_all_project_roots();
+        if !quick_roots.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                for dir in &cx.settings.flp_scanner.flp_dirs {
+                for dir in &quick_roots {
                     let selected = state.root_dir.as_ref() == Some(dir);
                     let short = dir.file_name().and_then(|n| n.to_str()).unwrap_or("Folder");
                     if ui
@@ -702,11 +709,8 @@ fn step_folder(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                     .analyze_progress
                     .map(|(d, t)| if t == 0 { 0.0 } else { d as f32 / t as f32 })
                     .unwrap_or(0.0);
-                ui.add(
-                    ProgressBar::new(frac)
-                        .desired_width((ui.available_width() - 95.0).max(160.0))
-                        .text(&state.analyze_phase),
-                );
+                let w = (ui.available_width() - 95.0).max(160.0);
+                theme::progress_bar(ui, palette, frac, &state.analyze_phase, w);
                 if theme::draw_glass_capsule_button(ui, None, "Cancel", 26.0, false, false, palette)
                     .clicked()
                     && let Some(job) = &state.analyze_job

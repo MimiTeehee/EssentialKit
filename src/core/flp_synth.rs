@@ -18,13 +18,15 @@ use std::{
     ops::ControlFlow,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering},
-        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+
+use serde::{Deserialize, Serialize};
 
 use rodio::{
     CpalError, CpalErrorKind, DeviceSinkBuilder, MixerDeviceSink, Source,
@@ -34,6 +36,7 @@ use rodio::{
 use super::{
     audio_engine::{Output, Status},
     audio_file, categorizer,
+    flp_analyzer::AnalysisResult,
     flp_parser::{
         CHANNEL_TYPE_AUDIO_CLIP, CHANNEL_TYPE_AUTOMATION, CHANNEL_TYPE_GENERATOR,
         CHANNEL_TYPE_SAMPLER, FlpChannel, FlpProject, PlaylistClipKind, parse_flp_full,
@@ -62,38 +65,411 @@ const ACTIVITY_SLOTS: usize = 128;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SynthTimbre {
     Piano,
+    Guitar,
+    Keys,
+    Organ,
     Pluck,
-    Bass,
-    Lead,
-    Strings,
+    Mallet,
     Bell,
+    Strings,
+    Brass,
+    Flute,
+    Choir,
+    Pad,
+    Lead,
+    Bass,
+    Sub808,
     Drumkit,
 }
 
 impl SynthTimbre {
+    pub const ALL: [Self; 16] = [
+        Self::Piano,
+        Self::Guitar,
+        Self::Keys,
+        Self::Organ,
+        Self::Pluck,
+        Self::Mallet,
+        Self::Bell,
+        Self::Strings,
+        Self::Brass,
+        Self::Flute,
+        Self::Choir,
+        Self::Pad,
+        Self::Lead,
+        Self::Bass,
+        Self::Sub808,
+        Self::Drumkit,
+    ];
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Piano => "Piano",
+            Self::Guitar => "Guitar",
+            Self::Keys => "Keys",
+            Self::Organ => "Organ",
             Self::Pluck => "Pluck",
-            Self::Bass => "Bass",
-            Self::Lead => "Lead",
-            Self::Strings => "Strings",
+            Self::Mallet => "Mallet",
             Self::Bell => "Bell",
+            Self::Strings => "Strings",
+            Self::Brass => "Brass",
+            Self::Flute => "Flute",
+            Self::Choir => "Choir",
+            Self::Pad => "Pad",
+            Self::Lead => "Lead",
+            Self::Bass => "Bass",
+            Self::Sub808 => "808",
             Self::Drumkit => "Drumkit",
         }
     }
 
     pub const fn next(self) -> Self {
         match self {
-            Self::Piano => Self::Pluck,
-            Self::Pluck => Self::Bass,
-            Self::Bass => Self::Lead,
-            Self::Lead => Self::Strings,
-            Self::Strings => Self::Bell,
-            Self::Bell => Self::Drumkit,
+            Self::Piano => Self::Guitar,
+            Self::Guitar => Self::Keys,
+            Self::Keys => Self::Organ,
+            Self::Organ => Self::Pluck,
+            Self::Pluck => Self::Mallet,
+            Self::Mallet => Self::Bell,
+            Self::Bell => Self::Strings,
+            Self::Strings => Self::Brass,
+            Self::Brass => Self::Flute,
+            Self::Flute => Self::Choir,
+            Self::Choir => Self::Pad,
+            Self::Pad => Self::Lead,
+            Self::Lead => Self::Bass,
+            Self::Bass => Self::Sub808,
+            Self::Sub808 => Self::Drumkit,
             Self::Drumkit => Self::Piano,
         }
     }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Piano => Self::Drumkit,
+            Self::Guitar => Self::Piano,
+            Self::Keys => Self::Guitar,
+            Self::Organ => Self::Keys,
+            Self::Pluck => Self::Organ,
+            Self::Mallet => Self::Pluck,
+            Self::Bell => Self::Mallet,
+            Self::Strings => Self::Bell,
+            Self::Brass => Self::Strings,
+            Self::Flute => Self::Brass,
+            Self::Choir => Self::Flute,
+            Self::Pad => Self::Choir,
+            Self::Lead => Self::Pad,
+            Self::Bass => Self::Lead,
+            Self::Sub808 => Self::Bass,
+            Self::Drumkit => Self::Sub808,
+        }
+    }
+}
+
+/// Most-used resolved drum/808 samples from the FL Project Scanner used as
+/// silent replacements when a previewed `.flp` references a missing sample.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FallbackSampleBank {
+    #[serde(default)]
+    pub samples: HashMap<String, PathBuf>,
+}
+
+impl FallbackSampleBank {
+    pub fn get(&self, key: &str) -> Option<&Path> {
+        self.samples.get(key).map(PathBuf::as_path).filter(|p| p.is_file())
+    }
+
+    pub fn load(file: &Path) -> Self {
+        std::fs::read_to_string(file)
+            .ok()
+            .and_then(|s| toml::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, file: &Path) {
+        if let Some(parent) = file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(text) = toml::to_string_pretty(self) {
+            let _ = std::fs::write(file, text);
+        }
+    }
+}
+
+fn global_fallback_bank() -> &'static RwLock<FallbackSampleBank> {
+    static BANK: OnceLock<RwLock<FallbackSampleBank>> = OnceLock::new();
+    BANK.get_or_init(|| RwLock::new(FallbackSampleBank::default()))
+}
+
+pub fn set_fallback_sample_bank(bank: FallbackSampleBank) {
+    *global_fallback_bank().write().unwrap_or_else(PoisonError::into_inner) = bank;
+}
+
+pub fn fallback_sample_bank() -> FallbackSampleBank {
+    global_fallback_bank().read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Builds a [`FallbackSampleBank`] picking the highest-ranked existing resolved sample
+/// for each drum / 808 category from a Scanner [`AnalysisResult`].
+pub fn build_fallback_bank(result: &AnalysisResult) -> FallbackSampleBank {
+    let mut bank = FallbackSampleBank::default();
+    for s in &result.samples {
+        let Some(path) = s.resolved_path().filter(|p| p.is_file()) else {
+            continue;
+        };
+        let fname_low = s.filename.to_ascii_lowercase();
+        let cat_low = s.category.to_ascii_lowercase();
+        let key = if cat_low.contains("808") {
+            "bass808"
+        } else if cat_low.contains("kick") {
+            "kicks"
+        } else if cat_low.contains("snare") {
+            "snares"
+        } else if cat_low.contains("clap") {
+            "claps"
+        } else if cat_low.contains("hat") {
+            if fname_low.contains("open") || fname_low.contains("oh") || fname_low.contains("openhat") {
+                "openhats"
+            } else {
+                "hihats"
+            }
+        } else if cat_low.contains("perc") {
+            "percussion"
+        } else {
+            continue;
+        };
+        bank.samples.entry(key.to_owned()).or_insert_with(|| path.to_path_buf());
+    }
+    bank
+}
+
+fn missing_sample_category_key(ch: &FlpChannel) -> Option<&'static str> {
+    let norm = ch.sample_path.replace('\\', "/");
+    let (folder, fname) = norm.rsplit_once('/').unwrap_or(("", &norm));
+    let name = if !fname.is_empty() { fname } else { &ch.name };
+    let low = format!("{} {}", ch.name, fname).to_ascii_lowercase();
+    if let Some(kind) = categorizer::suggest_kind(name, folder) {
+        return match kind {
+            CategoryKind::Kicks => Some("kicks"),
+            CategoryKind::Snares => Some("snares"),
+            CategoryKind::Claps => Some("claps"),
+            CategoryKind::HiHats => {
+                if low.contains("open") || low.contains("oh ") || low.contains("_oh") || low.contains("openhat") {
+                    Some("openhats")
+                } else {
+                    Some("hihats")
+                }
+            }
+            CategoryKind::Bass808 => Some("bass808"),
+            CategoryKind::Percussion => Some("percussion"),
+            _ => None,
+        };
+    }
+    if is_808_sample(ch, Path::new(&ch.sample_path)) {
+        Some("bass808")
+    } else {
+        None
+    }
+}
+
+/// Returns true when the channel/sample represents a melodic pitched 808 bass
+/// (excluding 808 drum kit one-shots like `"808 kick"`, `"808 clap"`, `"TR 808"`, etc.).
+pub fn is_808_sample(ch: &FlpChannel, sample_path: &Path) -> bool {
+    let text = format!(
+        "{} {} {}",
+        ch.name,
+        ch.sample_path,
+        sample_path.file_name().and_then(|s| s.to_str()).unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    let norm = ch.sample_path.replace('\\', "/");
+    let (folder, fname) = norm.rsplit_once('/').unwrap_or(("", &norm));
+    let name = if !fname.is_empty() { fname } else { &ch.name };
+    let cat_808 = categorizer::suggest_kind(name, folder) == Some(CategoryKind::Bass808);
+    if !cat_808 && !text.contains("808") {
+        return false;
+    }
+    for drum in [
+        "808 kick", "808 clap", "808 hat", "808 hihat", "808 snare", "808 rim", "808 cowbell",
+        "808 tom", "808 crash", "808 perc", "tr 808", "tr-808", "tr808",
+    ] {
+        if text.contains(drum) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Detects an 808 sample's root pitch offset relative to `C` in semitones (`-5.0..=6.0`).
+/// Uses YIN pitch detection on the sustained sub portion (after transient), with WAV `smpl`
+/// chunk `MIDIUnityNote` and filename note token fallbacks.
+pub fn detect_808_root_offset(interleaved_stereo: &[f32], sample_rate: u32, path: &Path) -> f32 {
+    if sample_rate >= 8_000 && interleaved_stereo.len() >= (sample_rate as usize / 20) * 2 {
+        let total_frames = interleaved_stereo.len() / 2;
+        let skip = (sample_rate as usize * 35 / 1000).min(total_frames / 4);
+        let fallback_skip = (sample_rate as usize * 15 / 1000).min(total_frames / 5);
+        let start = if total_frames.saturating_sub(skip) >= sample_rate as usize / 12 {
+            skip
+        } else {
+            fallback_skip
+        };
+        let max_len = (sample_rate as usize * 450 / 1000).min(total_frames.saturating_sub(start));
+        let mut mono = Vec::with_capacity(max_len);
+        for frame in interleaved_stereo[start * 2..(start + max_len) * 2].chunks_exact(2) {
+            mono.push((frame[0] + frame[1]) * 0.5);
+        }
+        // Simple 2-pole low-pass around 220 Hz to isolate the fundamental.
+        let alpha = 1.0 - (-std::f32::consts::TAU * 220.0 / sample_rate as f32).exp();
+        let (mut lp1, mut lp2) = (0.0f32, 0.0f32);
+        for s in &mut mono {
+            lp1 += alpha * (*s - lp1);
+            lp2 += alpha * (lp1 - lp2);
+            *s = lp2;
+        }
+        let min_lag = (f64::from(sample_rate) / 140.0).floor() as usize;
+        let max_lag = (f64::from(sample_rate) / 28.0).ceil() as usize;
+        let win = max_lag.min(mono.len() / 2);
+        if win > min_lag + 2 && mono.len() > win + max_lag {
+            let max_tau = max_lag.min(mono.len() - win - 1);
+            let mut cmnd = vec![1.0f64; max_tau + 1];
+            let mut running = 0.0f64;
+            for tau in 1..=max_tau {
+                let mut diff = 0.0f64;
+                for i in 0..win {
+                    let d = f64::from(mono[i] - mono[i + tau]);
+                    diff += d * d;
+                }
+                running += diff;
+                cmnd[tau] = if running > 1e-12 { diff * (tau as f64) / running } else { 1.0 };
+            }
+            // Find the first local dip below threshold `0.25`.
+            let mut chosen: Option<usize> = None;
+            let mut tau = min_lag.max(2);
+            while tau + 1 <= max_tau {
+                if cmnd[tau] < 0.25 {
+                    while tau + 1 <= max_tau && cmnd[tau + 1] < cmnd[tau] {
+                        tau += 1;
+                    }
+                    chosen = Some(tau);
+                    break;
+                }
+                tau += 1;
+            }
+            if let Some(t) = chosen {
+                let t_f = if t > 1 && t + 1 <= max_tau {
+                    let denom = 2.0 * (cmnd[t - 1] - 2.0 * cmnd[t] + cmnd[t + 1]);
+                    if denom.abs() > 1e-9 {
+                        t as f64 + (cmnd[t - 1] - cmnd[t + 1]) / denom
+                    } else {
+                        t as f64
+                    }
+                } else {
+                    t as f64
+                };
+                if t_f > 1.0 {
+                    let f0 = f64::from(sample_rate) / t_f;
+                    let midi = 69.0 + 12.0 * (f0 / 440.0).log2();
+                    let nearest = midi.round();
+                    let cents = (midi - nearest).abs() * 100.0;
+                    if cents <= 35.0 {
+                        let pc = (nearest as i32).rem_euclid(12);
+                        return if pc <= 6 { pc as f32 } else { (pc - 12) as f32 };
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback 1: WAV `smpl` chunk MIDIUnityNote (when non-60).
+    if let Some(unity) = read_wav_smpl_unity_note(path)
+        && unity != 60
+        && unity <= 127
+    {
+        let pc = (unity as i32).rem_euclid(12);
+        return if pc <= 6 { pc as f32 } else { (pc - 12) as f32 };
+    }
+
+    // Fallback 2: explicit filename note token like `(F#)`, `_G_`, `- E`, `[D#]`.
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        && let Some(pc) = parse_filename_root_note(stem)
+    {
+        return if pc <= 6 { pc as f32 } else { (pc - 12) as f32 };
+    }
+
+    0.0
+}
+
+fn read_wav_smpl_unity_note(path: &Path) -> Option<u32> {
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
+        return None;
+    }
+    let data = std::fs::read(path).ok()?;
+    let head = data.get(..256 * 1024).unwrap_or(&data);
+    let pos = head.windows(4).position(|w| w == b"smpl")?;
+    let bytes = head.get(pos + 20..pos + 24)?;
+    let unity = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    (unity <= 127).then_some(unity)
+}
+
+fn parse_filename_root_note(stem: &str) -> Option<i32> {
+    for raw in stem.split([' ', '_', '-', '(', ')', '[', ']', ',']) {
+        let tok = raw.trim();
+        if tok.is_empty() || tok.len() > 3 {
+            continue;
+        }
+        let mut chars = tok.chars();
+        let Some(letter) = chars.next() else { continue };
+        let pc: i32 = match letter.to_ascii_uppercase() {
+            'C' => 0,
+            'D' => 2,
+            'E' => 4,
+            'F' => 5,
+            'G' => 7,
+            'A' => 9,
+            'B' => 11,
+            _ => continue,
+        };
+        let rest = chars.as_str();
+        let adj = match rest {
+            "" => 0,
+            "#" | "♯" => 1,
+            "b" | "♭" => -1,
+            _ => continue,
+        };
+        // Avoid matching lone lowercase articles like "a"
+        if rest.is_empty() && letter.is_ascii_lowercase() {
+            continue;
+        }
+        return Some((pc + adj).rem_euclid(12));
+    }
+    None
+}
+
+type CachedResolver = (Vec<PathBuf>, bool, Arc<SampleResolver>);
+
+fn resolver_cache() -> &'static Mutex<Option<CachedResolver>> {
+    static CACHE: OnceLock<Mutex<Option<CachedResolver>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn invalidate_resolver_cache() {
+    *resolver_cache().lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+fn cached_sample_resolver(search_dirs: &[PathBuf], auto_discover_fl: bool) -> Arc<SampleResolver> {
+    {
+        let guard = resolver_cache().lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((ref dirs, auto, ref res)) = *guard
+            && dirs.as_slice() == search_dirs
+            && auto == auto_discover_fl
+        {
+            return Arc::clone(res);
+        }
+    }
+    let fresh = Arc::new(SampleResolver::new(search_dirs, auto_discover_fl));
+    let mut guard = resolver_cache().lock().unwrap_or_else(PoisonError::into_inner);
+    *guard = Some((search_dirs.to_vec(), auto_discover_fl, Arc::clone(&fresh)));
+    fresh
 }
 
 /// Song (full playlist arrangement) vs. single-pattern audition mode.
@@ -163,6 +539,8 @@ pub struct PreparedChannel {
     pub iid: u16,
     pub display_name: String,
     pub plugin_name: String,
+    pub preset_name: Option<String>,
+    pub library_name: Option<String>,
     pub color: Option<[u8; 3]>,
     pub channel_type: Option<u8>,
     pub source: ChannelSourceKind,
@@ -171,6 +549,10 @@ pub struct PreparedChannel {
     /// The drum that a drumkit plays on every key. See [`flp_sounds::drum_key`].
     pub drum_key: Option<u16>,
     pub decoded: Option<DecodedSample>,
+    /// Scanner fallback sample used silently for playback when `source` is `MissingSample`.
+    pub fallback_sample: Option<PathBuf>,
+    /// Detected 808 root pitch offset relative to C (semitones in `-5.0..=6.0`).
+    pub root_pitch_offset: f32,
     pub raw_sample_path: String,
     pub note_count: usize,
     pub playlist_count: usize,
@@ -431,14 +813,16 @@ pub fn prepare_flp(path: &Path, resolver: &SampleResolver) -> Result<PreparedFlp
     let mut missing_sample_count = 0usize;
 
     let sounds = flp_sounds::pick(&project);
+    let fb_bank = fallback_sample_bank();
     for ch in &project.channels {
-        let default_timbre = sounds.get(&ch.iid).copied().unwrap_or(SynthTimbre::Piano);
+        let mut default_timbre = sounds.get(&ch.iid).copied().unwrap_or(SynthTimbre::Piano);
         let role = if default_timbre == SynthTimbre::Drumkit {
             ChannelRole::Drums
         } else {
             classify_channel_role(ch)
         };
 
+        let mut fallback_sample: Option<PathBuf> = None;
         let (source, decoded) = match ch.channel_type {
             Some(CHANNEL_TYPE_AUTOMATION) => (ChannelSourceKind::Automation, None),
             Some(CHANNEL_TYPE_GENERATOR) => (ChannelSourceKind::Synth(default_timbre), None),
@@ -468,12 +852,44 @@ pub fn prepare_flp(path: &Path, resolver: &SampleResolver) -> Result<PreparedFlp
                         (ChannelSourceKind::Sample(found), dec)
                     } else {
                         missing_sample_count += 1;
-                        (ChannelSourceKind::MissingSample, None)
+                        let cat_key = missing_sample_category_key(ch);
+                        let fb_path = cat_key
+                            .and_then(|k| {
+                                fb_bank.get(k).or_else(|| {
+                                    if k == "openhats" { fb_bank.get("hihats") } else { None }
+                                })
+                            })
+                            .map(Path::to_path_buf);
+                        let dec = fb_path.as_ref().and_then(|p| {
+                            let d = load_cached_pcm(p, &mut pcm_cache, &mut pcm_budget);
+                            if d.is_some() {
+                                fallback_sample = Some(p.clone());
+                            }
+                            d
+                        });
+                        if dec.is_none() {
+                            if cat_key == Some("bass808") {
+                                default_timbre = SynthTimbre::Sub808;
+                            } else if cat_key.is_some() {
+                                default_timbre = SynthTimbre::Drumkit;
+                            }
+                        }
+                        (ChannelSourceKind::MissingSample, dec)
                     }
                 } else {
                     (ChannelSourceKind::Synth(default_timbre), None)
                 }
             }
+        };
+
+        let root_pitch_offset = if let Some(ref dec) = decoded {
+            if is_808_sample(ch, &dec.path) {
+                detect_808_root_offset(&dec.pcm, MIX_RATE, &dec.path)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
         };
 
         let idx = channels.len();
@@ -482,6 +898,8 @@ pub fn prepare_flp(path: &Path, resolver: &SampleResolver) -> Result<PreparedFlp
             iid: ch.iid,
             display_name: ch.display_name(),
             plugin_name: ch.plugin_name.clone(),
+            preset_name: ch.preset_name.clone(),
+            library_name: ch.library_name.clone(),
             color: ch.color,
             channel_type: ch.channel_type,
             source,
@@ -489,6 +907,8 @@ pub fn prepare_flp(path: &Path, resolver: &SampleResolver) -> Result<PreparedFlp
             default_timbre,
             drum_key: flp_sounds::drum_key(ch),
             decoded,
+            fallback_sample,
+            root_pitch_offset,
             raw_sample_path: ch.sample_path.clone(),
             note_count: ch.note_count,
             playlist_count: ch.playlist_count,
@@ -521,7 +941,16 @@ pub fn prepare_flp(path: &Path, resolver: &SampleResolver) -> Result<PreparedFlp
         PreviewMode::Song
     };
 
-    let sibling_bounce = find_sibling_bounce(path);
+    let midi_duration_secs =
+        f64::from(song_length_ticks) / project.ticks_per_second().max(1.0);
+    let sibling_bounce = find_sibling_bounce(path).or_else(|| {
+        super::audio_match::find_matching_export(
+            path,
+            project.tempo_bpm,
+            inferred_key.as_deref(),
+            Some(midi_duration_secs),
+        )
+    });
 
     Ok(PreparedFlp {
         project,
@@ -575,10 +1004,11 @@ impl FlpLoadJob {
         let path_clone = path.clone();
         let worker =
             std::thread::Builder::new().name("flp-preview-load".to_owned()).spawn(move || {
-                // Fast direct/local resolution first without walking huge sample libraries
-                // unless needed — still uses SampleResolver for moved samples!
-                let resolver = SampleResolver::new(&search_dirs, auto_discover_fl);
-                let result = prepare_flp(&path_clone, &resolver).map(Arc::new);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let resolver = cached_sample_resolver(&search_dirs, auto_discover_fl);
+                    prepare_flp(&path_clone, &resolver).map(Arc::new)
+                }))
+                .unwrap_or_else(|_| Err("Could not read project file (unexpected error).".to_owned()));
                 let _ = tx.send(result);
                 wake();
             })?;
@@ -586,11 +1016,21 @@ impl FlpLoadJob {
     }
 
     pub fn poll(&mut self) -> Option<Result<Arc<PreparedFlp>, String>> {
-        let res = self.receiver.try_recv().ok()?;
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+        match self.receiver.try_recv() {
+            Ok(res) => {
+                if let Some(handle) = self.worker.take() {
+                    let _ = handle.join();
+                }
+                Some(res)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                if let Some(handle) = self.worker.take() {
+                    let _ = handle.join();
+                }
+                Some(Err("Project loader stopped unexpectedly.".to_owned()))
+            }
         }
-        Some(res)
     }
 }
 
@@ -789,10 +1229,14 @@ impl SampleVoice {
         fine_pitch: u8,
         pan: u8,
         velocity: u8,
+        root_pitch_offset: f32,
         max_frames: Option<usize>,
     ) -> Self {
         let total = pcm.len() / 2;
-        let semitones = f64::from(key) - 60.0 + (f64::from(fine_pitch) - 120.0) / 100.0;
+        let semitones = f64::from(key)
+            - 60.0
+            - f64::from(root_pitch_offset)
+            + (f64::from(fine_pitch) - 120.0) / 100.0;
         let step = 2.0_f64.powf(semitones / 12.0).clamp(0.125, 8.0);
         let vel = (f32::from(velocity.min(128)) / 128.0).powf(1.25) * 0.58;
         let pan_norm = (f32::from(pan.min(128)) / 128.0).clamp(0.0, 1.0);
@@ -998,6 +1442,7 @@ impl FlpMixSource {
                         *fine_pitch,
                         *pan,
                         *velocity,
+                        ch.root_pitch_offset,
                         max_frames,
                     ));
                 } else {
@@ -1008,7 +1453,9 @@ impl FlpMixSource {
                         .copied()
                         .unwrap_or(ch.default_timbre);
                     let percussion_click = ch.source == ChannelSourceKind::MissingSample
-                        && ch.role == ChannelRole::Drums;
+                        && ch.role == ChannelRole::Drums
+                        && timbre != SynthTimbre::Drumkit
+                        && timbre != SynthTimbre::Sub808;
                     let length_secs = (*duration_ticks > 0)
                         .then(|| (f64::from(*duration_ticks) / self.ticks_per_sec) as f32);
                     let drum = ch.drum_key.filter(|_| timbre == SynthTimbre::Drumkit);
@@ -1573,6 +2020,23 @@ impl FlpPlayer {
         next
     }
 
+    pub fn cycle_timbre_prev(&mut self, iid: u16) -> SynthTimbre {
+        let mut ctrl = self.controls.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = ctrl.timbres.get(&iid).copied().unwrap_or_else(|| {
+            self.prepared
+                .as_ref()
+                .and_then(|p| p.channel_info(iid))
+                .map_or(SynthTimbre::Piano, |ch| ch.default_timbre)
+        });
+        let prev = current.prev();
+        ctrl.timbres.insert(iid, prev);
+        prev
+    }
+
+    pub fn set_timbre(&mut self, iid: u16, timbre: SynthTimbre) {
+        self.controls.lock().unwrap_or_else(PoisonError::into_inner).timbres.insert(iid, timbre);
+    }
+
     pub fn apply_stem_macro(&mut self, macro_kind: StemMacro) {
         let Some(prepared) = &self.prepared else {
             return;
@@ -1640,6 +2104,8 @@ mod tests {
             enabled: true,
             name: "Grand Piano".to_owned(),
             plugin_name: "FL Keys".to_owned(),
+            preset_name: None,
+            library_name: None,
             sample_path: String::new(),
             color: Some([90, 150, 255]),
             note_count: 4,
@@ -1652,6 +2118,8 @@ mod tests {
             enabled: true,
             name: "Trap Kick".to_owned(),
             plugin_name: "Sampler".to_owned(),
+            preset_name: None,
+            library_name: None,
             sample_path: with_wav.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             color: Some([255, 110, 90]),
             note_count: 2,
@@ -1740,6 +2208,8 @@ mod tests {
                 iid: 0,
                 display_name: "Grand Piano".to_owned(),
                 plugin_name: "FL Keys".to_owned(),
+                preset_name: None,
+                library_name: None,
                 color: synth_ch.color,
                 channel_type: synth_ch.channel_type,
                 source: ChannelSourceKind::Synth(SynthTimbre::Piano),
@@ -1747,6 +2217,8 @@ mod tests {
                 default_timbre: SynthTimbre::Piano,
                 drum_key: None,
                 decoded: None,
+                fallback_sample: None,
+                root_pitch_offset: 0.0,
                 raw_sample_path: String::new(),
                 note_count: 4,
                 playlist_count: 0,
@@ -1755,6 +2227,8 @@ mod tests {
                 iid: 1,
                 display_name: "Trap Kick".to_owned(),
                 plugin_name: "Sampler".to_owned(),
+                preset_name: None,
+                library_name: None,
                 color: drum_ch.color,
                 channel_type: drum_ch.channel_type,
                 source: with_wav
@@ -1764,6 +2238,8 @@ mod tests {
                 default_timbre: SynthTimbre::Bass,
                 drum_key: None,
                 decoded,
+                fallback_sample: None,
+                root_pitch_offset: 0.0,
                 raw_sample_path: String::new(),
                 note_count: 2,
                 playlist_count: 0,
@@ -1881,7 +2357,7 @@ mod tests {
         assert!(player.is_channel_soloed(1));
         assert!(!player.is_channel_soloed(0));
         let next = player.cycle_timbre(0);
-        assert_eq!(next, SynthTimbre::Pluck);
+        assert_eq!(next, SynthTimbre::Guitar);
         player.stop();
         assert_eq!(player.status(), Status::Stopped);
     }
@@ -1894,5 +2370,30 @@ mod tests {
         std::fs::write(&flp, b"FLhd").unwrap();
         std::fs::write(&mp3, b"ID3").unwrap();
         assert_eq!(find_sibling_bounce(&flp), Some(mp3));
+    }
+
+    #[test]
+    fn detects_808_root_pitch_and_repitches_to_c() {
+        let make_808 = |freq: f32| -> Vec<f32> {
+            let n = MIX_RATE as usize / 2;
+            let mut pcm = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                let t = i as f32 / MIX_RATE as f32;
+                let s = (std::f32::consts::TAU * freq * t).sin() * (-t * 2.0).exp();
+                pcm.push(s);
+                pcm.push(s);
+            }
+            pcm
+        };
+        let dummy = Path::new("spinz_808.wav");
+        assert_eq!(detect_808_root_offset(&make_808(32.703), MIX_RATE, dummy), 0.0); // C1
+        assert_eq!(detect_808_root_offset(&make_808(43.654), MIX_RATE, dummy), 5.0); // F1
+        assert_eq!(detect_808_root_offset(&make_808(49.000), MIX_RATE, dummy), -5.0); // G1
+        assert_eq!(detect_808_root_offset(&make_808(55.000), MIX_RATE, dummy), -3.0); // A1
+
+        let f1_pcm: Arc<[f32]> = make_808(43.654).into();
+        let v = SampleVoice::trigger_sampler(0, f1_pcm, 60, 120, 64, 100, 5.0, None);
+        let expected_step = 2.0_f64.powf(-5.0 / 12.0);
+        assert!((v.step - expected_step).abs() < 1e-6);
     }
 }

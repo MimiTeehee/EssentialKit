@@ -465,6 +465,8 @@ mod tests {
                     enabled: true,
                     name: "Grand Piano".to_owned(),
                     plugin_name: "FL Keys".to_owned(),
+                    preset_name: None,
+                    library_name: None,
                     sample_path: String::new(),
                     color: None,
                     note_count: 2,
@@ -477,6 +479,8 @@ mod tests {
                     enabled: true,
                     name: "Trap Kick".to_owned(),
                     plugin_name: "Sampler".to_owned(),
+                    preset_name: None,
+                    library_name: None,
                     sample_path: String::new(),
                     color: None,
                     note_count: 2,
@@ -588,4 +592,224 @@ mod tests {
         assert!(names.contains(&"Channels/02 - Trap Kick.mid".to_owned()));
         assert!(names.contains(&"Patterns/01 - Main Loop.mid".to_owned()));
     }
+
+    #[test]
+    fn reads_bpm_and_key_from_smf_midi() {
+        // Tempo 140 BPM (428571 us/qn) + A minor chord notes on channel 0 + drum hits on ch 9
+        let mut trk = Vec::new();
+        let mpqn: u32 = (60_000_000.0 / 140.0) as u32;
+        trk.extend_from_slice(&[0x00, 0xFF, 0x51, 0x03]);
+        trk.extend_from_slice(&mpqn.to_be_bytes()[1..4]);
+        // A minor triad (A4=69, C5=72, E5=76) + F# on drum ch 9 (ignored!)
+        for key in [69u8, 72, 76, 64, 57, 60] {
+            trk.extend_from_slice(&[0x00, 0x90, key, 100]);
+            trk.extend_from_slice(&[0x60, 0x80, key, 0]);
+        }
+        trk.extend_from_slice(&[0x00, 0x99, 42, 100, 0x30, 0x89, 42, 0]);
+        trk.extend_from_slice(&[0x00, 0xFF, 0x2F, 0x00]);
+
+        let mut smf = Vec::new();
+        smf.extend_from_slice(b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x00\x60");
+        smf.extend_from_slice(b"MTrk");
+        smf.extend_from_slice(&(trk.len() as u32).to_be_bytes());
+        smf.extend_from_slice(&trk);
+
+        let (bpm, key) = read_midi_metadata(&smf);
+        assert_eq!(bpm, Some(140.0));
+        assert_eq!(key.as_deref(), Some("A minor"));
+
+        // Key signature meta event FF 59 02 (sf=2 sharps, mi=1 minor -> B minor)
+        let mut ks = Vec::new();
+        ks.extend_from_slice(&[0x00, 0xFF, 0x59, 0x02, 2, 1, 0x00, 0xFF, 0x2F, 0x00]);
+        let mut smf_ks = Vec::new();
+        smf_ks.extend_from_slice(b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x00\x60MTrk");
+        smf_ks.extend_from_slice(&(ks.len() as u32).to_be_bytes());
+        smf_ks.extend_from_slice(&ks);
+        let (_, ks_key) = read_midi_metadata(&smf_ks);
+        assert_eq!(ks_key.as_deref(), Some("B minor"));
+
+        // Truncated/garbage inputs never panic
+        for len in 0..16 {
+            let _ = read_midi_metadata(&smf[..len]);
+        }
+    }
+}
+
+/// Reads tempo (BPM) and musical key (`"C# minor"`, `"F major"`, etc.) from a
+/// Standard MIDI File (`.mid` / `.midi`). Ignores channel 9 (GM drums) for pitch
+/// histogram analysis. Never panics on malformed or truncated bytes.
+pub fn read_midi_metadata(bytes: &[u8]) -> (Option<f64>, Option<String>) {
+    if bytes.len() < 14 || &bytes[0..4] != b"MThd" {
+        return (None, None);
+    }
+    let hdr_len = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if hdr_len < 6 || 8 + hdr_len > bytes.len() {
+        return (None, None);
+    }
+    let tracks = u16::from_be_bytes([bytes[10], bytes[11]]) as usize;
+    let division = u16::from_be_bytes([bytes[12], bytes[13]]);
+    if division == 0 || (division & 0x8000) != 0 {
+        // SMPTE timecode not needed for key detection; still scan tempo/keysig below
+    }
+
+    let mut pos = 8 + hdr_len;
+    let mut bpm: Option<f64> = None;
+    let mut meta_key: Option<String> = None;
+    let mut pitch_weights = [0.0f64; 12];
+    let mut tracks_seen = 0usize;
+
+    while pos + 8 <= bytes.len() && tracks_seen < tracks.min(64) {
+        if &bytes[pos..pos + 4] != b"MTrk" {
+            break;
+        }
+        let trk_len =
+            u32::from_be_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])
+                as usize;
+        pos += 8;
+        let end = pos.saturating_add(trk_len).min(bytes.len());
+        let mut cur = pos;
+        let mut running_status: u8 = 0;
+        let mut tick: u64 = 0;
+        let mut active: [[Option<u64>; 128]; 16] = [[None; 128]; 16];
+
+        let mut events_guard = 0usize;
+        while cur < end && events_guard < 250_000 {
+            events_guard += 1;
+            let Some((delta, next_cur)) = read_vlq(bytes, cur, end) else {
+                break;
+            };
+            tick = tick.saturating_add(u64::from(delta));
+            cur = next_cur;
+            if cur >= end {
+                break;
+            }
+            let status_byte = bytes[cur];
+            let status = if status_byte & 0x80 != 0 {
+                cur += 1;
+                if status_byte < 0xF0 {
+                    running_status = status_byte;
+                }
+                status_byte
+            } else if running_status != 0 {
+                running_status
+            } else {
+                break;
+            };
+
+            match status {
+                0xFF => {
+                    if cur >= end {
+                        break;
+                    }
+                    let meta_type = bytes[cur];
+                    cur += 1;
+                    let Some((len, dstart)) = read_vlq(bytes, cur, end) else {
+                        break;
+                    };
+                    let len = len as usize;
+                    let Some(dend) = dstart.checked_add(len).filter(|&e| e <= end) else {
+                        break;
+                    };
+                    let data = &bytes[dstart..dend];
+                    if meta_type == 0x51 && data.len() == 3 && bpm.is_none() {
+                        let mpqn =
+                            (u32::from(data[0]) << 16) | (u32::from(data[1]) << 8) | u32::from(data[2]);
+                        if mpqn > 0 {
+                            let val = 60_000_000.0 / f64::from(mpqn);
+                            if (10.0..=999.0).contains(&val) {
+                                bpm = Some((val * 100.0).round() / 100.0);
+                            }
+                        }
+                    } else if meta_type == 0x59 && data.len() == 2 && meta_key.is_none() {
+                        let sf = data[0] as i8;
+                        let mi = data[1];
+                        if (-7..=7).contains(&sf) && mi <= 1 {
+                            // Circle of fifths: C major is sf=0
+                            let major_pc = ((i32::from(sf) * 7).rem_euclid(12)) as usize;
+                            let root = if mi == 1 { (major_pc + 9) % 12 } else { major_pc };
+                            const SHARPS: [&str; 12] =
+                                ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+                            const FLATS: [&str; 12] =
+                                ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"];
+                            let name = if sf < 0 { FLATS[root] } else { SHARPS[root] };
+                            let mode = if mi == 1 { "minor" } else { "major" };
+                            // Ignore default C major meta if notes suggest another key later
+                            if sf != 0 || mi != 0 {
+                                meta_key = Some(format!("{name} {mode}"));
+                            }
+                        }
+                    } else if meta_type == 0x2F {
+                        break;
+                    }
+                    cur = dend;
+                }
+                0xF0 | 0xF7 => {
+                    let Some((len, dstart)) = read_vlq(bytes, cur, end) else {
+                        break;
+                    };
+                    let Some(dend) = dstart.checked_add(len as usize).filter(|&e| e <= end) else {
+                        break;
+                    };
+                    cur = dend;
+                }
+                0x80..=0xEF => {
+                    let kind = status & 0xF0;
+                    let ch = usize::from(status & 0x0F);
+                    let data_len = if matches!(kind, 0xC0 | 0xD0) { 1 } else { 2 };
+                    if cur + data_len > end {
+                        break;
+                    }
+                    let d1 = bytes[cur];
+                    let d2 = if data_len == 2 { bytes[cur + 1] } else { 0 };
+                    cur += data_len;
+                    if ch != 9 {
+                        let k = usize::from(d1 & 0x7F);
+                        if kind == 0x90 && d2 > 0 {
+                            active[ch][k] = Some(tick);
+                        } else if kind == 0x80 || (kind == 0x90 && d2 == 0) {
+                            if let Some(start) = active[ch][k].take() {
+                                let dur = tick.saturating_sub(start).clamp(24, 1920) as f64;
+                                pitch_weights[k % 12] += dur;
+                            }
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        // Flush still-held notes
+        for ch_arr in &active {
+            for (k, start) in ch_arr.iter().enumerate() {
+                if start.is_some() {
+                    pitch_weights[k % 12] += 96.0;
+                }
+            }
+        }
+        pos = end;
+        tracks_seen += 1;
+    }
+
+    let key = meta_key.or_else(|| {
+        const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+        let (root, minor) = super::flp_parser::key_of_pitches(&pitch_weights)?;
+        Some(format!("{} {}", NAMES[root], if minor { "minor" } else { "major" }))
+    });
+    (bpm, key)
+}
+
+fn read_vlq(bytes: &[u8], mut pos: usize, end: usize) -> Option<(u32, usize)> {
+    let mut val: u32 = 0;
+    for _ in 0..4 {
+        if pos >= end {
+            return None;
+        }
+        let b = bytes[pos];
+        pos += 1;
+        val = (val << 7) | u32::from(b & 0x7F);
+        if b & 0x80 == 0 {
+            return Some((val, pos));
+        }
+    }
+    None
 }

@@ -38,7 +38,7 @@ use crate::{
     ui::{
         self, Action, ImageUse, PageContext, PageState, backups,
         clipboard::{self, Clipboard},
-        cover, drop_spots, fonts, glass, kit_edit, liquid_glass_gl, motion,
+        drop_spots, fonts, glass, kit_edit, liquid_glass_gl, motion,
         picker::{Pick, Picker},
         player::Audio,
         project::{self, Dialog, ImportForm, NewProject, Outcome, Progress, Report, UndoForm},
@@ -67,6 +67,7 @@ pub struct RumbleApp {
     pending: Option<(Settings, Instant)>,
     applied_look: Option<(ThemeChoice, u16, bool)>,
     applied_shortcuts: Option<Shortcuts>,
+    applied_fl_startup: Option<bool>,
     current: Module,
     pages: PageState,
     /// The files of Nexa in use, if there are any.
@@ -202,6 +203,12 @@ impl RumbleApp {
         let system_output = matches!(output, Output::System);
         let audio = Audio::new(ctx, output, &paths.waveforms_dir, settings.audio.volume);
         let (flp_manager, unread) = ui::flp_manager::State::load(&paths.flp_manager_file);
+        if let Some(data_dir) = paths.flp_manager_file.parent() {
+            let bank = core::flp_synth::FallbackSampleBank::load(&data_dir.join("fallback-samples.toml"));
+            if !bank.samples.is_empty() {
+                core::flp_synth::set_fallback_sample_bank(bank);
+            }
+        }
         let problems: Vec<_> = loaded.problem.into_iter().chain(unread).collect();
         let mut app = Self {
             audio,
@@ -227,6 +234,7 @@ impl RumbleApp {
             pending: None,
             applied_look: None,
             applied_shortcuts: None,
+            applied_fl_startup: None,
             current,
             pages: PageState::default(),
             font,
@@ -286,7 +294,10 @@ impl RumbleApp {
     }
 
     pub fn preview_flp(&mut self, path: PathBuf, ctx: &Context) {
-        self.pages.flp_preview.open_file(path, &self.settings, ctx, true);
+        let (audio, prefer_audio) = self.pages.flp_manager.audio_for(&path);
+        self.pages
+            .flp_preview
+            .open_file_with_audio(path, audio, prefer_audio, &self.settings, ctx, true);
         self.navigate(Module::FlpManager);
     }
 
@@ -395,6 +406,18 @@ impl RumbleApp {
     fn apply_look(&mut self, ctx: &Context) {
         liquid_glass_gl::set_glass_enabled(self.settings.liquid_glass);
         liquid_glass_gl::set_glass_opacity(self.settings.glass_opacity);
+        filesystem::set_use_open_explorer(self.settings.use_open_explorer);
+        if self.system_output && self.applied_fl_startup != Some(self.settings.launch_with_fl_studio) {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Err(err) = crate::utils::fl_startup::sync_startup_registration(
+                    self.settings.launch_with_fl_studio,
+                    &exe,
+                ) {
+                    tracing::warn!(%err, "could not update FL Studio startup watcher");
+                }
+            }
+            self.applied_fl_startup = Some(self.settings.launch_with_fl_studio);
+        }
         let look = (self.settings.theme, self.settings.scale_percent, self.settings.animations);
         if self.applied_look != Some(look) {
             theme::apply(ctx, look.0, look.2);
@@ -707,12 +730,19 @@ impl RumbleApp {
                 if self.system_output {
                     let _ = ui::dnd::start_external_file_drag(&[path]);
                 }
+                self.pages.flp_preview.mark_drag_finished();
+                ctx.request_repaint();
             }
             Action::ChooseFlpOrganizerRoot => self.pick = Some(Pick::FlpOrganizerRoot),
             Action::ChooseFlpOrganizerInbox => self.pick = Some(Pick::FlpOrganizerInbox),
             Action::ChooseFlpOrganizerExclude => {
                 let start = self.pages.flp_organizer.root_dir().map(Path::to_path_buf);
                 self.pick = Some(Pick::FlpOrganizerExclude(start));
+            }
+            Action::ChooseGlobalProjectFolders => self.pick = Some(Pick::GlobalProjectFolders),
+            Action::ChooseGlobalSampleFolders => self.pick = Some(Pick::GlobalSampleFolders),
+            Action::ChooseProjectAudio(project_path) => {
+                self.pick = Some(Pick::ProjectAudio(project_path));
             }
             Action::ChooseProjectFolders => self.pick = Some(Pick::ProjectFolders),
             Action::ChooseFlpSearchFolder => self.pick = Some(Pick::FlpSearchFolder),
@@ -1761,10 +1791,16 @@ impl RumbleApp {
         self.poll_export();
         self.poll_kit(ctx);
         self.poll_backup(ctx);
-        self.pages.flp_scanner.poll(self.settings.flp_scanner.min_projects);
+        if self.pages.flp_scanner.poll(self.settings.flp_scanner.min_projects)
+            && let Some(data_dir) = self.paths.flp_manager_file.parent()
+        {
+            let bank = core::flp_synth::fallback_sample_bank();
+            bank.save(&data_dir.join("fallback-samples.toml"));
+        }
         self.pages.flp_preview.poll(&mut self.audio);
         self.pages.flp_organizer.poll();
         self.pages.flp_manager.poll();
+        self.pages.flp_manager.poll_playback(&mut self.audio);
         if let Some(check) = &self.missing_check {
             match check.try_recv() {
                 Ok(missing) => {
@@ -1851,14 +1887,38 @@ impl RumbleApp {
                 (Pick::FlpOrganizerExclude(_), Some(folder)) => {
                     self.pages.flp_organizer.exclude_dir(folder.clone());
                 }
+                (Pick::GlobalProjectFolders, _) => {
+                    for dir in paths {
+                        if dir.is_dir()
+                            && !self.settings.global_project_folders.iter().any(|d| d == &dir)
+                        {
+                            self.settings.global_project_folders.push(dir);
+                        }
+                    }
+                    self.pages.flp_manager.rescan_with_settings(&self.settings, ctx);
+                }
+                (Pick::GlobalSampleFolders, _) => {
+                    for dir in paths {
+                        if dir.is_dir()
+                            && !self.settings.global_sample_folders.iter().any(|d| d == &dir)
+                        {
+                            self.settings.global_sample_folders.push(dir);
+                        }
+                    }
+                    core::flp_synth::invalidate_resolver_cache();
+                }
+                (Pick::ProjectAudio(project_path), Some(audio_path)) => {
+                    self.pages.flp_manager.link_audio(&project_path, audio_path.clone());
+                }
                 (Pick::ProjectFolders, _) => {
-                    self.pages.flp_manager.add_folders(paths, &mut self.settings.flp_manager, ctx);
+                    self.pages.flp_manager.add_folders(paths, &mut self.settings, ctx);
                 }
                 (Pick::FlpSearchFolder, Some(folder)) => {
                     if folder.is_dir()
                         && !self.settings.flp_scanner.search_dirs.iter().any(|d| d == folder)
                     {
                         self.settings.flp_scanner.search_dirs.push(folder.clone());
+                        core::flp_synth::invalidate_resolver_cache();
                     }
                 }
                 (Pick::BackupFolder(_), Some(folder)) => {
@@ -1916,7 +1976,7 @@ impl RumbleApp {
             && !dropped.is_empty()
             && dropped.iter().all(|p| p.is_dir())
         {
-            self.pages.flp_manager.add_folders(dropped, &mut self.settings.flp_manager, ctx);
+            self.pages.flp_manager.add_folders(dropped, &mut self.settings, ctx);
         } else if self.library.is_some() && !spots.is_empty() && only_images(&dropped) {
             if let Some((_, folder)) = spot {
                 self.add_images(dropped, ImageUse::Folder(folder), ctx);
@@ -2052,11 +2112,8 @@ impl RumbleApp {
                             running.label, running.progress.done, total, running.progress.current
                         )
                     };
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .desired_width((ui.available_width() - 90.0).max(120.0))
-                            .text(text),
-                    );
+                    let width = (ui.available_width() - 90.0).max(120.0);
+                    theme::progress_bar(ui, palette, frac, &text, width);
                     if ui
                         .add_enabled(!running.job.is_cancelling(), egui::Button::new("Cancel"))
                         .clicked()
@@ -2103,18 +2160,8 @@ impl RumbleApp {
 
         let mut actions = Vec::new();
         let live_sync = self.live_sync_state();
-        let (images, library) = (&mut self.pages.images, &mut self.library);
-        let cover = |ui: &mut Ui, spare: Option<f32>| {
-            let Some(library) = library else { return };
-            match spare {
-                Some(spare) => {
-                    cover::block(images, ui, palette, library, spare, live_sync, &mut actions);
-                }
-                None => cover::small(images, ui, palette, library),
-            }
-        };
         if let Some(module) =
-            sidebar::show(ui, palette, &mut self.settings, self.current, &self.audio, cover)
+            sidebar::show(ui, palette, &mut self.settings, self.current, &self.audio)
         {
             self.navigate(module);
         }

@@ -1,9 +1,10 @@
 //! Floating macOS 26 Tahoe Liquid Glass navigation sidebar (1:1 OpenSound & OpenExplorer).
 //!
-//! Organizes EssentialKit into two clear top-level studio workspaces — **`FL PROJECTS`**
-//! (Scanner, Organizer, Manager) and **`KIT MAKER`** (Prep · Build · Ship) — framed by
-//! `Dashboard` at top and `Settings` at bottom, with OS-DPI-locked traffic lights,
-//! GPU desktop wallpaper refraction, and native Win32 `HTCAPTION` window-drag hit zones.
+//! Organizes EssentialKit into two clear top-level studio workspaces — **`PROJECTS`**
+//! (Organizer, Manager) and **`KIT MAKER`** (Scanner · Prep · Build · Ship) — framed by
+//! `Dashboard` at top and `[Collapse / Settings]` anchored in the bottom footer, with
+//! OS-DPI-locked traffic lights, GPU desktop wallpaper refraction, and native Win32
+//! `HTCAPTION` window-drag hit zones.
 
 use eframe::egui::{
     self, Align2, CursorIcon, FontId, Frame, Id, Margin, Panel, Rect, Response, Role, Sense, Shape,
@@ -23,16 +24,15 @@ use crate::{
     core::module::Module,
 };
 
-const COLLAPSED_WIDTH: f32 = 66.0;
 const ROW_HEIGHT: f32 = 28.0;
 const HEADER_HEIGHT: f32 = 20.0;
 const SUB_DIVIDER_HEIGHT: f32 = 6.0;
 const SEPARATOR_HEIGHT: f32 = 12.0;
 
-const FL_MODULES: [Module; 3] =
-    [Module::FlpScanner, Module::FlpOrganizer, Module::FlpManager];
+const PROJECT_MODULES: [Module; 2] = [Module::FlpOrganizer, Module::FlpManager];
 
-const KIT_PREP: [Module; 3] = [Module::Library, Module::AudioPreview, Module::BulkRenamer];
+const KIT_PREP: [Module; 4] =
+    [Module::FlpScanner, Module::Library, Module::AudioPreview, Module::BulkRenamer];
 const KIT_BUILD: [Module; 3] = [Module::FolderBuilder, Module::ImageManager, Module::Kit];
 const KIT_SHIP: [Module; 3] = [Module::NfoEditor, Module::Templates, Module::ExportStudio];
 
@@ -43,7 +43,6 @@ pub fn show(
     settings: &mut Settings,
     current: Module,
     audio: &Audio,
-    cover: impl FnOnce(&mut Ui, Option<f32>),
 ) -> Option<Module> {
     let collapsed = settings.sidebar_collapsed;
     let id = Id::unique("sidebar_width");
@@ -51,16 +50,22 @@ pub fn show(
     let moving = open > 0.0 && open < 1.0;
     let names = ((open - 0.35) / 0.65).clamp(0.0, 1.0);
 
-    let margin = Margin { left: 8, right: 8, top: 8, bottom: 14 };
+    let margin = Margin { left: 8, right: 8, top: 8, bottom: 12 };
     let frame = Frame::new()
         .outer_margin(Margin { right: 0, ..Margin::same(glass::GAP) })
         .inner_margin(margin);
 
+    // Compute a zoom-safe collapsed width so the OS-DPI-locked macOS traffic lights
+    // never clip or get eaten at any UI scale (80%..150%).
+    let inv_z = 1.0 / ui.ctx().zoom_factor().max(0.5);
+    let pad_x = f32::from(margin.left + margin.right) + f32::from(glass::GAP);
+    let collapsed_width = 80.0_f32.max((52.0 * inv_z + pad_x + 4.0).ceil());
+
     let panel = if moving {
-        let width = egui::lerp(COLLAPSED_WIDTH..=settings.sidebar_width, open);
+        let width = egui::lerp(collapsed_width..=settings.sidebar_width, open);
         Panel::left("sidebar_moving").resizable(false).exact_size(width)
     } else if collapsed {
-        Panel::left("sidebar_collapsed").resizable(false).exact_size(COLLAPSED_WIDTH)
+        Panel::left("sidebar_collapsed").resizable(false).exact_size(collapsed_width)
     } else {
         Panel::left("sidebar")
             .resizable(true)
@@ -78,14 +83,26 @@ pub fn show(
         sidebar_rect = glass::behind_sidebar(ui, palette, margin);
         ui.spacing_mut().item_spacing.y = 2.0;
 
-        // Top row: OS-DPI-locked macOS Tahoe traffic lights (empty right area stays draggable!).
-        let tl = theme::draw_macos_traffic_lights(
-            ui,
-            Id::unique("tahoe_traffic_lights"),
-            palette.dark,
-            window_focused,
-            20.0,
-        );
+        // Top row: OS-DPI-locked macOS Tahoe traffic lights (centered when collapsed so
+        // no dot is ever clipped; empty right area stays draggable when expanded).
+        let cluster_w = 48.0 * inv_z;
+        let center_offset = ((ui.available_width() - cluster_w) * 0.5).max(0.0);
+        let tl_shift = egui::lerp(center_offset..=0.0, names);
+        let tl = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                if tl_shift > 0.5 {
+                    ui.add_space(tl_shift);
+                }
+                theme::draw_macos_traffic_lights(
+                    ui,
+                    Id::unique("tahoe_traffic_lights"),
+                    palette.dark,
+                    window_focused,
+                    20.0,
+                )
+            })
+            .inner;
         exclude_logical.push(tl.rect.expand(2.0));
         if tl.close_clicked {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -96,53 +113,24 @@ pub fn show(
         ui.add_space(6.0);
 
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            // Footer bottom: Settings sits directly under the Collapse button.
+            let settings_resp = nav_row(ui, palette, Module::Settings, current == Module::Settings, names);
+            exclude_logical.push(settings_resp.rect);
+            if settings_resp.clicked() {
+                clicked = Some(Module::Settings);
+            }
+
             let (toggled, btn_rect) = collapse_button(ui, palette, collapsed, names);
             toggle = toggled;
             exclude_logical.push(btn_rect);
 
-            if !moving {
-                ui.add_space(6.0);
-                // Dynamic height budget matching currently visible rows & group headers so
-                // the cover block expands gracefully when a workspace group is collapsed.
-                let fl_rows = if settings.sidebar_fl_open { FL_MODULES.len() } else { 0 };
-                let kit_rows = if settings.sidebar_kit_open {
-                    KIT_PREP.len() + KIT_BUILD.len() + KIT_SHIP.len()
-                } else {
-                    0
-                };
-                let visible_rows = 2 + fl_rows + kit_rows; // Dashboard + Settings + open groups
-                let sub_dividers = if settings.sidebar_kit_open { 2.0 } else { 0.0 };
-                let modules_h = visible_rows as f32 * (ROW_HEIGHT + 2.0)
-                    + 2.0 * (HEADER_HEIGHT + 2.0)
-                    + sub_dividers * (SUB_DIVIDER_HEIGHT + 2.0)
-                    + (SEPARATOR_HEIGHT + 2.0)
-                    + 12.0;
-                let spare = (ui.available_height() - modules_h).max(0.0);
-                let width = ui.available_width();
-                let id = ui.scope_id().with(("cover", collapsed));
-                let height: f32 = ui.data(|data| data.get_temp(id)).unwrap_or(0.0);
-                let cover_resp = ui.allocate_ui(vec2(width, height), |ui| {
-                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                        cover(ui, (!collapsed).then_some(spare));
-                        ui.min_rect().height()
-                    })
-                    .inner
-                });
-                if cover_resp.inner > 1.0 {
-                    exclude_logical.push(cover_resp.response.rect);
-                }
-                let used = cover_resp.inner;
-                if (used - height).abs() > 0.5 {
-                    ui.data_mut(|data| data.insert_temp(id, used));
-                    ui.ctx().request_discard("the height of the cover is known");
-                }
-                ui.add_space(6.0);
-            }
+            let rail_mode = collapsed || names <= 0.15;
+            hairline(ui, palette, SEPARATOR_HEIGHT, rail_mode);
+
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     let place = ui.painter().add(Shape::Noop);
                     let top = ui.cursor().top();
-                    let rail_mode = collapsed || names <= 0.15;
 
                     let mut draw_item = |ui: &mut Ui, module: Module, excl: &mut Vec<Rect>| {
                         let response = nav_row(ui, palette, module, module == current, names);
@@ -159,10 +147,10 @@ pub fn show(
                     // Top session entry (unheaded)
                     draw_item(ui, Module::Dashboard, &mut exclude_logical);
 
-                    // Category 1: FL PROJECTS
+                    // Category 1: PROJECTS (Organizer, Manager)
                     if rail_mode {
                         hairline(ui, palette, SEPARATOR_HEIGHT, true);
-                        for module in FL_MODULES {
+                        for module in PROJECT_MODULES {
                             draw_item(ui, module, &mut exclude_logical);
                         }
                     } else {
@@ -170,8 +158,8 @@ pub fn show(
                         let (toggled_fl, hdr_rect) = collapsible_header(
                             ui,
                             palette,
-                            "FL PROJECTS",
-                            "Toggle FL Projects",
+                            "PROJECTS",
+                            "Toggle Projects",
                             settings.sidebar_fl_open,
                             has_active,
                             names,
@@ -181,13 +169,13 @@ pub fn show(
                             settings.sidebar_fl_open = !settings.sidebar_fl_open;
                         }
                         if settings.sidebar_fl_open {
-                            for module in FL_MODULES {
+                            for module in PROJECT_MODULES {
                                 draw_item(ui, module, &mut exclude_logical);
                             }
                         }
                     }
 
-                    // Category 2: KIT MAKER (Prep · Build · Ship)
+                    // Category 2: KIT MAKER (Scanner + Prep · Build · Ship)
                     if rail_mode {
                         hairline(ui, palette, SEPARATOR_HEIGHT, true);
                         for module in KIT_PREP.into_iter().chain(KIT_BUILD).chain(KIT_SHIP) {
@@ -222,10 +210,6 @@ pub fn show(
                             }
                         }
                     }
-
-                    // Bottom utility anchor: Settings
-                    hairline(ui, palette, SEPARATOR_HEIGHT, rail_mode);
-                    draw_item(ui, Module::Settings, &mut exclude_logical);
                 });
             });
         });
@@ -298,7 +282,8 @@ fn selection(ui: &Ui, palette: Palette, row: Rect, list_top: f32) -> Shape {
 
 fn brand(ui: &mut Ui, palette: Palette, names: f32, audio: &Audio) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-    let mark = Rect::from_center_size(pos2(rect.left() + 19.0, rect.center().y), vec2(17.0, 17.0));
+    let icon_x = egui::lerp(rect.center().x..=(rect.left() + 19.0), names);
+    let mark = Rect::from_center_size(pos2(icon_x, rect.center().y), vec2(17.0, 17.0));
     icons::paint_logo(ui.painter(), mark, palette.accent, audio.meter());
     if names > 0.0 {
         ui.painter().text(
@@ -371,7 +356,10 @@ fn nav_row(ui: &mut Ui, palette: Palette, module: Module, selected: bool, names:
         ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
     let painter = ui.painter();
 
-    if !selected || response.has_focus() {
+    if selected && module == Module::Settings {
+        let (active_fill, _, _) = palette.sidebar_pill_colors();
+        theme::paint_squircle_filled(painter, rect, 8.0, active_fill);
+    } else if !selected || response.has_focus() {
         let (_, _, hover_fill) = palette.sidebar_pill_colors();
         let light = response.ctx.animate_bool(response.id.with("hover"), response.hovered());
         if light > 0.0 && !selected {
@@ -391,7 +379,8 @@ fn nav_row(ui: &mut Ui, palette: Palette, module: Module, selected: bool, names:
     } else {
         (palette.muted, palette.muted)
     };
-    let icon = Rect::from_center_size(pos2(rect.left() + 19.0, rect.center().y), vec2(15.5, 15.5));
+    let icon_x = egui::lerp(rect.center().x..=(rect.left() + 19.0), names);
+    let icon = Rect::from_center_size(pos2(icon_x, rect.center().y), vec2(15.5, 15.5));
     icons::paint(painter, icon, module, icon_color);
 
     if names > 0.0 {
@@ -417,7 +406,8 @@ fn collapse_button(ui: &mut Ui, palette: Palette, collapsed: bool, names: f32) -
     let label = if collapsed { "Expand sidebar" } else { "Collapse sidebar" };
     glass::row(ui.painter(), palette, rect, &response, false);
     let color = if response.hovered() { palette.text } else { palette.muted };
-    let icon = Rect::from_center_size(pos2(rect.left() + 19.0, rect.center().y), vec2(15.5, 15.5));
+    let icon_x = egui::lerp(rect.center().x..=(rect.left() + 19.0), names);
+    let icon = Rect::from_center_size(pos2(icon_x, rect.center().y), vec2(15.5, 15.5));
     paint_sf(ui.painter(), SfSymbol::SidebarLeft, icon, color);
     if names > 0.0 {
         ui.painter().text(

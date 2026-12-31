@@ -20,7 +20,7 @@ use eframe::egui::{
 
 use super::{
     Action, PageContext, flp_manager, glass, player,
-    sf_svg::{SfSymbol, paint_sf, paint_sf_rotated},
+    sf_svg::{SfSymbol, paint_sf_rotated},
     theme,
     widgets::{choice, empty_state, primary_button},
 };
@@ -30,7 +30,9 @@ use crate::{
         audio_engine::Status,
         flp_analyzer::SimpleDate,
         flp_parser::{PlaylistClipKind, find_flp_files},
-        flp_synth::{ChannelSourceKind, FlpLoadJob, PreparedFlp, PreviewMode, StemMacro},
+        flp_synth::{
+            ChannelSourceKind, FlpLoadJob, PreparedFlp, PreviewMode, StemMacro, SynthTimbre,
+        },
     },
     utils::filesystem::{self, safe_component},
 };
@@ -125,12 +127,17 @@ pub struct State {
     load_error: Option<String>,
     pending_autoplay: bool,
     source_tab: AudioSourceTab,
+    external_audio: Option<PathBuf>,
+    prefer_audio_bounce: bool,
     muted: bool,
     /// The window shows the notes on the project instead of its channels.
     show_notes: bool,
     /// A text field had the focus in the last frame.
     /// A text field other than the search had the focus.
     was_typing: bool,
+    /// Brief guard so releasing an external OLE drag never closes the modal preview.
+    just_dragged_frames: u8,
+    header_drag_arm: Option<(PathBuf, Pos2)>,
     /// The project to go on to: 1 for the next, -1 for the previous one.
     step: isize,
     /// Opened since the Manager last asked.
@@ -164,9 +171,13 @@ impl Default for State {
             load_error: None,
             pending_autoplay: false,
             source_tab: AudioSourceTab::MidiSynth,
+            external_audio: None,
+            prefer_audio_bounce: false,
             muted: false,
             show_notes: false,
             was_typing: false,
+            just_dragged_frames: 0,
+            header_drag_arm: None,
             step: 0,
             opened: None,
         }
@@ -181,6 +192,22 @@ impl State {
         ctx: &Context,
         autoplay: bool,
     ) {
+        self.open_file_with_audio(path, None, false, settings, ctx, autoplay);
+    }
+
+    /// Opens an FL Studio project in the preview window, optionally linking an external
+    /// finished audio export (WAV/MP3/FLAC) and preferring audio playback by default.
+    pub fn open_file_with_audio(
+        &mut self,
+        path: PathBuf,
+        audio: Option<PathBuf>,
+        prefer_audio: bool,
+        settings: &Settings,
+        ctx: &Context,
+        autoplay: bool,
+    ) {
+        self.external_audio = audio.filter(|p| p.is_file());
+        self.prefer_audio_bounce = prefer_audio;
         if !self.pinned_files.iter().any(|p| p == &path) {
             self.pinned_files.insert(0, path.clone());
         }
@@ -199,6 +226,13 @@ impl State {
         self.select_and_load(path, settings, ctx, autoplay);
     }
 
+    fn effective_audio(&self) -> Option<&Path> {
+        self.external_audio
+            .as_deref()
+            .filter(|p| p.is_file())
+            .or_else(|| self.loaded.as_ref().and_then(|p| p.sibling_bounce.as_deref()))
+    }
+
     /// The project that was opened since the last call, for the Manager to select.
     pub fn take_opened(&mut self) -> Option<PathBuf> {
         self.opened.take()
@@ -213,6 +247,12 @@ impl State {
 
     pub fn is_preview_open(&self) -> bool {
         self.preview_open
+    }
+
+    pub fn mark_drag_finished(&mut self) {
+        self.just_dragged_frames = 4;
+        self.header_drag_arm = None;
+        self.drag_arm = None;
     }
 
     pub fn current_dir(&self) -> Option<&Path> {
@@ -440,7 +480,12 @@ impl State {
             let ctx = ctx.clone();
             move || ctx.request_repaint()
         };
-        match FlpLoadJob::start(path, cfg.search_dirs.clone(), cfg.auto_discover_fl, wake) {
+        match FlpLoadJob::start(
+            path,
+            settings.effective_scanner_search_dirs(),
+            cfg.auto_discover_fl,
+            wake,
+        ) {
             Ok(job) => self.load_job = Some(job),
             Err(err) => self.load_error = Some(format!("Could not read project: {err}")),
         }
@@ -462,10 +507,27 @@ impl State {
             match outcome {
                 Ok(prepared) => {
                     let mode = prepared.default_mode;
-                    if self.pending_autoplay {
-                        audio.player.stop();
+                    let bounce = self
+                        .external_audio
+                        .as_deref()
+                        .filter(|p| p.is_file())
+                        .or(prepared.sibling_bounce.as_deref())
+                        .map(Path::to_path_buf);
+                    if self.prefer_audio_bounce
+                        && let Some(ref b) = bounce
+                    {
+                        self.source_tab = AudioSourceTab::AudioBounce;
+                        audio.flp_player.load(Arc::clone(&prepared), mode, 0, false);
+                        if self.pending_autoplay {
+                            audio.player.play(BOUNCE_PREVIEW_ID, b, 0.0);
+                        }
+                    } else {
+                        self.source_tab = AudioSourceTab::MidiSynth;
+                        if self.pending_autoplay {
+                            audio.player.stop();
+                        }
+                        audio.flp_player.load(Arc::clone(&prepared), mode, 0, self.pending_autoplay);
                     }
-                    audio.flp_player.load(Arc::clone(&prepared), mode, 0, self.pending_autoplay);
                     self.loaded = Some(prepared);
                     self.load_error = None;
                 }
@@ -483,11 +545,9 @@ impl State {
     }
 }
 
-/// Where the browser can start: the folders of the Manager, then those of the Scanner.
+/// Where the browser can start: global project folders, Manager folders, then Scanner folders.
 fn roots(settings: &Settings) -> Vec<PathBuf> {
-    let mut seen = HashSet::new();
-    let folders = settings.flp_manager.folders.iter().chain(&settings.flp_scanner.flp_dirs);
-    folders.filter(|folder| seen.insert(flp_manager::key(folder))).cloned().collect()
+    settings.effective_all_project_roots()
 }
 
 fn is_backup_dir_name(name: &str) -> bool {
@@ -640,7 +700,7 @@ fn toggle_active_playback(state: &State, audio: &mut player::Audio) {
             audio.flp_player.toggle_play();
         }
         AudioSourceTab::AudioBounce => {
-            if let Some(bounce) = state.loaded.as_ref().and_then(|p| p.sibling_bounce.as_ref()) {
+            if let Some(bounce) = state.effective_audio() {
                 audio.flp_player.pause();
                 let playing = audio.player.sample() == Some(BOUNCE_PREVIEW_ID)
                     && audio.player.status() == Status::Playing;
@@ -1485,6 +1545,10 @@ pub fn window(
         });
 
     state.was_typing = ctx.text_edit_focused();
+    if state.just_dragged_frames > 0 {
+        state.just_dragged_frames -= 1;
+        return;
+    }
     if close_requested || modal_resp.should_close() {
         state.close_preview(cx.audio);
     }
@@ -1560,7 +1624,7 @@ fn preview_window_contents(
 
     // ── 2. Seekable Arrangement / Piano-Roll Timeline (or Audio Bounce Waveform) ──
     if state.source_tab == AudioSourceTab::AudioBounce
-        && let Some(bounce) = &prepared.sibling_bounce
+        && let Some(bounce) = state.effective_audio()
     {
         player::waveform_path(ui, palette, cx.audio, bounce, BOUNCE_PREVIEW_ID, 152.0);
     } else {
@@ -1617,7 +1681,7 @@ fn preview_single_line_header(
     let bpm = prepared.project.bpm();
     let has_midi = prepared.project.patterns.iter().any(|p| !p.notes.is_empty());
     let has_drop = prepared.drop_tick > 0 && cur_mode == PreviewMode::Song;
-    let has_bounce = prepared.sibling_bounce.is_some();
+    let has_bounce = state.effective_audio().is_some();
 
     ui.horizontal(|ui| {
         ui.set_height(30.0);
@@ -1635,33 +1699,74 @@ fn preview_single_line_header(
             right_est += 116.0;
         }
         if has_bounce {
-            right_est += 156.0;
+            right_est += 122.0;
         }
         let meta_est = if prepared.inferred_key.is_some() { 118.0 } else { 66.0 };
         let max_title_w = (ui.available_width() - right_est - meta_est).clamp(72.0, 240.0);
 
-        // Draggable project title (drag directly into FL Studio / Explorer!)
+        if !ui.input(|i| i.pointer.primary_down()) {
+            state.header_drag_arm = None;
+        }
+        // Draggable Tahoe Liquid Glass project pill (drag directly to Discord, FL Studio, Explorer!)
         let title_str = prepared.project.name();
-        let title_font = theme::strong(16.5);
+        let title_font = theme::strong(15.0);
         let natural_w = ui
             .painter()
             .layout_no_wrap(title_str.clone(), title_font.clone(), palette.text)
             .size()
-            .x;
-        let title_w = natural_w.min(max_title_w);
-        let title_resp = ui
-            .add_sized(
-                vec2(title_w, 28.0),
-                Label::new(RichText::new(&title_str).font(title_font).color(palette.text))
-                    .truncate()
-                    .sense(Sense::drag()),
-            )
-            .on_hover_text("Drag to FL Studio, Explorer, or Discord");
+            .x
+            + 30.0;
+        let pill_w = natural_w.min(max_title_w).max(80.0);
+        let (pill_r, title_resp) = ui.allocate_exact_size(vec2(pill_w, 28.0), Sense::drag());
+        let bg = if title_resp.hovered() || title_resp.dragged() {
+            palette.hover
+        } else if palette.dark {
+            Color32::from_white_alpha(14)
+        } else {
+            Color32::from_black_alpha(10)
+        };
+        let rim = if palette.dark {
+            Color32::from_white_alpha(26)
+        } else {
+            Color32::from_black_alpha(18)
+        };
+        theme::paint_squircle_filled(ui.painter(), pill_r, 8.0, bg);
+        ui.painter().rect_stroke(
+            pill_r.shrink(0.5),
+            CornerRadius::same(8),
+            Stroke::new(0.75, rim),
+            StrokeKind::Middle,
+        );
+        let doc_r = Rect::from_center_size(pos2(pill_r.left() + 14.0, pill_r.center().y), Vec2::splat(13.0));
+        theme::draw_sf(ui.painter(), SfSymbol::Document, doc_r, 12.5, palette.muted);
+        let text_clip = Rect::from_min_max(
+            pos2(pill_r.left() + 26.0, pill_r.top()),
+            pos2(pill_r.right() - 8.0, pill_r.bottom()),
+        );
+        ui.painter().with_clip_rect(text_clip.intersect(ui.clip_rect())).text(
+            pos2(text_clip.left(), pill_r.center().y),
+            Align2::LEFT_CENTER,
+            &title_str,
+            title_font,
+            palette.text,
+        );
+        let title_resp = title_resp.on_hover_text("Drag to FL Studio, Explorer, or Discord");
         if title_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::Grab);
         }
-        if title_resp.drag_started() {
-            cx.actions.push(Action::DragFlpFile(prepared.project.path.clone()));
+        if title_resp.drag_started()
+            && let Some(origin) = title_resp.interact_pointer_pos()
+        {
+            state.header_drag_arm = Some((prepared.project.path.clone(), origin));
+        }
+        if title_resp.dragged()
+            && let Some((ref armed_path, origin)) = state.header_drag_arm
+            && let Some(now_pos) = title_resp.interact_pointer_pos()
+            && now_pos.distance(origin) >= DRAG_THRESHOLD_PX
+        {
+            let drag_path = armed_path.clone();
+            state.header_drag_arm = None;
+            cx.actions.push(Action::DragFlpFile(drag_path));
         }
 
         // Quiet inline BPM & inferred Key (zero bulky boxes or irrelevant version/sample badges)
@@ -1770,9 +1875,9 @@ fn preview_single_line_header(
                 if let Some(clicked) = theme::draw_segmented_glass_tabs(
                     ui,
                     Id::unique("flp_source_tabs"),
-                    &["MIDI", "Audio Bounce"],
+                    &["MIDI", "Audio"],
                     active,
-                    152.0,
+                    118.0,
                     28.0,
                     palette,
                 ) {
@@ -1782,7 +1887,7 @@ fn preview_single_line_header(
                     } else {
                         state.source_tab = AudioSourceTab::AudioBounce;
                         cx.audio.flp_player.pause();
-                        if let Some(bounce) = &prepared.sibling_bounce {
+                        if let Some(bounce) = state.effective_audio() {
                             cx.audio.player.play(BOUNCE_PREVIEW_ID, bounce, 0.0);
                         }
                     }
@@ -2041,7 +2146,7 @@ fn opensound_playbar(
 ) {
     let palette = cx.palette;
     let is_bounce =
-        state.source_tab == AudioSourceTab::AudioBounce && prepared.sibling_bounce.is_some();
+        state.source_tab == AudioSourceTab::AudioBounce && state.effective_audio().is_some();
     let playing = if is_bounce {
         cx.audio.player.sample() == Some(BOUNCE_PREVIEW_ID)
             && cx.audio.player.status() == Status::Playing
@@ -2279,108 +2384,221 @@ fn channel_mixer(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<'_>) 
         return;
     }
 
+    let alt_fill =
+        if palette.dark { Color32::from_white_alpha(6) } else { Color32::from_black_alpha(4) };
     ScrollArea::vertical().id_salt("flp_preview_channels").auto_shrink(false).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        for &idx in &visible_channels {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        for (row_i, &idx) in visible_channels.iter().enumerate() {
             let ch = &prepared.channels[idx];
             let muted = cx.audio.flp_player.is_channel_muted(ch.iid);
             let soloed = cx.audio.flp_player.is_channel_soloed(ch.iid);
             let triggered = cx.audio.flp_player.channel_triggered_recently(ch.iid);
 
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                // Live trigger LED
-                let (led_rect, _) = ui.allocate_exact_size(vec2(10.0, 24.0), Sense::hover());
-                let led_col = if triggered && !muted { palette.accent } else { palette.line };
-                ui.painter().circle_filled(led_rect.center(), 3.6, led_col);
+            let row_w = (ui.available_width() - 4.0).max(160.0);
+            let (row_r, row_resp) = ui.allocate_exact_size(vec2(row_w, 30.0), Sense::hover());
+            if row_resp.hovered() {
+                theme::paint_squircle_filled(ui.painter(), row_r, 8.0, palette.hover);
+            } else if row_i % 2 == 1 {
+                theme::paint_squircle_filled(ui.painter(), row_r, 8.0, alt_fill);
+            }
 
-                if draw_ms_pill(ui, "M", muted, palette.error, palette)
-                    .on_hover_text("Mute")
-                    .clicked()
-                {
-                    cx.audio.flp_player.toggle_mute(ch.iid);
-                }
-                if draw_ms_pill(ui, "S", soloed, palette.accent, palette)
-                    .on_hover_text("Solo")
-                    .clicked()
-                {
-                    cx.audio.flp_player.toggle_solo(ch.iid);
-                }
-
-                if let Some([r, g, b]) = ch.color {
-                    let (sw, _) = ui.allocate_exact_size(vec2(4.0, 15.0), Sense::hover());
-                    ui.painter().rect_filled(sw, CornerRadius::same(2), Color32::from_rgb(r, g, b));
-                }
-
-                let name_w = (ui.available_width() - 140.0).clamp(100.0, 360.0);
-                ui.add_sized(
-                    vec2(name_w, 24.0),
-                    Label::new(RichText::new(&ch.display_name).color(if muted {
-                        palette.muted
-                    } else {
-                        palette.text
-                    }))
-                    .truncate(),
-                );
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let inner = UiBuilder::new().id_salt(ch.iid).max_rect(row_r.shrink2(vec2(8.0, 2.0)));
+            ui.scope_builder(inner, |ui| {
+                ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    match &ch.source {
-                        ChannelSourceKind::Sample(path) | ChannelSourceKind::AudioClip(path) => {
-                            let sample_id = CHANNEL_AUDITION_BASE_ID - i64::from(ch.iid);
-                            let (btn_r, resp) =
-                                ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-                            if resp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                ui.painter().circle_filled(btn_r.center(), 10.5, palette.hover);
-                            }
-                            paint_sf(
-                                ui.painter(),
-                                SfSymbol::PlayFill,
-                                btn_r.shrink(5.0),
-                                palette.accent,
-                            );
-                            if resp.on_hover_text("Audition sample").clicked() {
-                                cx.audio.flp_player.pause();
-                                cx.audio.player.play(sample_id, path, 0.0);
-                            }
-                            ui.label(
-                                RichText::new(ch.source.badge())
-                                    .font(FontId::proportional(11.5))
-                                    .color(palette.live),
-                            );
-                        }
-                        ChannelSourceKind::Synth(_) => {
-                            let timbre = cx.audio.flp_player.timbre_for(ch.iid);
-                            if theme::draw_glass_capsule_button(
-                                ui,
-                                Some(SfSymbol::MusicNote),
-                                &format!("Synth: {}", timbre.label()),
-                                24.0,
-                                false,
-                                false,
-                                palette,
-                            )
-                            .on_hover_text("Switch synth timbre")
-                            .clicked()
-                            {
-                                cx.audio.flp_player.cycle_timbre(ch.iid);
-                            }
-                        }
-                        ChannelSourceKind::MissingSample => {
-                            ui.label(
-                                RichText::new("Missing")
-                                    .font(FontId::proportional(11.5))
-                                    .color(palette.warning),
-                            )
-                            .on_hover_text(&ch.raw_sample_path);
-                        }
-                        ChannelSourceKind::Automation => {}
+                    // Live trigger LED
+                    let (led_rect, _) = ui.allocate_exact_size(vec2(10.0, 24.0), Sense::hover());
+                    let led_col = if triggered && !muted { palette.accent } else { palette.line };
+                    ui.painter().circle_filled(led_rect.center(), 3.6, led_col);
+
+                    if draw_ms_pill(ui, "M", muted, palette.error, palette)
+                        .on_hover_text("Mute")
+                        .clicked()
+                    {
+                        cx.audio.flp_player.toggle_mute(ch.iid);
                     }
+                    if draw_ms_pill(ui, "S", soloed, palette.accent, palette)
+                        .on_hover_text("Solo")
+                        .clicked()
+                    {
+                        cx.audio.flp_player.toggle_solo(ch.iid);
+                    }
+
+                    if let Some([r, g, b]) = ch.color {
+                        let (sw, _) = ui.allocate_exact_size(vec2(4.0, 15.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(sw, CornerRadius::same(2), Color32::from_rgb(r, g, b));
+                    }
+
+                    // Right-aligned Tahoe Liquid Glass source/status badge FIRST so text aligns flush right
+                    let detail = match (&ch.library_name, &ch.preset_name) {
+                        (Some(lib), Some(pre)) if !lib.eq_ignore_ascii_case(pre) => {
+                            Some(format!("{lib} · {pre}"))
+                        }
+                        (Some(lib), _) => Some(lib.clone()),
+                        (None, Some(pre)) => Some(pre.clone()),
+                        (None, None) => None,
+                    };
+                    let mut tip_parts: Vec<String> = [
+                        (!ch.plugin_name.is_empty()).then(|| format!("Plugin: {}", ch.plugin_name)),
+                        ch.library_name.as_ref().map(|l| format!("Library: {l}")),
+                        ch.preset_name.as_ref().map(|p| format!("Preset: {p}")),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    if ch.root_pitch_offset.abs() > 0.1 {
+                        tip_parts.push(format!(
+                            "808 root pitch auto-tuned ({:+.0} st → C)",
+                            ch.root_pitch_offset
+                        ));
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        const CHANNEL_BADGE_W: f32 = 128.0;
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        match &ch.source {
+                            ChannelSourceKind::Sample(path)
+                            | ChannelSourceKind::AudioClip(path) => {
+                                let sample_id = CHANNEL_AUDITION_BASE_ID - i64::from(ch.iid);
+                                if theme::draw_glass_capsule_button_sized(
+                                    ui,
+                                    Some(SfSymbol::PlayFill),
+                                    ch.source.badge(),
+                                    Some(CHANNEL_BADGE_W),
+                                    24.0,
+                                    false,
+                                    false,
+                                    palette,
+                                )
+                                .on_hover_text("Audition sample")
+                                .clicked()
+                                {
+                                    cx.audio.flp_player.pause();
+                                    cx.audio.player.play(sample_id, path, 0.0);
+                                }
+                            }
+                            ChannelSourceKind::Synth(_) => {
+                                let timbre = cx.audio.flp_player.timbre_for(ch.iid);
+                                let synth_resp = theme::draw_glass_capsule_button_sized(
+                                    ui,
+                                    Some(SfSymbol::MusicNote),
+                                    &format!("Synth: {}", timbre.label()),
+                                    Some(CHANNEL_BADGE_W),
+                                    24.0,
+                                    false,
+                                    false,
+                                    palette,
+                                )
+                                .on_hover_text("Left-click: next synth · Right-click: previous synth");
+                                if synth_resp.clicked() {
+                                    cx.audio.flp_player.cycle_timbre(ch.iid);
+                                } else if synth_resp.secondary_clicked() {
+                                    cx.audio.flp_player.cycle_timbre_prev(ch.iid);
+                                }
+                            }
+                            ChannelSourceKind::MissingSample => {
+                                let mut miss_tip = ch.raw_sample_path.clone();
+                                if let Some(ref fb) = ch.fallback_sample
+                                    && let Some(fname) = fb.file_name().and_then(|s| s.to_str())
+                                {
+                                    miss_tip = format!("{miss_tip}\nPlayback fallback: {fname}");
+                                }
+                                let (mr, mresp) = ui.allocate_exact_size(
+                                    vec2(CHANNEL_BADGE_W, 24.0),
+                                    Sense::hover(),
+                                );
+                                let m_bg = Color32::from_rgba_unmultiplied(
+                                    palette.warning.r(),
+                                    palette.warning.g(),
+                                    palette.warning.b(),
+                                    if palette.dark { 34 } else { 26 },
+                                );
+                                let m_rim = palette.warning.gamma_multiply(0.5);
+                                theme::paint_squircle_filled(ui.painter(), mr, 12.0, m_bg);
+                                ui.painter().rect_stroke(
+                                    mr.shrink(0.5),
+                                    CornerRadius::same(12),
+                                    Stroke::new(0.75, m_rim),
+                                    StrokeKind::Middle,
+                                );
+                                ui.painter().text(
+                                    mr.center(),
+                                    Align2::CENTER_CENTER,
+                                    "Missing",
+                                    theme::strong(11.0),
+                                    palette.warning,
+                                );
+                                mresp.on_hover_text(miss_tip);
+                            }
+                            ChannelSourceKind::Automation => {}
+                        }
+
+                        // Strictly left-aligned channel name + library/preset detail
+                        let name_w = ui.available_width().max(60.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(name_w, 24.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                let name_col = if muted { palette.muted } else { palette.text };
+                                let mut label_resp = ui.add(ui_layout_text_with_detail(
+                                    &ch.display_name,
+                                    detail.as_deref(),
+                                    name_col,
+                                    palette.muted,
+                                ));
+                                if !tip_parts.is_empty() {
+                                    label_resp = label_resp.on_hover_text(tip_parts.join("\n"));
+                                }
+                                if matches!(ch.source, ChannelSourceKind::Synth(_)) {
+                                    let current = cx.audio.flp_player.timbre_for(ch.iid);
+                                    label_resp.context_menu(|ui| {
+                                        for t in SynthTimbre::ALL {
+                                            if ui.selectable_label(current == t, t.label()).clicked()
+                                            {
+                                                cx.audio.flp_player.set_timbre(ch.iid, t);
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                }
+                            },
+                        );
+                    });
                 });
             });
         }
     });
+}
+
+fn ui_layout_text_with_detail(
+    name: &str,
+    detail: Option<&str>,
+    name_col: Color32,
+    muted_col: Color32,
+) -> Label {
+    let mut job = eframe::egui::text::LayoutJob::default();
+    job.append(
+        name,
+        0.0,
+        eframe::egui::TextFormat {
+            font_id: FontId::proportional(13.0),
+            color: name_col,
+            ..Default::default()
+        },
+    );
+    if let Some(d) = detail {
+        job.append(
+            &format!("  ·  {d}"),
+            0.0,
+            eframe::egui::TextFormat {
+                font_id: FontId::proportional(11.5),
+                color: muted_col,
+                ..Default::default()
+            },
+        );
+    }
+    Label::new(job).truncate()
 }
 
 fn draw_ms_pill(
@@ -2400,11 +2618,24 @@ fn draw_ms_pill(
     } else if resp.hovered() {
         palette.raised
     } else if palette.dark {
-        Color32::from_white_alpha(14)
+        Color32::from_white_alpha(18)
     } else {
-        Color32::from_black_alpha(10)
+        Color32::from_black_alpha(12)
+    };
+    let rim = if active {
+        active_col.gamma_multiply(0.9)
+    } else if palette.dark {
+        Color32::from_white_alpha(26)
+    } else {
+        Color32::from_black_alpha(18)
     };
     theme::paint_squircle_filled(ui.painter(), rect, 6.0, bg);
+    ui.painter().rect_stroke(
+        rect.shrink(0.5),
+        CornerRadius::same(6),
+        Stroke::new(0.75, rim),
+        StrokeKind::Middle,
+    );
     let fg = if active { palette.on_accent } else { palette.muted };
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, theme::strong(11.0), fg);
     resp

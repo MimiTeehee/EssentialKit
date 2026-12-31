@@ -88,10 +88,10 @@ fn click(harness: &mut App, button: &str) {
     harness.run_steps(3);
 }
 
-/// Clicks on the name in a row. The phase in the middle has a menu of its own.
+/// Clicks on the name in a row. Left has the Play button; right has the phase menu.
 fn open(harness: &mut App, name: &str) {
     let row = harness.get_by_role_and_label(Role::Button, name).rect();
-    let pos = row.left_center() + vec2(20.0, 0.0);
+    let pos = row.left_center() + vec2(80.0, 0.0);
     let button = PointerButton::Primary;
     harness.event(Event::PointerMoved(pos));
     for pressed in [true, false] {
@@ -188,7 +188,7 @@ fn projects_of_any_daw_are_tracked_and_kept() {
     ];
     assert_eq!(found, known.map(|(name, daw)| (name.to_owned(), daw.to_owned())));
 
-    choose(&mut harness, "Phase of Midnight: Idea", "Mixing");
+    choose(&mut harness, "Phase of Midnight: Melody", "Mixing");
     assert_eq!(project(&harness, "Midnight").phase, Phase::Mixing);
 
     open(&mut harness, "Sunrise");
@@ -252,11 +252,11 @@ fn the_list_is_filtered_and_takes_other_file_types() {
     assert_eq!(project(&harness, "Strange").daw, "XYZ");
     assert_eq!(harness.state().settings().flp_manager.types, ["xyz"]);
 
-    choose(&mut harness, "Phase of Opener: Idea", "Mastering");
+    choose(&mut harness, "Phase of Opener: Melody", "Mastering");
     click(&mut harness, "Mastering 1");
     assert!(is_listed(&harness, "Opener") && !is_listed(&harness, "Closer"));
     click(&mut harness, "All 5");
-    choose(&mut harness, "Order: Sort: Last changed", "Phase");
+    choose(&mut harness, "Order: Sort: Last modified", "Phase");
     let top = |name| harness.get_by_role_and_label(Role::Button, name).rect().top();
     assert!(top("Closer") < top("Opener"));
 
@@ -308,7 +308,7 @@ fn notes_of_a_removed_file_stay_until_they_are_removed() {
     assert!(!is_listed(&harness, "Midnight") && is_listed(&harness, "Opener"));
 
     // A scan would find this one again, unless its folder is not looked through any more.
-    choose(&mut harness, "Phase of Opener: Idea", "Mixing");
+    choose(&mut harness, "Phase of Opener: Melody", "Mixing");
     open(&mut harness, "Opener");
     assert!(!is_listed(&harness, "Remove from list"));
     click(&mut harness, "All projects");
@@ -356,7 +356,7 @@ fn folders_come_from_the_scanner_and_broken_notes_are_reported() {
     let file = data.join("flp-manager.toml");
     fs::remove_file(&file).unwrap();
     fs::create_dir(&file).unwrap();
-    choose(&mut harness, "Phase of Opener: Idea", "Mixing");
+    choose(&mut harness, "Phase of Opener: Melody", "Mixing");
     std::thread::sleep(Duration::from_millis(700));
     harness.run_steps(3);
     harness.get_by_label_contains("Your project notes were not saved");

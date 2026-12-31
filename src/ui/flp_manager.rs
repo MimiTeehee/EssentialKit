@@ -1,24 +1,25 @@
 //! The Manager page: how far along every project is, whatever DAW it was made
-//! with, and the notes, to-dos and deadline that belong to it. A second view browses
-//! the folders, and FL Studio projects can be played. Project files are only read.
+//! with, and the notes, to-dos, custom tags, exported audio, and deadline that
+//! belong to it. A second view browses the folders, and projects can be played
+//! inline with one click (real audio export or FL Studio MIDI synth).
 
 use std::{
     cmp::Reverse,
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     io,
     ops::Range,
     path::{Path, PathBuf},
-    sync::mpsc::TryRecvError,
+    sync::{Arc, mpsc::TryRecvError},
     time::Duration,
 };
 
 use eframe::egui::{
-    Align, Context, Frame, Id, Key, Label, Layout, Margin, Panel, ProgressBar, Rect, Response,
-    RichText, Role, ScrollArea, Sense, TextEdit, Ui, UiBuilder, WidgetInfo, pos2, vec2,
+    Align, Context, CursorIcon, FontId, Frame, Id, Key, Label, Layout, Margin, Panel, Pos2, Rect,
+    Response, RichText, Role, ScrollArea, Sense, TextEdit, Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
 
 use super::{
-    Action, PageContext, flp_preview, glass,
+    Action, PageContext, flp_preview, glass, player,
     sf_svg::SfSymbol,
     theme::{self, Palette},
     widgets::{
@@ -27,25 +28,28 @@ use super::{
     },
 };
 use crate::{
-    config::FlpManagerSettings,
+    config::{FlpManagerSettings, Settings},
     core::{
+        audio_engine::Status,
+        audio_match,
         flp_analyzer::SimpleDate,
         flp_manager::{Phase, Project, Projects, ScanEvent, ScanJob, Todo, is_in_backup_folder},
         flp_parser::is_backup_flp,
+        flp_synth::{FlpLoadJob, PreparedFlp},
         importer::now,
         module::Module,
     },
     utils::{filesystem, format},
 };
 
-const ROW: f32 = 46.0;
-/// What the phase, deadline and to-dos of a row take next to its name.
-const ROW_END: f32 = 318.0;
+const ROW: f32 = 50.0;
 const SCROLL_BAR: f32 = 10.0;
+const DOUBLE_CLICK: f64 = 0.3;
+const DRAG_THRESHOLD_PX: f32 = 6.0;
 /// An example would look like a value that was found in the file.
 const UNKNOWN: &str = "–";
-/// The longest time between the clicks of a double click, in seconds.
-const DOUBLE_CLICK: f64 = 0.35;
+/// Distinct negative preview ID so Manager inline audio playback never collides with other players.
+const MANAGER_AUDIO_ID: i64 = -2_200_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum View {
@@ -68,7 +72,7 @@ impl Sort {
 
     const fn label(self) -> &'static str {
         match self {
-            Self::Changed => "Last changed",
+            Self::Changed => "Last modified",
             Self::Name => "Name",
             Self::Phase => "Phase",
             Self::Deadline => "Deadline",
@@ -80,7 +84,9 @@ impl Sort {
 struct Filter {
     search: String,
     daw: Option<String>,
-    phase: Option<Phase>,
+    phases: BTreeSet<Phase>,
+    tags: BTreeSet<String>,
+    year: Option<i32>,
     hidden: bool,
     sort: Sort,
 }
@@ -93,7 +99,9 @@ struct Rows {
     order: Vec<usize>,
     /// How many there are of each phase, if the phase doesn't matter.
     counts: [usize; Phase::ALL.len()],
+    tag_counts: HashMap<String, usize>,
     daws: BTreeSet<String>,
+    years: BTreeSet<i32>,
 }
 
 /// Text fields of the open project, which can hold what isn't valid yet.
@@ -103,6 +111,7 @@ struct Drafts {
     bpm: String,
     key: String,
     todo: String,
+    new_tag: String,
 }
 
 #[derive(Default)]
@@ -120,13 +129,24 @@ pub struct State {
     view: View,
     /// Without room for both, the selected project is shown and not the view.
     details: bool,
-    /// When a click on a row did that.
     details_since: f64,
-    /// What the preview goes through, if it was opened over the projects. It stays the
-    /// same while they are listened to, whatever is changed about them.
+    /// What the preview goes through, if it was opened over the projects.
     playlist: Option<Vec<PathBuf>>,
     show_options: bool,
     type_draft: String,
+    adding_tag: bool,
+    tag_draft: String,
+    adding_inspector_tag: bool,
+    auto_scanned: bool,
+    // Inline Manager playback state (one-click ▶ on left of each row)
+    playing_project: Option<PathBuf>,
+    playing_audio_mode: bool,
+    playing_audio_duration: Option<f64>,
+    mini_muted: bool,
+    row_drag_arm: Option<(PathBuf, Pos2)>,
+    inline_load_job: Option<FlpLoadJob>,
+    inline_loaded: Option<Arc<PreparedFlp>>,
+    inline_error: Option<String>,
 }
 
 impl State {
@@ -165,30 +185,51 @@ impl State {
         }
     }
 
-    pub fn add_folders(
-        &mut self,
-        folders: Vec<PathBuf>,
-        settings: &mut FlpManagerSettings,
-        ctx: &Context,
-    ) {
-        let before = settings.folders.len();
-        for folder in folders {
-            if folder.is_dir() && !settings.folders.contains(&folder) {
-                settings.folders.push(folder);
-            }
-        }
-        if settings.folders.len() > before {
-            self.scan(settings, ctx);
+    /// Returns `(audio_export, prefer_audio_over_midi)` for a project path.
+    pub fn audio_for(&self, path: &Path) -> (Option<PathBuf>, bool) {
+        let Some(index) = self.place(path) else {
+            return (None, false);
+        };
+        let p = &self.projects.all()[index];
+        let audio = p.audio_export().map(Path::to_path_buf);
+        let prefer = p.has_linked_audio() || p.phase == Phase::Finished || !is_flp(&p.path);
+        (audio, prefer)
+    }
+
+    /// Links a user-imported finished audio export (WAV/MP3/FLAC) to `project_path`.
+    pub fn link_audio(&mut self, project_path: &Path, audio_path: PathBuf) {
+        if let Some(index) = self.place(project_path) {
+            self.change(index, |p| p.linked_audio = Some(audio_path));
         }
     }
 
-    fn scan(&mut self, settings: &FlpManagerSettings, ctx: &Context) {
+    pub fn add_folders(
+        &mut self,
+        folders: Vec<PathBuf>,
+        settings: &mut Settings,
+        ctx: &Context,
+    ) {
+        let before = settings.flp_manager.folders.len();
+        for folder in folders {
+            if folder.is_dir() && !settings.flp_manager.folders.contains(&folder) {
+                settings.flp_manager.folders.push(folder);
+            }
+        }
+        if settings.flp_manager.folders.len() > before {
+            self.rescan_with_settings(settings, ctx);
+        }
+    }
+
+    pub fn rescan_with_settings(&mut self, settings: &Settings, ctx: &Context) {
+        self.scan_dirs(settings.effective_project_folders(), settings.flp_manager.types.clone(), ctx);
+    }
+
+    fn scan_dirs(&mut self, folders: Vec<PathBuf>, types: Vec<String>, ctx: &Context) {
         self.stop();
         self.problem = None;
         self.progress = None;
         let ctx = ctx.clone();
         let wake = move || ctx.request_repaint();
-        let (folders, types) = (settings.folders.clone(), settings.types.clone());
         match ScanJob::start(folders, types, self.projects.known(), wake) {
             Ok(job) => self.job = Some(job),
             Err(error) => {
@@ -232,6 +273,28 @@ impl State {
             }
             Ok(None) => {}
             Err(()) => self.problem = Some("The scan stopped because of an error.".to_owned()),
+        }
+    }
+
+    pub fn poll_playback(&mut self, audio: &mut player::Audio) {
+        if let Some(job) = &mut self.inline_load_job
+            && let Some(outcome) = job.poll()
+        {
+            self.inline_load_job = None;
+            match outcome {
+                Ok(prepared) => {
+                    let mode = prepared.default_mode;
+                    audio.player.stop();
+                    audio.flp_player.load(Arc::clone(&prepared), mode, 0, true);
+                    self.inline_loaded = Some(prepared);
+                    self.inline_error = None;
+                }
+                Err(err) => {
+                    audio.flp_player.stop();
+                    self.inline_loaded = None;
+                    self.inline_error = Some(err);
+                }
+            }
         }
     }
 
@@ -290,9 +353,14 @@ impl State {
                 bpm: project.own_bpm.map(|bpm| bpm.to_string()).unwrap_or_default(),
                 key: project.own_key.clone().unwrap_or_default(),
                 todo: String::new(),
+                new_tag: String::new(),
             };
             self.open = Some(index);
         }
+    }
+
+    fn only_fl_studio(&self) -> bool {
+        self.rows.daws.len() <= 1 && self.rows.daws.iter().all(|d| d == "FL Studio")
     }
 
     fn update_rows(&mut self) {
@@ -302,14 +370,27 @@ impl State {
         let (filter, projects) = (&self.filter, self.projects.all());
         let search = filter.search.trim().to_lowercase();
         let mut counts = [0; Phase::ALL.len()];
+        let mut tag_counts: HashMap<String, usize> = HashMap::new();
         let mut order = Vec::new();
+        let mut years = BTreeSet::new();
         for (index, project) in projects.iter().enumerate() {
+            let year = SimpleDate::from_days_since_epoch(project.modified.div_euclid(86_400)).year;
+            if (1990..=2100).contains(&year) {
+                years.insert(year);
+            }
             let fits = (filter.hidden || !project.hidden)
                 && filter.daw.as_ref().is_none_or(|daw| *daw == project.daw)
+                && filter.year.is_none_or(|y| y == year)
                 && (search.is_empty() || project.name().to_lowercase().contains(&search));
             if fits {
                 counts[project.phase as usize] += 1;
-                if filter.phase.is_none_or(|phase| phase == project.phase) {
+                for t in &project.tags {
+                    *tag_counts.entry(t.to_ascii_lowercase()).or_insert(0) += 1;
+                }
+                let phase_ok = filter.phases.is_empty() || filter.phases.contains(&project.phase);
+                let tag_ok = filter.tags.is_empty()
+                    || project.tags.iter().any(|t| filter.tags.contains(&t.to_ascii_lowercase()));
+                if phase_ok && tag_ok {
                     order.push(index);
                 }
             }
@@ -326,7 +407,34 @@ impl State {
             }),
         }
         let daws = projects.iter().map(|project| project.daw.clone()).collect();
-        self.rows = Rows { made_for: Some(filter.clone()), order, counts, daws };
+        self.rows = Rows { made_for: Some(filter.clone()), order, counts, tag_counts, daws, years };
+    }
+
+    fn is_project_playing(&self, path: &Path, audio: &player::Audio) -> bool {
+        let Some(ref cur) = self.playing_project else { return false };
+        if key(cur) != key(path) {
+            return false;
+        }
+        if self.playing_audio_mode {
+            audio.player.sample() == Some(MANAGER_AUDIO_ID)
+                && audio.player.status() == Status::Playing
+        } else {
+            self.inline_load_job.is_some() || audio.flp_player.status() == Status::Playing
+        }
+    }
+
+    fn stop_inline_playback(&mut self, audio: &mut player::Audio) {
+        self.inline_load_job = None;
+        self.inline_error = None;
+        if self.playing_project.take().is_some() {
+            if self.playing_audio_mode {
+                if audio.player.sample() == Some(MANAGER_AUDIO_ID) {
+                    audio.player.stop();
+                }
+            } else {
+                audio.flp_player.stop();
+            }
+        }
     }
 }
 
@@ -367,7 +475,7 @@ fn read_bpm(text: &str) -> Option<f64> {
     (1.0..=999.0).contains(&bpm).then_some(bpm)
 }
 
-/// Turns “c#m” or “Bb Maj” into “C# minor” and “Bb major”.
+/// Turns "c#m" or "Bb Maj" into "C# minor" and "Bb major".
 fn read_key(text: &str) -> Option<String> {
     let note = text.chars().next()?.to_ascii_uppercase();
     if !('A'..='G').contains(&note) {
@@ -397,12 +505,103 @@ fn bpm_text(bpm: f64) -> String {
     format!("{} BPM", (bpm * 100.0).round() / 100.0)
 }
 
+fn add_custom_tag(settings: &mut FlpManagerSettings, raw: &str) -> Option<String> {
+    let tag = raw.trim();
+    if tag.is_empty() {
+        return None;
+    }
+    if let Some(existing) = settings.custom_tags.iter().find(|t| t.eq_ignore_ascii_case(tag)) {
+        let name = existing.clone();
+        settings.hidden_tags.retain(|h| !h.eq_ignore_ascii_case(&name));
+        return Some(name);
+    }
+    let name = tag.to_owned();
+    settings.custom_tags.push(name.clone());
+    settings.hidden_tags.retain(|h| !h.eq_ignore_ascii_case(&name));
+    Some(name)
+}
+
+fn start_inline_play(
+    state: &mut State,
+    index: usize,
+    cx: &mut PageContext<'_>,
+    ctx: &Context,
+    force_mode: Option<bool>, // Some(true) = force audio, Some(false) = force MIDI, None = smart
+) {
+    let Some(project) = state.projects().get(index).cloned() else { return };
+    if !is_there(state, cx, index, &project.path) {
+        return;
+    }
+    let audio_path = project.audio_export().map(Path::to_path_buf);
+    let can_audio = audio_path.is_some();
+    let can_midi = is_flp(&project.path);
+
+    let want_audio = match force_mode {
+        Some(true) => can_audio,
+        Some(false) => false,
+        None => {
+            can_audio
+                && (project.has_linked_audio() || project.phase == Phase::Finished || !can_midi)
+        }
+    };
+
+    if want_audio
+        && let Some(ref ap) = audio_path
+    {
+        state.inline_load_job = None;
+        state.inline_error = None;
+        cx.audio.flp_player.stop();
+        cx.audio.player.play(MANAGER_AUDIO_ID, ap, 0.0);
+        state.playing_project = Some(project.path);
+        state.playing_audio_mode = true;
+        state.playing_audio_duration = crate::core::audio_file::probe(ap)
+            .ok()
+            .and_then(|info| info.duration_ms.map(|ms| ms as f64 / 1000.0))
+            .or(project.midi_duration_secs);
+    } else if can_midi {
+        if cx.audio.player.sample() == Some(MANAGER_AUDIO_ID) {
+            cx.audio.player.stop();
+        }
+        state.inline_error = None;
+        state.playing_project = Some(project.path.clone());
+        state.playing_audio_mode = false;
+        state.playing_audio_duration = None;
+        if let Some(ref loaded) = state.inline_loaded
+            && key(&loaded.project.path) == key(&project.path)
+        {
+            let mode = loaded.default_mode;
+            cx.audio.flp_player.load(Arc::clone(loaded), mode, 0, true);
+        } else {
+            let wake_ctx = ctx.clone();
+            let wake = move || wake_ctx.request_repaint();
+            match FlpLoadJob::start(
+                project.path,
+                cx.settings.effective_scanner_search_dirs(),
+                cx.settings.flp_scanner.auto_discover_fl,
+                wake,
+            ) {
+                Ok(job) => state.inline_load_job = Some(job),
+                Err(err) => state.inline_error = Some(format!("Could not play project: {err}")),
+            }
+        }
+    }
+}
+
 pub fn show(
     state: &mut State,
     preview: &mut flp_preview::State,
     ui: &mut Ui,
     cx: &mut PageContext<'_>,
 ) {
+    state.poll_playback(cx.audio);
+    if !state.auto_scanned
+        && state.projects().is_empty()
+        && !state.is_scanning()
+        && !cx.settings.effective_project_folders().is_empty()
+    {
+        state.auto_scanned = true;
+        state.rescan_with_settings(cx.settings, ui.ctx());
+    }
     if let Some(path) = preview.take_opened() {
         state.select(path);
     }
@@ -418,7 +617,6 @@ pub fn show(
     }
     if state.view == View::Projects && state.playlist.is_none() {
         let listed = state.playable();
-        // A project from elsewhere goes on with those beside it.
         let backups = cx.settings.flp_scanner.include_backups;
         let is_listed = preview.is_one_of(&listed);
         state.playlist = Some(if is_listed { listed } else { preview.neighbours(backups) });
@@ -467,6 +665,18 @@ fn page(
             });
         });
 
+    if state.playing_project.is_some() {
+        Panel::bottom("flp_manager_mini_player")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::new().outer_margin(Margin { top: glass::GAP, ..Margin::ZERO }))
+            .show(ui, |ui| {
+                glass::show(ui, palette, Margin::symmetric(14, 8), |ui| {
+                    mini_playbar(state, ui, cx);
+                });
+            });
+    }
+
     if state.view == View::Projects && state.projects().is_empty() {
         glass::main_sheet(ui, palette, Margin::ZERO, |ui| nothing_here(state, ui, cx));
         return;
@@ -480,7 +690,7 @@ fn page(
             .outer_margin(Margin { left: glass::GAP, ..Margin::ZERO })
             .inner_margin(margin);
         Panel::right("flp_manager_inspector")
-            .default_size(310.0)
+            .default_size(320.0)
             .size_range(260.0..=440.0)
             .show_separator_line(false)
             .frame(frame)
@@ -521,6 +731,204 @@ fn page(
     });
 }
 
+fn fmt_mmss(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+fn mini_playbar(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
+    let palette = cx.palette;
+    let Some(cur_path) = state.playing_project.clone() else { return };
+    let idx = state.place(&cur_path);
+    let proj_opt = idx.and_then(|i| state.projects().get(i)).cloned();
+    let name = cur_path.file_stem().and_then(|s| s.to_str()).unwrap_or("Project").to_owned();
+    let has_audio = proj_opt.as_ref().and_then(Project::audio_export).is_some();
+    let can_midi = is_flp(&cur_path);
+    let is_playing = state.is_project_playing(&cur_path, cx.audio);
+    let loading = state.inline_load_job.is_some();
+
+    let (cur_secs, tot_secs) = if state.playing_audio_mode {
+        let cur = if cx.audio.player.sample() == Some(MANAGER_AUDIO_ID) {
+            cx.audio.player.position()
+        } else {
+            0.0
+        };
+        let tot = state.playing_audio_duration.unwrap_or(0.0).max(cur);
+        (cur, tot)
+    } else if let Some(ref loaded) = state.inline_loaded
+        && key(&loaded.project.path) == key(&cur_path)
+    {
+        let mode = cx.audio.flp_player.mode();
+        let tps = loaded.project.ticks_per_second().max(1.0);
+        let cur = f64::from(cx.audio.flp_player.playhead_tick()) / tps;
+        let tot = loaded.duration_seconds(mode);
+        (cur, tot)
+    } else {
+        (0.0, proj_opt.as_ref().and_then(|p| p.midi_duration_secs).unwrap_or(0.0))
+    };
+
+    let mut toggle_play = false;
+    let mut stop_now = false;
+    let mut switch_to_audio: Option<bool> = None;
+    let mut open_full = false;
+    let mut seek_frac: Option<f64> = None;
+
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let sym = if is_playing { SfSymbol::PauseFill } else { SfSymbol::PlayFill };
+            if theme::draw_glass_icon_circle(ui, sym, "Toggle playback", 28.0, true, true, palette)
+                .clicked()
+            {
+                toggle_play = true;
+            }
+            if theme::draw_glass_icon_circle(
+                ui,
+                SfSymbol::Xmark,
+                "Stop playback",
+                24.0,
+                false,
+                false,
+                palette,
+            )
+            .on_hover_text("Stop")
+            .clicked()
+            {
+                stop_now = true;
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let mut vol = cx.audio.volume();
+                let show_pct = ui.available_width() >= 420.0;
+                let vol_w = if show_pct { 132.0 } else { 96.0 };
+                let vr = theme::draw_tahoe_volume_pill(
+                    ui,
+                    Id::unique("flp_mgr_mini_vol"),
+                    &mut vol,
+                    &mut state.mini_muted,
+                    vol_w,
+                    show_pct,
+                    palette,
+                );
+                if vr.volume_changed || vr.mute_toggled {
+                    let eff = if state.mini_muted { 0 } else { vol };
+                    cx.audio.set_volume(eff);
+                    if !state.mini_muted {
+                        cx.settings.audio.volume = vol;
+                    }
+                }
+                if can_midi
+                    && capsule(ui, palette, Some(SfSymbol::ArrowUpRightSquare), "Open Preview", false)
+                        .clicked()
+                {
+                    open_full = true;
+                }
+                if can_midi && has_audio {
+                    let active = usize::from(state.playing_audio_mode);
+                    if let Some(tab) = theme::draw_segmented_glass_tabs(
+                        ui,
+                        Id::unique("flp_mgr_mini_src"),
+                        &["MIDI", "Audio"],
+                        active,
+                        148.0,
+                        26.0,
+                        palette,
+                    ) {
+                        switch_to_audio = Some(tab == 1);
+                    }
+                }
+
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add(
+                        Label::new(RichText::new(&name).font(theme::strong(13.0)).color(palette.text))
+                            .truncate(),
+                    );
+                    let time_txt = if loading {
+                        "Loading…".to_owned()
+                    } else if tot_secs > 0.0 {
+                        format!("{} / {}", fmt_mmss(cur_secs), fmt_mmss(tot_secs))
+                    } else if state.playing_audio_mode {
+                        "Audio".to_owned()
+                    } else {
+                        "MIDI".to_owned()
+                    };
+                    ui.label(RichText::new(time_txt).small().color(palette.muted));
+                    if let Some(err) = &state.inline_error {
+                        ui.label(RichText::new(err).small().color(palette.error));
+                    }
+                });
+            });
+        });
+
+        // Full-width interactive Tahoe capsule scrubber
+        let bar_w = ui.available_width().max(80.0);
+        let (bar_r, bar_resp) = ui.allocate_exact_size(vec2(bar_w, 10.0), Sense::click_and_drag());
+        let frac = if tot_secs > 0.0 { (cur_secs / tot_secs).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let track_r = Rect::from_center_size(bar_r.center(), vec2(bar_r.width(), 6.0));
+        theme::paint_squircle_filled(ui.painter(), track_r, 3.0, palette.rail);
+        if frac > 0.0 {
+            let mut fill_r = track_r;
+            fill_r.set_width((track_r.width() * frac).max(6.0));
+            theme::paint_squircle_filled(ui.painter(), fill_r, 3.0, palette.accent);
+        }
+        if bar_resp.hovered() || bar_resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            let kx = track_r.left() + track_r.width() * frac;
+            ui.painter().circle_filled(pos2(kx, track_r.center().y), 5.0, palette.accent);
+        }
+        if (bar_resp.clicked() || bar_resp.dragged())
+            && tot_secs > 0.0
+            && let Some(pos) = bar_resp.interact_pointer_pos()
+        {
+            seek_frac = Some(f64::from(((pos.x - track_r.left()) / track_r.width().max(1.0)).clamp(0.0, 1.0)));
+        }
+    });
+
+    if let Some(frac) = seek_frac {
+        if state.playing_audio_mode {
+            if cx.audio.player.sample() == Some(MANAGER_AUDIO_ID) {
+                cx.audio.player.seek(tot_secs * frac);
+            }
+        } else {
+            let total_ticks = cx.audio.flp_player.total_ticks();
+            let target = (f64::from(total_ticks) * frac) as u32;
+            cx.audio.flp_player.seek_tick(target);
+        }
+    }
+
+    if stop_now {
+        state.stop_inline_playback(cx.audio);
+    } else if open_full {
+        state.stop_inline_playback(cx.audio);
+        cx.actions.push(Action::PreviewFlp(cur_path));
+    } else if let Some(audio_mode) = switch_to_audio
+        && let Some(i) = idx
+    {
+        start_inline_play(state, i, cx, ui.ctx(), Some(audio_mode));
+    } else if toggle_play {
+        if state.playing_audio_mode {
+            if cx.audio.player.sample() == Some(MANAGER_AUDIO_ID) {
+                cx.audio.player.set_paused(is_playing);
+            } else if let Some(i) = idx {
+                start_inline_play(state, i, cx, ui.ctx(), Some(true));
+            }
+        } else {
+            cx.audio.flp_player.toggle_play();
+        }
+    }
+}
+
+/// Opens the preview of an FL Studio project.
+fn play(state: &mut State, cx: &mut PageContext<'_>, index: usize, path: &Path) {
+    if is_flp(path) && is_there(state, cx, index, path) {
+        state.stop_inline_playback(cx.audio);
+        cx.actions.push(Action::PreviewFlp(path.to_path_buf()));
+    }
+}
+
 /// The first click of a double click on a row has put the project in place of the list.
 /// The second one still plays it, and must not press what is there now.
 fn second_click(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
@@ -535,13 +943,6 @@ fn second_click(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     {
         play(state, cx, index, &project.path);
         state.details = !is_flp(&project.path);
-    }
-}
-
-/// Opens the preview of an FL Studio project.
-fn play(state: &mut State, cx: &mut PageContext<'_>, index: usize, path: &Path) {
-    if is_flp(path) && is_there(state, cx, index, path) {
-        cx.actions.push(Action::PreviewFlp(path.to_path_buf()));
     }
 }
 
@@ -571,24 +972,25 @@ fn removable(ui: &mut Ui, palette: Palette, items: &[(String, String)]) -> Optio
 
 fn controls(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     let palette = cx.palette;
+    let effective_folders = cx.settings.effective_project_folders();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         if capsule(ui, palette, Some(SfSymbol::Plus), "Add project folders…", false).clicked() {
             cx.actions.push(Action::ChooseProjectFolders);
         }
         let from_scanner = &cx.settings.flp_scanner.flp_dirs;
-        if cx.settings.flp_manager.folders.is_empty()
+        if effective_folders.is_empty()
             && !from_scanner.is_empty()
             && capsule(ui, palette, Some(SfSymbol::Folder), "Use my Scanner folders", false)
                 .clicked()
         {
             let folders = from_scanner.clone();
-            state.add_folders(folders, &mut cx.settings.flp_manager, ui.ctx());
+            state.add_folders(folders, cx.settings, ui.ctx());
         }
-        let ready = !state.is_scanning() && !cx.settings.flp_manager.folders.is_empty();
+        let ready = !state.is_scanning() && !cx.settings.effective_project_folders().is_empty();
         let scan = ui.add_enabled_ui(ready, |ui| primary_button(ui, palette, "Scan projects"));
         if scan.inner.clicked() {
-            state.scan(&cx.settings.flp_manager, ui.ctx());
+            state.rescan_with_settings(cx.settings, ui.ctx());
         }
         let symbol = Some(SfSymbol::SliderHorizontal3);
         if capsule(ui, palette, symbol, "Options", state.show_options).clicked() {
@@ -598,33 +1000,76 @@ fn controls(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
         ui.label(RichText::new(note).small().color(palette.muted));
     });
 
-    let settings = &mut cx.settings.flp_manager;
     let mut changed = false;
-    if !settings.folders.is_empty() {
+    if !cx.settings.global_project_folders.is_empty()
+        || !cx.settings.flp_manager.folders.is_empty()
+    {
+        let mut remove_global = None;
+        let mut remove_local = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(RichText::new("Folders").small().color(palette.muted));
-            let folders: Vec<_> = settings
-                .folders
-                .iter()
-                .map(|folder| {
-                    let path = folder.display().to_string();
-                    let name = folder.file_name().map(|name| name.to_string_lossy().into_owned());
-                    (name.unwrap_or_else(|| path.clone()), path)
-                })
-                .collect();
-            if let Some(index) = removable(ui, palette, &folders) {
-                settings.folders.remove(index);
-                changed = true;
+            for (idx, folder) in cx.settings.global_project_folders.iter().enumerate() {
+                let path = folder.display().to_string();
+                let name = folder
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone());
+                if theme::draw_glass_capsule_button(
+                    ui,
+                    Some(SfSymbol::Globe),
+                    &name,
+                    24.0,
+                    false,
+                    false,
+                    palette,
+                )
+                .on_hover_text(format!("Global folder: {path} (click to remove)"))
+                .clicked()
+                {
+                    remove_global = Some(idx);
+                }
+            }
+            for (idx, folder) in cx.settings.flp_manager.folders.iter().enumerate() {
+                if cx.settings.global_project_folders.iter().any(|g| g == folder) {
+                    continue;
+                }
+                let path = folder.display().to_string();
+                let name = folder
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone());
+                if theme::draw_glass_capsule_button(
+                    ui,
+                    Some(SfSymbol::Xmark),
+                    &name,
+                    24.0,
+                    false,
+                    false,
+                    palette,
+                )
+                .on_hover_text(format!("{path} (click to remove)"))
+                .clicked()
+                {
+                    remove_local = Some(idx);
+                }
             }
         });
+        if let Some(idx) = remove_global {
+            cx.settings.global_project_folders.remove(idx);
+            changed = true;
+        }
+        if let Some(idx) = remove_local {
+            cx.settings.flp_manager.folders.remove(idx);
+            changed = true;
+        }
     }
     if state.show_options {
         ui.separator();
-        changed |= options(state, ui, palette, settings);
+        changed |= options(state, ui, palette, &mut cx.settings.flp_manager);
     }
     if changed {
-        state.scan(settings, ui.ctx());
+        state.rescan_with_settings(cx.settings, ui.ctx());
     }
     if !state.projects.is_stored() {
         let text = "Notes and changes made here are not saved. Close other windows of the app, and start it again.";
@@ -643,7 +1088,7 @@ fn controls(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                 None => (0.0, "Looking for projects…".to_owned()),
             };
             let width = (ui.available_width() - 90.0).max(120.0);
-            ui.add(ProgressBar::new(along).desired_width(width).text(text));
+            theme::progress_bar(ui, palette, along, &text, width);
             if ui.button("Cancel").clicked() {
                 job.cancel();
             }
@@ -686,6 +1131,54 @@ fn options(
             settings.types.remove(index);
         }
     });
+
+    if !settings.hidden_phases.is_empty() || !settings.hidden_tags.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new("Hidden tags").small().color(palette.muted));
+            let mut unhide_phase = None;
+            for &ph in &settings.hidden_phases {
+                if theme::draw_glass_capsule_button(
+                    ui,
+                    Some(SfSymbol::Eye),
+                    ph.label(),
+                    22.0,
+                    false,
+                    false,
+                    palette,
+                )
+                .on_hover_text("Click to show again")
+                .clicked()
+                {
+                    unhide_phase = Some(ph);
+                }
+            }
+            if let Some(ph) = unhide_phase {
+                settings.hidden_phases.retain(|&p| p != ph);
+            }
+            let mut unhide_tag = None;
+            for tag in &settings.hidden_tags {
+                if theme::draw_glass_capsule_button(
+                    ui,
+                    Some(SfSymbol::Eye),
+                    tag,
+                    22.0,
+                    false,
+                    false,
+                    palette,
+                )
+                .on_hover_text("Click to show again")
+                .clicked()
+                {
+                    unhide_tag = Some(tag.clone());
+                }
+            }
+            if let Some(t) = unhide_tag {
+                settings.hidden_tags.retain(|h| h != &t);
+            }
+        });
+    }
+
     settings.types.len() != before
 }
 
@@ -693,10 +1186,10 @@ fn nothing_here(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     let palette = cx.palette;
     if state.is_scanning() {
         ui.label(RichText::new("Looking for projects…").color(palette.muted));
-    } else if cx.settings.flp_manager.folders.is_empty() {
-        let text = "Add the folders with your projects (or drop them here), from FL Studio, \
-                    Ableton Live, Logic, Cubase or any other DAW. Then set how far along each \
-                    one is, with notes, to-dos and a deadline.";
+    } else if cx.settings.effective_project_folders().is_empty() {
+        let text = "Add the folders with your projects (or set Global Folders in Settings). \
+                    Then track Melody, Arranging, Mixing, Mastering, Finished, custom tags, \
+                    notes, to-dos, and finished WAV/MP3 exports.";
         empty_state(ui, palette, "Keep track of your music projects", text, |ui| {
             if primary_button(ui, palette, "Choose folders…").clicked() {
                 cx.actions.push(Action::ChooseProjectFolders);
@@ -717,7 +1210,7 @@ fn list(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     let palette = cx.palette;
     // Twice: first for the counts in the filters, then for what they were set to.
     state.update_rows();
-    filters(state, ui, palette);
+    filters(state, ui, palette, &mut cx.settings.flp_manager);
     state.update_rows();
     let (shown, all) = (state.rows.order.len(), state.projects().len());
     if shown == 0 {
@@ -734,7 +1227,7 @@ fn list(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
         let text = format!("Showing {shown} of {}", format::count(all, "project", "projects"));
         ui.label(RichText::new(text).small().color(palette.muted));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let hint = "Double-click an FL Studio project to preview it";
+            let hint = "Click ▶ to listen · Click a project for details & tags";
             ui.add(Label::new(RichText::new(hint).small().color(palette.muted)).truncate());
         });
     });
@@ -747,103 +1240,393 @@ fn list(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     );
 }
 
-fn filters(state: &mut State, ui: &mut Ui, palette: Palette) {
-    let State { filter, rows, .. } = state;
+fn filters(state: &mut State, ui: &mut Ui, palette: Palette, mgr_cfg: &mut FlpManagerSettings) {
+    let only_fl = state.only_fl_studio();
+    if only_fl {
+        state.filter.daw = None;
+    }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let id = Id::unique("flp_manager_search");
-        let search =
-            theme::draw_search_pill(ui, id, &mut filter.search, "Search by name", 185.0, palette);
+        let search = theme::draw_search_pill(
+            ui,
+            id,
+            &mut state.filter.search,
+            "Search by name",
+            185.0,
+            palette,
+        );
         search.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Search projects"));
-        let shown = filter.daw.clone().unwrap_or_else(|| "All DAWs".to_owned());
-        combo(ui, "flp_manager_daw", "DAW", &shown, 120.0, |ui| {
-            choice(ui, &mut filter.daw, None, "All DAWs");
-            for daw in &rows.daws {
-                choice(ui, &mut filter.daw, Some(daw.clone()), daw);
-            }
-        });
-        let shown = format!("Sort: {}", filter.sort.label());
-        combo(ui, "flp_manager_sort", "Order", &shown, 140.0, |ui| {
+        if !only_fl {
+            let shown = state.filter.daw.clone().unwrap_or_else(|| "All DAWs".to_owned());
+            combo(ui, "flp_manager_daw", "DAW", &shown, 120.0, |ui| {
+                choice(ui, &mut state.filter.daw, None, "All DAWs");
+                for daw in &state.rows.daws {
+                    choice(ui, &mut state.filter.daw, Some(daw.clone()), daw);
+                }
+            });
+        }
+        if state.rows.years.len() > 1 || state.filter.year.is_some() {
+            let shown = state
+                .filter
+                .year
+                .map(|y| y.to_string())
+                .unwrap_or_else(|| "All years".to_owned());
+            combo(ui, "flp_manager_year", "Year", &shown, 96.0, |ui| {
+                choice(ui, &mut state.filter.year, None, "All years");
+                for &y in state.rows.years.iter().rev() {
+                    choice(ui, &mut state.filter.year, Some(y), &y.to_string());
+                }
+            });
+        }
+        let shown = format!("Sort: {}", state.filter.sort.label());
+        combo(ui, "flp_manager_sort", "Order", &shown, 148.0, |ui| {
             for sort in Sort::ALL {
-                choice(ui, &mut filter.sort, sort, sort.label());
+                choice(ui, &mut state.filter.sort, sort, sort.label());
             }
         });
-        checkbox(ui, &mut filter.hidden, "Show hidden");
+        checkbox(ui, &mut state.filter.hidden, "Show hidden");
     });
-    let mut labels = vec![format!("All {}", rows.counts.iter().sum::<usize>())];
-    let phases = Phase::ALL.into_iter().zip(rows.counts);
-    labels.extend(phases.map(|(phase, count)| format!("{} {count}", phase.label())));
-    let labels: Vec<_> = labels.iter().map(String::as_str).collect();
-    let active = filter.phase.map_or(0, |phase| phase as usize + 1);
-    let (id, width) = (Id::unique("flp_manager_phases"), ui.available_width().min(620.0));
-    let clicked = theme::draw_segmented_glass_tabs(ui, id, &labels, active, width, 26.0, palette);
-    if let Some(tab) = clicked {
-        filter.phase = tab.checked_sub(1).map(|phase| Phase::ALL[phase]);
+
+    // Multi-select phase & custom tag filter strip (`+` to add, right-click to hide/delete).
+    let total_all: usize = state.rows.counts.iter().sum();
+    let hidden_count = mgr_cfg.hidden_phases.len() + mgr_cfg.hidden_tags.len();
+    let mut hide_phase: Option<Phase> = None;
+    let mut hide_tag: Option<String> = None;
+    let mut delete_tag: Option<String> = None;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+        let all_active = state.filter.phases.is_empty() && state.filter.tags.is_empty();
+        let all_label = format!("All {total_all}");
+        if theme::draw_glass_capsule_button(ui, None, &all_label, 26.0, all_active, false, palette)
+            .clicked()
+        {
+            state.filter.phases.clear();
+            state.filter.tags.clear();
+        }
+
+        for phase in Phase::ALL {
+            if mgr_cfg.hidden_phases.contains(&phase) {
+                continue;
+            }
+            let count = state.rows.counts[phase as usize];
+            let lbl = format!("{} {count}", phase.label());
+            let active = state.filter.phases.contains(&phase);
+            let resp = theme::draw_glass_capsule_button(ui, None, &lbl, 26.0, active, false, palette)
+                .on_hover_text("Click to toggle filter · Right-click to hide");
+            if resp.clicked() {
+                if !state.filter.phases.remove(&phase) {
+                    state.filter.phases.insert(phase);
+                }
+            }
+            resp.context_menu(|ui| {
+                if ui.button(format!("Hide {}", phase.label())).clicked() {
+                    hide_phase = Some(phase);
+                    ui.close();
+                }
+            });
+        }
+
+        for tag in &mgr_cfg.custom_tags {
+            if mgr_cfg.hidden_tags.iter().any(|h| h.eq_ignore_ascii_case(tag)) {
+                continue;
+            }
+            let tag_lc = tag.to_ascii_lowercase();
+            let count = state.rows.tag_counts.get(&tag_lc).copied().unwrap_or(0);
+            let lbl = format!("{tag} {count}");
+            let active = state.filter.tags.contains(&tag_lc);
+            let resp = theme::draw_glass_capsule_button(ui, None, &lbl, 26.0, active, false, palette)
+                .on_hover_text("Click to toggle filter · Right-click to hide or delete");
+            if resp.clicked() {
+                if !state.filter.tags.remove(&tag_lc) {
+                    state.filter.tags.insert(tag_lc);
+                }
+            }
+            let tag_clone = tag.clone();
+            resp.context_menu(|ui| {
+                if ui.button(format!("Hide {tag_clone}")).clicked() {
+                    hide_tag = Some(tag_clone.clone());
+                    ui.close();
+                }
+                if ui.button(format!("Delete {tag_clone}")).clicked() {
+                    delete_tag = Some(tag_clone.clone());
+                    ui.close();
+                }
+            });
+        }
+
+        if state.adding_tag {
+            let edit = ui.add(
+                TextEdit::singleline(&mut state.tag_draft)
+                    .id_salt("flp_mgr_new_tag")
+                    .hint_text("New tag…")
+                    .desired_width(96.0),
+            );
+            let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if ui.button("Add").clicked() || entered {
+                if add_custom_tag(mgr_cfg, &state.tag_draft).is_some() {
+                    state.tag_draft.clear();
+                    state.adding_tag = false;
+                }
+            }
+            if theme::draw_glass_icon_circle(
+                ui,
+                SfSymbol::Xmark,
+                "Cancel tag",
+                24.0,
+                false,
+                false,
+                palette,
+            )
+            .clicked()
+            {
+                state.tag_draft.clear();
+                state.adding_tag = false;
+            }
+        } else if theme::draw_glass_icon_circle(
+            ui,
+            SfSymbol::Plus,
+            "Add tag",
+            26.0,
+            false,
+            false,
+            palette,
+        )
+        .on_hover_text("Add custom tag")
+        .clicked()
+        {
+            state.adding_tag = true;
+        }
+
+        if hidden_count > 0 {
+            let lbl = format!("Hidden ({hidden_count})");
+            ui.menu_button(lbl, |ui| {
+                let mut unhide_ph = None;
+                for &ph in &mgr_cfg.hidden_phases {
+                    if ui.button(format!("Show {}", ph.label())).clicked() {
+                        unhide_ph = Some(ph);
+                        ui.close();
+                    }
+                }
+                if let Some(ph) = unhide_ph {
+                    mgr_cfg.hidden_phases.retain(|&p| p != ph);
+                }
+                let mut unhide_t = None;
+                for t in &mgr_cfg.hidden_tags {
+                    if ui.button(format!("Show {t}")).clicked() {
+                        unhide_t = Some(t.clone());
+                        ui.close();
+                    }
+                }
+                if let Some(t) = unhide_t {
+                    mgr_cfg.hidden_tags.retain(|h| h != &t);
+                }
+            });
+        }
+    });
+
+    if let Some(ph) = hide_phase {
+        if !mgr_cfg.hidden_phases.contains(&ph) {
+            mgr_cfg.hidden_phases.push(ph);
+        }
+        state.filter.phases.remove(&ph);
+    }
+    if let Some(t) = hide_tag {
+        if !mgr_cfg.hidden_tags.iter().any(|h| h.eq_ignore_ascii_case(&t)) {
+            mgr_cfg.hidden_tags.push(t.clone());
+        }
+        state.filter.tags.remove(&t.to_ascii_lowercase());
+    }
+    if let Some(t) = delete_tag {
+        mgr_cfg.custom_tags.retain(|x| !x.eq_ignore_ascii_case(&t));
+        mgr_cfg.hidden_tags.retain(|x| !x.eq_ignore_ascii_case(&t));
+        state.filter.tags.remove(&t.to_ascii_lowercase());
     }
 }
 
 fn rows(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, range: Range<usize>) {
     let palette = cx.palette;
+    let only_fl = state.only_fl_studio();
     let (now, today) = (now(), today());
+    if !ui.input(|i| i.pointer.primary_down()) {
+        state.row_drag_arm = None;
+    }
+    let mut play_clicked: Option<usize> = None;
+    let mut preview_target: Option<(usize, PathBuf)> = None;
+    let mut open_clicked: Option<usize> = None;
+    let mut drag_launch: Option<PathBuf> = None;
+    let mut phase_update: Option<(usize, Phase)> = None;
+
+    let hidden_phases = cx.settings.flp_manager.hidden_phases.clone();
+
     for at in range {
         let index = state.rows.order[at];
         let project = &state.projects()[index];
         let mut phase = project.phase;
+        let orig_phase = project.phase;
         let size = vec2(ui.available_width(), ROW);
-        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let is_open = state.open == Some(index);
-        glass::row(ui.painter(), palette, rect, &response, is_open);
+        let is_playing = state.is_project_playing(&project.path, cx.audio);
+        let can_play = is_flp(&project.path) || project.audio_export().is_some();
+        let audio_ext = project
+            .audio_export()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_uppercase());
         let name = project.name();
+        let proj_path = project.path.clone();
+        let row_tags: Vec<String> = project.tags.iter().take(2).cloned().collect();
+
+        glass::row(ui.painter(), palette, rect, &response, is_open);
         response.widget_info(|| WidgetInfo::selected(Role::Button, true, is_open, &name));
+
         let inside = UiBuilder::new().id_salt(index).max_rect(rect.shrink2(vec2(8.0, 4.0)));
         ui.scope_builder(inside, |ui| {
             ui.horizontal_centered(|ui| {
-                let size = vec2((ui.available_width() - ROW_END).max(90.0), ui.available_height());
-                ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
-                    ui.set_min_size(size);
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    let color = if project.hidden { palette.muted } else { palette.text };
-                    let name = RichText::new(&name).color(color);
-                    ui.add(Label::new(name).selectable(false).truncate());
-                    ui.horizontal(|ui| {
-                        if project.missing {
-                            let text = RichText::new("File missing").small().color(palette.error);
-                            ui.add(Label::new(text).selectable(false));
-                        }
-                        let text = RichText::new(about(project, now)).small().color(palette.muted);
-                        ui.add(Label::new(text).selectable(false).truncate());
-                    });
+                ui.spacing_mut().item_spacing.x = 8.0;
+
+                // 1. LEFT: One-click Play / Pause button
+                let play_sym = if is_playing { SfSymbol::PauseFill } else { SfSymbol::PlayFill };
+                let btn = ui.add_enabled_ui(can_play, |ui| {
+                    theme::draw_glass_icon_circle(
+                        ui,
+                        play_sym,
+                        &format!("Play {name}"),
+                        28.0,
+                        is_playing,
+                        is_playing,
+                        palette,
+                    )
                 });
-                let label = format!("Phase of {name}");
-                combo(ui, "phase", &label, phase.label(), 106.0, |ui| {
-                    for one in Phase::ALL {
-                        choice(ui, &mut phase, one, one.label());
-                    }
-                });
-                steps(ui, palette, project.phase);
-                let rest = Layout::top_down(Align::Max);
-                ui.allocate_ui_with_layout(ui.available_size(), rest, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    if let Some(deadline) = &project.deadline {
-                        let (text, color) = if is_overdue(project, &today) {
-                            ("Overdue", palette.warning)
+                if btn
+                    .inner
+                    .on_hover_text(if can_play {
+                        if audio_ext.is_some() {
+                            "Play project / audio export"
                         } else {
-                            ("Due", palette.muted)
-                        };
-                        let text = RichText::new(format!("{text} {deadline}")).small().color(color);
-                        ui.add(Label::new(text).selectable(false));
+                            "Play project preview"
+                        }
+                    } else {
+                        "No preview available — import a WAV/MP3 in Inspector"
+                    })
+                    .clicked()
+                {
+                    play_clicked = Some(index);
+                }
+
+                // 2. FAR RIGHT FIRST (right-to-left): Phase bar on far right, stoplight beside it, deadline/to-dos
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+
+                    let label = format!("Phase of {name}");
+                    combo(ui, "phase", &label, phase.label(), 106.0, |ui| {
+                        for one in Phase::ALL {
+                            if !hidden_phases.contains(&one) || one == phase {
+                                choice(ui, &mut phase, one, one.label());
+                            }
+                        }
+                    });
+
+                    // Stoplight progress indicator directly left of the phase bar
+                    steps(ui, palette, project.phase);
+
+                    // Deadline & to-dos summary
+                    if project.deadline.is_some() || !project.todos.is_empty() {
+                        ui.allocate_ui_with_layout(
+                            vec2(108.0, ui.available_height()),
+                            Layout::top_down(Align::Max),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                if let Some(deadline) = &project.deadline {
+                                    let (text, color) = if is_overdue(project, &today) {
+                                        ("Overdue", palette.warning)
+                                    } else {
+                                        ("Due", palette.muted)
+                                    };
+                                    let text =
+                                        RichText::new(format!("{text} {deadline}")).small().color(color);
+                                    ui.add(Label::new(text).selectable(false));
+                                }
+                                if !project.todos.is_empty() {
+                                    let done = project.todos.iter().filter(|todo| todo.done).count();
+                                    let text = format!("{done}/{} to-dos", project.todos.len());
+                                    let text = RichText::new(text).small().color(palette.muted);
+                                    ui.add(Label::new(text).selectable(false));
+                                }
+                            },
+                        );
                     }
-                    if !project.todos.is_empty() {
-                        let done = project.todos.iter().filter(|todo| todo.done).count();
-                        let text = format!("{done}/{} to-dos", project.todos.len());
-                        let text = RichText::new(text).small().color(palette.muted);
-                        ui.add(Label::new(text).selectable(false));
-                    }
+
+                    // 3. LEFT-CENTER: Vertically centered 2-line title + audio/tag pills + subtitle
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let avail_w = ui.available_width().max(80.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(avail_w, 34.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.spacing_mut().interact_size.y = 0.0;
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let color = if project.hidden { palette.muted } else { palette.text };
+                                    ui.add(Label::new(RichText::new(&name).color(color)).selectable(false).truncate());
+                                    if let Some(ref ext) = audio_ext {
+                                        let badge_col = if project.has_linked_audio() {
+                                            palette.live
+                                        } else {
+                                            palette.accent
+                                        };
+                                        ui.label(
+                                            RichText::new(ext)
+                                                .font(theme::strong(10.0))
+                                                .color(badge_col),
+                                        );
+                                    }
+                                    for tag in &row_tags {
+                                        ui.label(
+                                            RichText::new(tag)
+                                                .font(FontId::proportional(10.5))
+                                                .color(palette.muted),
+                                        );
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    if project.missing {
+                                        let text =
+                                            RichText::new("File missing").small().color(palette.error);
+                                        ui.add(Label::new(text).selectable(false));
+                                    }
+                                    let text = RichText::new(about(project, now, only_fl))
+                                        .small()
+                                        .color(palette.muted);
+                                    ui.add(Label::new(text).selectable(false).truncate());
+                                });
+                            },
+                        );
+                    });
                 });
             });
         });
+
+        if response.drag_started()
+            && let Some(origin) = response.interact_pointer_pos()
+        {
+            state.row_drag_arm = Some((proj_path.clone(), origin));
+        }
+        if response.dragged()
+            && let Some((ref armed_path, origin)) = state.row_drag_arm
+            && armed_path == &proj_path
+            && let Some(now_pos) = response.interact_pointer_pos()
+            && now_pos.distance(origin) >= DRAG_THRESHOLD_PX
+        {
+            drag_launch = Some(proj_path.clone());
+            state.row_drag_arm = None;
+        }
+
         let mut wants_preview = response.double_clicked();
-        if is_flp(&project.path) {
+        if is_flp(&proj_path) {
             response.context_menu(|ui| {
                 if ui.button("Preview").clicked() {
                     wants_preview = true;
@@ -851,44 +1634,73 @@ fn rows(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, range: Range<u
                 }
             });
         }
-        let path = wants_preview.then(|| project.path.clone());
-        if phase != project.phase {
-            state.change(index, |project| project.set_phase(phase));
+        if phase != orig_phase {
+            phase_update = Some((index, phase));
         }
         if response.clicked() {
-            state.open(index);
-            state.details = true;
-            state.details_since = ui.input(|input| input.time);
+            open_clicked = Some(index);
         }
-        if let Some(path) = path {
-            play(state, cx, index, &path);
+        if wants_preview {
+            preview_target = Some((index, proj_path));
         }
+    }
+
+    if let Some((index, phase)) = phase_update {
+        state.change(index, |project| project.set_phase(phase));
+    }
+    if let Some(index) = open_clicked {
+        state.open(index);
+        state.details = true;
+        state.details_since = ui.input(|input| input.time);
+    }
+    if let Some(index) = play_clicked {
+        let path = state.projects()[index].path.clone();
+        if state.is_project_playing(&path, cx.audio) {
+            if state.playing_audio_mode {
+                cx.audio.player.set_paused(true);
+            } else {
+                cx.audio.flp_player.pause();
+            }
+        } else {
+            start_inline_play(state, index, cx, ui.ctx(), None);
+        }
+    }
+    if let Some(path) = drag_launch {
+        cx.actions.push(Action::DragFlpFile(path));
+    }
+    if let Some((index, path)) = preview_target {
+        play(state, cx, index, &path);
     }
 }
 
 /// The line below the name of a project.
-fn about(project: &Project, now: i64) -> String {
+fn about(project: &Project, now: i64, hide_fl_studio: bool) -> String {
     let hidden = project.hidden.then(|| "Hidden".to_owned());
-    let changed = format!("changed {}", format::ago(project.modified, now));
+    let daw = if hide_fl_studio && project.daw == "FL Studio" {
+        None
+    } else {
+        Some(project.daw.clone())
+    };
+    let modified = format!("modified {}", format::ago(project.modified, now));
     let parts = [
         hidden,
-        Some(project.daw.clone()),
+        daw,
         project.bpm().map(bpm_text),
         project.key().map(str::to_owned),
-        Some(changed),
+        Some(modified),
     ];
     parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
 
-/// A short bar for each phase, lit up to the one the project is in.
+/// Stoplight progress indicator for each phase, lit up to the one the project is in.
 fn steps(ui: &mut Ui, palette: Palette, phase: Phase) {
-    let (rect, _) = ui.allocate_exact_size(vec2(54.0, 4.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(54.0, 6.0), Sense::hover());
     let lit = if phase == Phase::Finished { palette.live } else { palette.accent };
     for step in Phase::ALL {
         let left = rect.left() + 11.0 * f32::from(step as u8);
-        let bar = Rect::from_min_size(pos2(left, rect.top()), vec2(10.0, rect.height()));
-        let color = if step <= phase { lit } else { palette.muted.gamma_multiply(0.3) };
-        ui.painter().rect_filled(bar, 2.0, color);
+        let bar = Rect::from_min_size(pos2(left, rect.top()), vec2(9.0, rect.height()));
+        let color = if step <= phase { lit } else { palette.muted.gamma_multiply(0.28) };
+        ui.painter().rect_filled(bar, 3.0, color);
     }
 }
 
@@ -898,7 +1710,7 @@ fn inspector(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
         if let Some(path) = state.unknown.clone() {
             not_listed(state, &path, ui, cx);
         } else {
-            let text = "Select a project to see its notes, to-dos and deadline.";
+            let text = "Select a project to see its notes, tags, exported audio, to-dos and deadline.";
             ui.label(RichText::new(text).color(palette.muted));
         }
         return;
@@ -911,7 +1723,9 @@ fn inspector(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             ui.spacing_mut().item_spacing.y = 10.0;
             head(state, ui, cx, index, &project);
             ui.separator();
-            progress(state, ui, palette, index, &project);
+            exported_audio_section(state, ui, cx, index, &project);
+            ui.separator();
+            progress(state, ui, cx, index, &project);
             ui.separator();
             todos(state, ui, palette, index, &project);
             ui.separator();
@@ -936,7 +1750,7 @@ pub(super) fn notes_on(state: &mut State, path: &Path, ui: &mut Ui, cx: &mut Pag
                 for side in [&mut *left, &mut *right] {
                     side.spacing_mut().item_spacing.x = 8.0;
                 }
-                progress(state, left, palette, index, &project);
+                progress(state, left, cx, index, &project);
                 left.separator();
                 todos(state, left, palette, index, &project);
                 notes(state, right, palette, index, &project);
@@ -949,10 +1763,10 @@ pub(super) fn notes_on(state: &mut State, path: &Path, ui: &mut Ui, cx: &mut Pag
 fn not_listed(state: &mut State, path: &Path, ui: &mut Ui, cx: &mut PageContext<'_>) {
     let palette = cx.palette;
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
-    let settings = &mut cx.settings.flp_manager;
+    let folders = cx.settings.effective_project_folders();
     let file = key(path);
     let mut inside =
-        settings.folders.iter().filter_map(|folder| file.strip_prefix(key(folder)).ok()).peekable();
+        folders.iter().filter_map(|folder| file.strip_prefix(key(folder)).ok()).peekable();
     let is_inside = inside.peek().is_some();
     let is_backup = is_backup_flp(path) || (is_inside && inside.all(is_in_backup_folder));
     let text = if is_backup {
@@ -971,14 +1785,96 @@ fn not_listed(state: &mut State, path: &Path, ui: &mut Ui, cx: &mut PageContext<
     ui.add_space(4.0);
     if is_inside {
         if capsule(ui, palette, Some(SfSymbol::MagnifyingGlass), "Scan again", false).clicked() {
-            state.scan(settings, ui.ctx());
+            state.rescan_with_settings(cx.settings, ui.ctx());
         }
     } else if let Some(folder) = path.parent()
         && capsule(ui, palette, Some(SfSymbol::Plus), "Add its folder", false)
             .on_hover_text(folder.display().to_string())
             .clicked()
     {
-        state.add_folders(vec![folder.to_path_buf()], settings, ui.ctx());
+        state.add_folders(vec![folder.to_path_buf()], cx.settings, ui.ctx());
+    }
+}
+
+fn exported_audio_section(
+    state: &mut State,
+    ui: &mut Ui,
+    cx: &mut PageContext<'_>,
+    index: usize,
+    project: &Project,
+) {
+    let palette = cx.palette;
+    ui.label(RichText::new("Final Audio / Export").color(palette.muted));
+
+    if let Some(audio_path) = project.audio_export().map(Path::to_path_buf) {
+        let fname = audio_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("audio")
+            .to_owned();
+        let origin = if project.has_linked_audio() { "Imported" } else { "Auto-matched" };
+        let origin_col = if project.has_linked_audio() { palette.live } else { palette.accent };
+        ui.horizontal(|ui| {
+            ui.add(Label::new(RichText::new(&fname).color(palette.text)).truncate())
+                .on_hover_text(audio_path.display().to_string());
+            ui.label(RichText::new(origin).small().color(origin_col));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            if capsule(ui, palette, Some(SfSymbol::PlayFill), "Play Audio", false).clicked() {
+                start_inline_play(state, index, cx, ui.ctx(), Some(true));
+            }
+            if is_flp(&project.path)
+                && capsule(ui, palette, Some(SfSymbol::MusicNote), "Play MIDI", false).clicked()
+            {
+                start_inline_play(state, index, cx, ui.ctx(), Some(false));
+            }
+            if ui.button("Replace…").clicked() {
+                cx.actions.push(Action::ChooseProjectAudio(project.path.clone()));
+            }
+            if ui.button("Unlink").clicked() {
+                state.change(index, |p| {
+                    if p.linked_audio.is_some() {
+                        p.linked_audio = None;
+                    } else {
+                        p.matched_audio = None;
+                    }
+                });
+            }
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            let import_label = "Import finished audio (WAV/MP3)…";
+            let clicked = if project.phase == Phase::Finished {
+                primary_button(ui, palette, import_label).clicked()
+            } else {
+                capsule(ui, palette, Some(SfSymbol::Plus), import_label, false).clicked()
+            };
+            if clicked {
+                cx.actions.push(Action::ChooseProjectAudio(project.path.clone()));
+            }
+            if ui.button("Find matching export").clicked() {
+                let found = audio_match::find_matching_export(
+                    &project.path,
+                    project.bpm(),
+                    project.key(),
+                    project.midi_duration_secs,
+                );
+                match found {
+                    Some(p) => {
+                        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("export").to_owned();
+                        state.change(index, |proj| proj.matched_audio = Some(p));
+                        cx.actions.push(Action::Report(format!("Matched export: {name}")));
+                    }
+                    None => {
+                        cx.actions.push(Action::Report(
+                            "No matching exported audio file found nearby.".to_owned(),
+                        ));
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -1002,8 +1898,15 @@ fn head(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, index: usize, 
     let path = &project.path;
     section_title(ui, palette, &project.name());
     let version = project.metadata.version.as_deref().unwrap_or_default();
-    let made_with = format!("{} {version}", project.daw);
-    ui.label(RichText::new(made_with.trim_end()).small().color(palette.muted));
+    let made_with = if state.only_fl_studio() && project.daw == "FL Studio" {
+        if version.is_empty() { String::new() } else { format!("v{version}") }
+    } else {
+        format!("{} {version}", project.daw)
+    };
+    let made_with = made_with.trim_end();
+    if !made_with.is_empty() {
+        ui.label(RichText::new(made_with).small().color(palette.muted));
+    }
     ui.add(Label::new(RichText::new(path.display().to_string()).small()).wrap());
     if project.missing {
         let text = "The file is not there any more. If you moved it into one of your folders, scan \
@@ -1038,7 +1941,7 @@ fn head(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, index: usize, 
         }
         let hover = "Takes the project off the list for good. Its notes and to-dos go too";
         // The next scan would find any other again.
-        let folders = &cx.settings.flp_manager.folders;
+        let folders = cx.settings.effective_project_folders();
         let can_go = project.missing || !folders.iter().any(|folder| path.starts_with(folder));
         if can_go && ui.button("Remove from list").on_hover_text(hover).clicked() {
             state.projects.forget(index);
@@ -1059,19 +1962,113 @@ fn is_there(state: &mut State, cx: &mut PageContext<'_>, index: usize, path: &Pa
     there
 }
 
-/// Phase, deadline, tempo and key.
-fn progress(state: &mut State, ui: &mut Ui, palette: Palette, index: usize, project: &Project) {
+/// Phase, custom tags, deadline, tempo and key.
+fn progress(
+    state: &mut State,
+    ui: &mut Ui,
+    cx: &mut PageContext<'_>,
+    index: usize,
+    project: &Project,
+) {
+    let palette = cx.palette;
     let since = project.phase_changed.map(|then| format!(" · since {}", format::ago(then, now())));
-    let text = format!("Phase{}", since.unwrap_or_default());
+    let auto_hint = if !project.phase_manual && project.phase_changed.is_none() {
+        " · Auto"
+    } else {
+        ""
+    };
+    let text = format!("Phase{auto_hint}{}", since.unwrap_or_default());
     ui.label(RichText::new(text).color(palette.muted));
+    let hidden_phases = cx.settings.flp_manager.hidden_phases.clone();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         for phase in Phase::ALL {
+            if hidden_phases.contains(&phase) && phase != project.phase {
+                continue;
+            }
             if capsule(ui, palette, None, phase.label(), phase == project.phase).clicked() {
                 state.change(index, |project| project.set_phase(phase));
             }
         }
     });
+
+    // Custom Tags
+    ui.label(RichText::new("Tags").color(palette.muted));
+    let mut toggle_tag: Option<String> = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+        for tag in &cx.settings.flp_manager.custom_tags {
+            let is_hidden = cx
+                .settings
+                .flp_manager
+                .hidden_tags
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(tag));
+            let has_it = project.tags.iter().any(|t| t.eq_ignore_ascii_case(tag));
+            if is_hidden && !has_it {
+                continue;
+            }
+            if theme::draw_glass_capsule_button(ui, None, tag, 24.0, has_it, false, palette)
+                .clicked()
+            {
+                toggle_tag = Some(tag.clone());
+            }
+        }
+        // Any tags on the project that aren't in custom_tags yet
+        for tag in &project.tags {
+            if cx
+                .settings
+                .flp_manager
+                .custom_tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(tag))
+            {
+                continue;
+            }
+            if theme::draw_glass_capsule_button(ui, None, tag, 24.0, true, false, palette).clicked()
+            {
+                toggle_tag = Some(tag.clone());
+            }
+        }
+        if state.adding_inspector_tag {
+            let edit = ui.add(
+                TextEdit::singleline(&mut state.drafts.new_tag)
+                    .id_salt("flp_mgr_insp_tag")
+                    .hint_text("New tag…")
+                    .desired_width(88.0),
+            );
+            let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if ui.button("Add").clicked() || entered {
+                if let Some(created) = add_custom_tag(&mut cx.settings.flp_manager, &state.drafts.new_tag) {
+                    toggle_tag = Some(created);
+                    state.drafts.new_tag.clear();
+                    state.adding_inspector_tag = false;
+                }
+            }
+        } else if theme::draw_glass_icon_circle(
+            ui,
+            SfSymbol::Plus,
+            "Add tag to project",
+            24.0,
+            false,
+            false,
+            palette,
+        )
+        .on_hover_text("Create and attach tag")
+        .clicked()
+        {
+            state.adding_inspector_tag = true;
+        }
+    });
+    if let Some(tag) = toggle_tag {
+        state.change(index, |p| {
+            if let Some(pos) = p.tags.iter().position(|t| t.eq_ignore_ascii_case(&tag)) {
+                p.tags.remove(pos);
+            } else {
+                p.tags.push(tag);
+            }
+        });
+    }
 
     ui.horizontal(|ui| {
         let edit = field(ui, palette, "Deadline", "YYYY-MM-DD", &mut state.drafts.deadline, 100.0);

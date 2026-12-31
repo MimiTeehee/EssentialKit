@@ -4,6 +4,7 @@
 pub mod arrange;
 pub mod audio_engine;
 pub mod audio_file;
+pub mod audio_match;
 pub mod audio_trim;
 pub mod backup;
 pub mod browser;
@@ -42,5 +43,6 @@ pub mod rename_plan;
 pub mod renamer;
 pub mod same_name;
 pub mod template_engine;
+pub mod vst_inspect;
 pub mod waveform;
 pub mod words;

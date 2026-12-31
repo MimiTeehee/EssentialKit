@@ -7,8 +7,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
-    Align, ComboBox, Frame, Label, Layout, Margin, Panel, ProgressBar, RichText, ScrollArea, Sense,
-    TextEdit, Ui, vec2,
+    Align, ComboBox, Frame, Label, Layout, Margin, Panel, RichText, ScrollArea, Sense, TextEdit,
+    Ui, vec2,
 };
 
 use super::{
@@ -99,11 +99,34 @@ impl State {
         self.job.is_some()
     }
 
+    pub fn result(&self) -> Option<&AnalysisResult> {
+        self.result.as_ref()
+    }
+
+    pub fn phase(&self) -> &str {
+        &self.phase
+    }
+
+    pub fn progress(&self) -> Option<(usize, usize)> {
+        self.progress
+    }
+
     pub fn stop(&mut self) {
         if let Some(mut job) = self.job.take() {
             job.cancel();
             job.join();
         }
+    }
+
+    pub fn start_scan_with_settings(
+        &mut self,
+        settings: &crate::config::Settings,
+        ctx: &eframe::egui::Context,
+    ) {
+        let mut merged = settings.flp_scanner.clone();
+        merged.flp_dirs = settings.effective_scanner_flp_dirs();
+        merged.search_dirs = settings.effective_scanner_search_dirs();
+        self.start_scan(&merged, ctx);
     }
 
     pub fn start_scan(&mut self, cfg: &FlpScannerSettings, ctx: &eframe::egui::Context) {
@@ -157,9 +180,10 @@ impl State {
         }
     }
 
-    pub fn poll(&mut self, min_projects: usize) {
+    /// Returns `true` when a non-cancelled scan just finished and updated the fallback sample bank.
+    pub fn poll(&mut self, min_projects: usize) -> bool {
         let Some(job) = &self.job else {
-            return;
+            return false;
         };
         let mut finished = None;
         while let Ok(event) = job.events.try_recv() {
@@ -191,6 +215,8 @@ impl State {
             self.progress = None;
             self.phase.clear();
             if !result.cancelled {
+                let bank = crate::core::flp_synth::build_fallback_bank(&result);
+                crate::core::flp_synth::set_fallback_sample_bank(bank);
                 self.selected.clear();
                 for s in &result.samples {
                     if s.project_count >= min_projects && s.is_drum && s.resolved_path().is_some() {
@@ -202,8 +228,10 @@ impl State {
                     self.focused = result.samples.first().map(|s| s.key.clone());
                 }
                 self.result = Some(result);
+                return true;
             }
         }
+        false
     }
 
     fn effective_style(&self, sample: &SampleStats) -> DrumStyle {
@@ -261,11 +289,8 @@ pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                             .progress
                             .map(|(d, t)| if t == 0 { 0.0 } else { d as f32 / t as f32 })
                             .unwrap_or(0.0);
-                        ui.add(
-                            ProgressBar::new(frac)
-                                .desired_width((ui.available_width() - 90.0).max(120.0))
-                                .text(&state.phase),
-                        );
+                        let w = (ui.available_width() - 90.0).max(120.0);
+                        theme::progress_bar(ui, palette, frac, &state.phase, w);
                         if ui.button("Cancel").clicked()
                             && let Some(job) = &state.job
                         {
@@ -289,10 +314,10 @@ pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                     if primary_button(ui, palette, "Add FLP folders…").clicked() {
                         cx.actions.push(Action::ChooseFlpFolders);
                     }
-                    if !cx.settings.flp_scanner.flp_dirs.is_empty()
+                    if !cx.settings.effective_scanner_flp_dirs().is_empty()
                         && ui.button("Scan now").clicked()
                     {
-                        state.start_scan(&cx.settings.flp_scanner, ui.ctx());
+                        state.start_scan_with_settings(cx.settings, ui.ctx());
                     }
                 },
             );
@@ -387,13 +412,14 @@ fn top_controls(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
         {
             cx.actions.push(Action::ChooseFlpFolders);
         }
-        let can_scan = !scanning && !cx.settings.flp_scanner.flp_dirs.is_empty();
+        let effective_flp_dirs = cx.settings.effective_scanner_flp_dirs();
+        let can_scan = !scanning && !effective_flp_dirs.is_empty();
         if ui
             .add_enabled_ui(can_scan, |ui| primary_button(ui, palette, "Scan projects"))
             .inner
             .clicked()
         {
-            state.start_scan(&cx.settings.flp_scanner, ui.ctx());
+            state.start_scan_with_settings(cx.settings, ui.ctx());
         }
         if theme::draw_glass_capsule_button(
             ui,
@@ -456,13 +482,44 @@ fn top_controls(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
         );
     });
 
-    // Row 3: FLP folder chips.
-    if !cx.settings.flp_scanner.flp_dirs.is_empty() {
+    // Row 3: FLP folder chips (global + local).
+    if !cx.settings.global_project_folders.is_empty()
+        || !cx.settings.flp_scanner.flp_dirs.is_empty()
+    {
         let mut remove_idx = None;
+        let mut remove_global_idx = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(RichText::new("Folders").small().color(palette.muted));
+            for (idx, dir) in cx.settings.global_project_folders.iter().enumerate() {
+                let short = dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| dir.display().to_string());
+                if ui
+                    .add_enabled_ui(!scanning, |ui| {
+                        theme::draw_glass_capsule_button(
+                            ui,
+                            Some(SfSymbol::Globe),
+                            &short,
+                            24.0,
+                            false,
+                            false,
+                            palette,
+                        )
+                    })
+                    .inner
+                    .on_hover_text(format!("Global folder: {} (click to remove from Global Folders)", dir.display()))
+                    .clicked()
+                {
+                    remove_global_idx = Some(idx);
+                }
+            }
             for (idx, dir) in cx.settings.flp_scanner.flp_dirs.iter().enumerate() {
+                if cx.settings.global_project_folders.iter().any(|g| g == dir) {
+                    continue;
+                }
                 let short = dir
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -493,7 +550,7 @@ fn top_controls(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                         theme::draw_glass_capsule_button(
                             ui,
                             None,
-                            "Clear all",
+                            "Clear local",
                             24.0,
                             false,
                             false,
@@ -506,6 +563,9 @@ fn top_controls(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                 cx.settings.flp_scanner.flp_dirs.clear();
             }
         });
+        if let Some(idx) = remove_global_idx {
+            cx.settings.global_project_folders.remove(idx);
+        }
         if let Some(idx) = remove_idx {
             cx.settings.flp_scanner.flp_dirs.remove(idx);
         }

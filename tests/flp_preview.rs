@@ -230,10 +230,10 @@ fn previews_flp_with_synth_and_real_wav_controls_and_sibling_bounce() {
     assert!(harness.query_by_role_and_label(Role::Button, "Add 1 to Kit").is_none());
     assert!(harness.query_by_role_and_label(Role::Button, "Kit").is_none());
 
-    // Cycle synth timbre from Piano -> Pluck
+    // Cycle synth timbre from Piano -> Guitar
     harness.get_by_role_and_label(Role::Button, "Synth: Piano").click();
     harness.run_steps(3);
-    assert_eq!(harness.state().audio().flp_player.timbre_for(0), SynthTimbre::Pluck);
+    assert_eq!(harness.state().audio().flp_player.timbre_for(0), SynthTimbre::Guitar);
 
     // Switch to Pattern mode via segmented glass tab
     harness.get_by_role_and_label(Role::Button, "Pattern").click();
@@ -246,8 +246,8 @@ fn previews_flp_with_synth_and_real_wav_controls_and_sibling_bounce() {
     assert!(harness.state().audio().flp_player.is_channel_soloed(1));
     assert!(!harness.state().audio().flp_player.is_channel_soloed(0));
 
-    // Switch to sibling Audio Bounce tab
-    harness.get_by_role_and_label(Role::Button, "Audio Bounce").click();
+    // Switch to sibling Audio tab
+    harness.get_by_role_and_label(Role::Button, "Audio").click();
     harness.run_steps(4);
     assert_eq!(harness.state().audio().flp_player.status(), Status::Paused);
 
@@ -359,9 +359,9 @@ fn mouse(harness: &mut Harness<'_, RumbleApp>, pos: Pos2, button: PointerButton,
     harness.run_steps(1);
 }
 
-/// On the name in a row of the list. The phase in the middle has a menu of its own.
+/// On the name in a row of the list. Left has the Play button; right has the phase menu.
 fn on_row(harness: &Harness<'_, RumbleApp>, name: &str) -> Pos2 {
-    button(harness, name).rect().left_center() + vec2(20.0, 0.0)
+    button(harness, name).rect().left_center() + vec2(80.0, 0.0)
 }
 
 fn wait_for_scan(harness: &mut Harness<'_, RumbleApp>) {
@@ -395,17 +395,17 @@ fn projects_are_noted_on_and_stepped_through_while_they_play() {
     assert_eq!(harness.state().flp_manager().view(), View::Projects);
     click(&mut harness, "Scan projects");
     wait_for_scan(&mut harness);
-    harness.get_by_role_and_label(Role::ComboBox, "Order: Sort: Last changed").click();
+    harness.get_by_role_and_label(Role::ComboBox, "Order: Sort: Last modified").click();
     harness.run_steps(3);
     click(&mut harness, "Name");
 
     // The menu of the phase in a row still works, and takes this one out of the filter.
-    harness.get_by_role_and_label(Role::ComboBox, "Phase of Cedar: Idea").click();
+    harness.get_by_role_and_label(Role::ComboBox, "Phase of Cedar: Melody").click();
     harness.run_steps(3);
     click(&mut harness, "Mastering");
     assert_eq!(project(&harness, "Cedar").phase, Phase::Mastering);
     assert!(!harness.state().flp_preview().is_preview_open());
-    click(&mut harness, "Idea 4");
+    click(&mut harness, "Melody 4");
 
     // One click selects, two play.
     let row = on_row(&harness, "Amber");
@@ -456,7 +456,7 @@ fn projects_are_noted_on_and_stepped_through_while_they_play() {
     harness.run_steps(12);
     assert!(!harness.state().flp_preview().is_preview_open());
     assert_eq!(harness.state().flp_manager().view(), View::Projects);
-    harness.get_by_role_and_label(Role::Button, "Idea 2");
+    harness.get_by_role_and_label(Role::Button, "Melody 2");
     assert!(harness.query_by_role_and_label(Role::Button, "Birch").is_none());
     harness.get_by_label(&folder.join("Dune.flp").display().to_string());
     let row = on_row(&harness, "Dune");
@@ -615,6 +615,9 @@ fn nothing_that_was_typed_beside_the_browser_gets_lost() {
     harness.event(Event::Text("amb".to_owned()));
     harness.run_steps(3);
     assert!(harness.query_by_role_and_label(Role::Button, "Birch").is_none());
+    let notes = harness.get_by_role_and_label(Role::MultilineTextInput, "Notes");
+    notes.scroll_to_me();
+    harness.run_steps(5);
     harness.get_by_role_and_label(Role::MultilineTextInput, "Notes").click();
     harness.run_steps(3);
     harness.key_press(Key::Escape);
@@ -681,7 +684,7 @@ fn both_views_and_the_window_fit_into_small_windows() {
         let row = on_row(&harness, long);
         mouse(&mut harness, row, PointerButton::Primary, 2);
         wait_for_project(&mut harness, long);
-        assert_eq!(project(&harness, long).phase, Phase::Idea);
+        assert_eq!(project(&harness, long).phase, Phase::Melody);
         click(&mut harness, "Notes");
         click(&mut harness, "Mixing");
         assert_eq!(project(&harness, long).phase, Phase::Mixing);

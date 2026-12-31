@@ -43,13 +43,14 @@ impl Module {
     ];
 
     pub const fn is_fl_project(self) -> bool {
-        matches!(self, Self::FlpScanner | Self::FlpOrganizer | Self::FlpManager)
+        matches!(self, Self::FlpOrganizer | Self::FlpManager)
     }
 
     pub const fn is_kit_maker(self) -> bool {
         matches!(
             self,
-            Self::Library
+            Self::FlpScanner
+                | Self::Library
                 | Self::AudioPreview
                 | Self::BulkRenamer
                 | Self::FolderBuilder

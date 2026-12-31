@@ -2,9 +2,7 @@
 
 use std::{cmp::Reverse, collections::HashSet};
 
-use eframe::egui::{
-    Align, Context, Label, Layout, ProgressBar, RichText, ScrollArea, Sense, Ui, vec2,
-};
+use eframe::egui::{Align, Context, Label, Layout, RichText, ScrollArea, Sense, Ui, vec2};
 
 use super::{
     Action, PageContext,
@@ -207,7 +205,8 @@ fn progress(ui: &mut Ui, palette: Palette, search: &Search) {
     let part = progress.done as f32 / progress.total.max(1) as f32;
     let what = if progress.comparing { "Comparing sounds" } else { "Reading samples" };
     ui.label(format!("{what}: {} of {}", progress.done, progress.total));
-    ui.add(ProgressBar::new(part).fill(palette.accent));
+    let w = ui.available_width();
+    theme::progress_bar(ui, palette, part, "", w);
     ui.add_space(8.0);
 }
 

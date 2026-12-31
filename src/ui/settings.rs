@@ -5,7 +5,9 @@
 use eframe::egui::{CollapsingHeader, ComboBox, Grid, Id, Label, Margin, RichText, TextEdit, Ui};
 
 use super::{
-    Action, PageContext, glass, shortcuts,
+    Action, PageContext, glass,
+    sf_svg::SfSymbol,
+    shortcuts,
     templates::Names,
     theme::{self, Palette},
     widgets::{
@@ -20,6 +22,7 @@ use crate::{
         module::Module,
         template_engine::BUILT_IN,
     },
+    utils::{filesystem, fl_startup},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -95,6 +98,7 @@ fn tabs(ui: &mut Ui, palette: Palette, current: &mut Tab) {
 
 fn general_tab(ui: &mut Ui, cx: &mut PageContext<'_>) {
     appearance_and_startup(ui, cx);
+    global_folders(ui, cx);
     audio(ui, cx);
     drumkits_and_export(ui, cx);
     advanced_disclosure(ui, cx.palette, "settings_general_advanced", |ui| {
@@ -181,6 +185,141 @@ fn appearance_and_startup(ui: &mut Ui, cx: &mut PageContext<'_>) {
             cx.palette,
         )
         .on_hover_text("When off, EssentialKit opens on the Dashboard.");
+
+        let fl_hint = fl_startup::detect_fl_studio_exe().map_or_else(
+            || "FL Studio not detected — checks automatically once installed.".to_owned(),
+            |p| format!("Detected: {}", p.display()),
+        );
+        theme::draw_pill_toggle(
+            ui,
+            Id::unique("set_launch_fl"),
+            "Start EssentialKit when FL Studio opens",
+            &mut cx.settings.launch_with_fl_studio,
+            cx.palette,
+        )
+        .on_hover_text(format!(
+            "Opt-in background watcher that opens EssentialKit whenever FL Studio launches. {fl_hint}"
+        ));
+
+        let oe_hint = filesystem::find_open_explorer_exe().map_or_else(
+            || "OpenPilot / OpenExplorer not found — falls back to Windows Explorer.".to_owned(),
+            |p| format!("Detected: {}", p.display()),
+        );
+        theme::draw_pill_toggle(
+            ui,
+            Id::unique("set_use_oe"),
+            "Open folders with OpenPilot / OpenExplorer",
+            &mut cx.settings.use_open_explorer,
+            cx.palette,
+        )
+        .on_hover_text(oe_hint);
+    });
+}
+
+fn global_folders(ui: &mut Ui, cx: &mut PageContext<'_>) {
+    let palette = cx.palette;
+    card(ui, palette, |ui| {
+        section_title(ui, palette, "Global Folders");
+        ui.label(
+            RichText::new(
+                "Shared across Manager, Scanner, Organizer, and Folders view across the whole app.",
+            )
+            .color(palette.muted),
+        );
+        ui.add_space(4.0);
+
+        ui.label(RichText::new("Project folders").font(theme::strong(13.5)));
+        if !cx.settings.global_project_folders.is_empty() {
+            let mut remove_idx = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (idx, dir) in cx.settings.global_project_folders.iter().enumerate() {
+                    let full = dir.display().to_string();
+                    let short = dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| full.clone());
+                    if theme::draw_glass_capsule_button(
+                        ui,
+                        Some(SfSymbol::Xmark),
+                        &short,
+                        24.0,
+                        false,
+                        false,
+                        palette,
+                    )
+                    .on_hover_text(format!("{full} (click to remove)"))
+                    .clicked()
+                    {
+                        remove_idx = Some(idx);
+                    }
+                }
+            });
+            if let Some(idx) = remove_idx {
+                cx.settings.global_project_folders.remove(idx);
+            }
+        }
+        if theme::draw_glass_capsule_button(
+            ui,
+            Some(SfSymbol::Plus),
+            "Add project folder…",
+            28.0,
+            false,
+            false,
+            palette,
+        )
+        .clicked()
+        {
+            cx.actions.push(Action::ChooseGlobalProjectFolders);
+        }
+
+        ui.add_space(6.0);
+        ui.label(RichText::new("Sample / drumkit folders").font(theme::strong(13.5)));
+        if !cx.settings.global_sample_folders.is_empty() {
+            let mut remove_idx = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (idx, dir) in cx.settings.global_sample_folders.iter().enumerate() {
+                    let full = dir.display().to_string();
+                    let short = dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| full.clone());
+                    if theme::draw_glass_capsule_button(
+                        ui,
+                        Some(SfSymbol::Xmark),
+                        &short,
+                        24.0,
+                        false,
+                        false,
+                        palette,
+                    )
+                    .on_hover_text(format!("{full} (click to remove)"))
+                    .clicked()
+                    {
+                        remove_idx = Some(idx);
+                    }
+                }
+            });
+            if let Some(idx) = remove_idx {
+                cx.settings.global_sample_folders.remove(idx);
+            }
+        }
+        if theme::draw_glass_capsule_button(
+            ui,
+            Some(SfSymbol::Plus),
+            "Add sample folder…",
+            28.0,
+            false,
+            false,
+            palette,
+        )
+        .clicked()
+        {
+            cx.actions.push(Action::ChooseGlobalSampleFolders);
+        }
     });
 }
 

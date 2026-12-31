@@ -54,6 +54,12 @@ pub enum Pick {
     FlpOrganizerInbox,
     /// Subfolder to exclude from Organizer scanning & moves.
     FlpOrganizerExclude(Option<PathBuf>),
+    /// Global project folders shared across Manager, Scanner, Organizer, and Folders view.
+    GlobalProjectFolders,
+    /// Global sample/drumkit folders shared across Scanner and FLP Preview resolver.
+    GlobalSampleFolders,
+    /// Finished WAV/MP3/FLAC export to link to a project.
+    ProjectAudio(PathBuf),
     /// Folders with projects of any DAW for the Manager.
     ProjectFolders,
     /// Extra sample/drum search folder for resolving moved `.flp` samples.
@@ -211,6 +217,20 @@ fn show(dialog: FileDialog, pick: &Pick) -> Vec<PathBuf> {
         Pick::FlpOrganizerExclude(start) => starting(dialog, start.as_deref())
             .set_title("Choose subfolder to exclude")
             .pick_folder()
+            .into_iter()
+            .collect(),
+        Pick::GlobalProjectFolders => dialog
+            .set_title("Add global project folders")
+            .pick_folders()
+            .unwrap_or_default(),
+        Pick::GlobalSampleFolders => dialog
+            .set_title("Add global sample / drumkit folders")
+            .pick_folders()
+            .unwrap_or_default(),
+        Pick::ProjectAudio(_) => dialog
+            .set_title("Import finished audio export")
+            .add_filter("Audio files", &["wav", "mp3", "flac", "ogg", "aiff", "aif"])
+            .pick_file()
             .into_iter()
             .collect(),
         Pick::ProjectFolders => {

@@ -10,19 +10,30 @@ pub struct ExternalDragOutcome {
     pub moved: bool,
 }
 
-/// Filters `paths` to existing filesystem items and deduplicates case-insensitively.
+/// Filters `paths` to existing filesystem items, canonicalizes and strips Windows `\\?\`
+/// verbatim prefixes so Win32 `SHParseDisplayName` succeeds across all drop targets
+/// (Discord, FL Studio, Explorer), and deduplicates case-insensitively.
 pub fn sanitize_drag_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::with_capacity(paths.len());
     for p in paths {
         if p.as_os_str().is_empty() || !p.exists() {
             continue;
         }
-        let key = p.to_string_lossy();
+        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        let cleaned = {
+            let s = canon.to_string_lossy().replace('/', "\\");
+            if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                PathBuf::from(format!(r"\\{unc}"))
+            } else {
+                PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
+            }
+        };
+        let key = cleaned.to_string_lossy();
         if !out
             .iter()
             .any(|existing: &PathBuf| existing.to_string_lossy().eq_ignore_ascii_case(&key))
         {
-            out.push(p.clone());
+            out.push(cleaned);
         }
     }
     out
@@ -64,8 +75,8 @@ mod win_dnd {
             System::{
                 Com::{CoTaskMemFree, IDataObject},
                 Ole::{
-                    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DoDragDrop,
-                    IDropSource, IDropSource_Vtbl, OleInitialize,
+                    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DoDragDrop, IDropSource,
+                    IDropSource_Vtbl, OleInitialize,
                 },
                 SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS},
             },
@@ -208,12 +219,11 @@ mod win_dnd {
                 let hr = DoDragDrop(
                     &data_obj,
                     &drop_source,
-                    DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+                    DROPEFFECT_COPY | DROPEFFECT_LINK,
                     &mut effect,
                 );
                 let dropped = hr == DRAGDROP_S_DROP && effect.0 != 0;
-                let moved = dropped && (effect.0 & DROPEFFECT_MOVE.0) != 0;
-                ExternalDragOutcome { dropped, moved }
+                ExternalDragOutcome { dropped, moved: false }
             } else {
                 ExternalDragOutcome::default()
             };

@@ -15,7 +15,7 @@ use flate2::read::{GzDecoder, ZlibDecoder};
 use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
-use super::flp_parser::parse_flp;
+use super::{flp_midi, flp_parser::parse_flp_full, flp_sounds};
 
 /// No more than this is read of a file, also after unpacking it.
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
@@ -117,16 +117,51 @@ pub fn read(path: &Path) -> Metadata {
         .unwrap_or_default()
 }
 
+/// Normalizes `"C# min"` / `"F maj"` to `"C# minor"` / `"F major"`.
+pub fn normalize_long_key(short: &str) -> String {
+    if let Some(root) = short.strip_suffix(" min") {
+        format!("{root} minor")
+    } else if let Some(root) = short.strip_suffix(" maj") {
+        format!("{root} major")
+    } else {
+        short.to_owned()
+    }
+}
+
+/// Reads an FL Studio `.flp` safely for the Manager, returning parsed metadata
+/// plus the full `FlpProject` when readable.
+pub fn read_flp_full_safe(path: &Path) -> Option<(Metadata, super::flp_parser::FlpProject)> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let project = parse_flp_full(path);
+        if project.parse_error.is_some() {
+            return None;
+        }
+        let sounds = flp_sounds::pick(&project);
+        let key = flp_sounds::musical_key(&project, &sounds).map(|k| normalize_long_key(&k));
+        let meta = Metadata {
+            bpm: project.tempo_bpm.and_then(tempo),
+            key,
+            version: version(&project.fl_version),
+        };
+        Some((meta, project))
+    }))
+    .unwrap_or_else(|_| {
+        tracing::error!(path = %path.display(), "the FLP reader panicked");
+        None
+    })
+}
+
 fn parse(path: &Path) -> Option<Metadata> {
     let ending = ending(path);
     match ending.as_str() {
         "flp" => {
-            let project = parse_flp(path);
-            return Some(Metadata {
-                bpm: project.tempo_bpm.and_then(tempo),
-                key: None,
-                version: version(&project.fl_version),
-            });
+            return read_flp_full_safe(path).map(|(meta, _)| meta);
+        }
+        "mid" | "midi" => {
+            let file = File::open(path).ok()?;
+            let data = bytes(file)?;
+            let (bpm, key) = flp_midi::read_midi_metadata(&data);
+            return Some(Metadata { bpm: bpm.and_then(tempo), key, version: None });
         }
         "logicx" => return Some(logic(path)),
         "als" | "cpr" | "npr" | "rpp" | "song" | "bwproject" | "xrns" | "mmp" | "mmpz"

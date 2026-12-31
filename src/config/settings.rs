@@ -175,13 +175,19 @@ impl Default for FlpScannerSettings {
     }
 }
 
-/// Where the Manager looks for projects.
+/// Where the Manager looks for projects, plus user-configured tags and hidden pills.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FlpManagerSettings {
     pub folders: Vec<PathBuf>,
     /// File endings without a dot that count as projects too.
     pub types: Vec<String>,
+    /// User-defined custom project tags (beyond the built-in workflow phases).
+    pub custom_tags: Vec<String>,
+    /// Built-in phases hidden from the Manager filter bar and quick selector.
+    pub hidden_phases: Vec<crate::core::flp_manager::Phase>,
+    /// Custom tags hidden from the Manager filter bar.
+    pub hidden_tags: Vec<String>,
 }
 
 /// User preferences, stored as TOML. Missing keys take their default, so older
@@ -226,6 +232,14 @@ pub struct Settings {
     pub export_folder: Option<PathBuf>,
     /// Where manual backup ZIPs go. `None` is [`AppPaths::backups_dir`](super::AppPaths).
     pub backup_folder: Option<PathBuf>,
+    /// Global project folders shared across Manager, Scanner, Organizer, and Folders view.
+    pub global_project_folders: Vec<PathBuf>,
+    /// Global sample/drumkit folders shared across Scanner and FLP Preview resolver.
+    pub global_sample_folders: Vec<PathBuf>,
+    /// Opt-in background watcher that launches EssentialKit when FL Studio starts.
+    pub launch_with_fl_studio: bool,
+    /// Open folders and reveal files in OpenPilot / OpenExplorer when installed.
+    pub use_open_explorer: bool,
     pub flp_scanner: FlpScannerSettings,
     pub flp_manager: FlpManagerSettings,
     pub nfo: NfoSettings,
@@ -260,6 +274,10 @@ impl Default for Settings {
             live_kit_sync: true,
             export_folder: None,
             backup_folder: None,
+            global_project_folders: Vec::new(),
+            global_sample_folders: Vec::new(),
+            launch_with_fl_studio: false,
+            use_open_explorer: true,
             flp_scanner: FlpScannerSettings::default(),
             flp_manager: FlpManagerSettings::default(),
             nfo: NfoSettings::default(),
@@ -308,6 +326,44 @@ impl Settings {
 
     pub fn forget_project(&mut self, file: &Path) {
         self.recent_projects.retain(|recent| recent != file);
+    }
+
+    fn merge_dirs_dedup(lists: &[&[PathBuf]]) -> Vec<PathBuf> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for list in lists {
+            for dir in *list {
+                let key = dir.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+                if !key.is_empty() && seen.insert(key) {
+                    out.push(dir.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Global project folders merged with Manager-specific folders (globals first).
+    pub fn effective_project_folders(&self) -> Vec<PathBuf> {
+        Self::merge_dirs_dedup(&[&self.global_project_folders, &self.flp_manager.folders])
+    }
+
+    /// Global project folders merged with Scanner-specific FLP folders (globals first).
+    pub fn effective_scanner_flp_dirs(&self) -> Vec<PathBuf> {
+        Self::merge_dirs_dedup(&[&self.global_project_folders, &self.flp_scanner.flp_dirs])
+    }
+
+    /// Global sample/drumkit folders merged with Scanner-specific search folders (globals first).
+    pub fn effective_scanner_search_dirs(&self) -> Vec<PathBuf> {
+        Self::merge_dirs_dedup(&[&self.global_sample_folders, &self.flp_scanner.search_dirs])
+    }
+
+    /// All configured project roots across Global, Manager, and Scanner.
+    pub fn effective_all_project_roots(&self) -> Vec<PathBuf> {
+        Self::merge_dirs_dedup(&[
+            &self.global_project_folders,
+            &self.flp_manager.folders,
+            &self.flp_scanner.flp_dirs,
+        ])
     }
 
     /// Never fails: a missing file means first run, and an unreadable one falls
@@ -458,5 +514,29 @@ mod tests {
         assert_eq!(settings.sidebar_width, Settings::SIDEBAR_MAX);
         assert_eq!(settings.window, WindowSettings::default());
         assert_eq!(settings.audio, AudioSettings { volume: 100, play_on_select: true });
+    }
+
+    #[test]
+    fn global_folders_merge_and_dedup_case_insensitively() {
+        let mut s = Settings::default();
+        s.global_project_folders = vec![PathBuf::from(r"C:\Beats")];
+        s.flp_manager.folders = vec![PathBuf::from(r"c:/beats/"), PathBuf::from(r"D:\Other")];
+        s.flp_scanner.flp_dirs = vec![PathBuf::from(r"C:\beats"), PathBuf::from(r"E:\Archive")];
+        assert_eq!(
+            s.effective_project_folders(),
+            vec![PathBuf::from(r"C:\Beats"), PathBuf::from(r"D:\Other")]
+        );
+        assert_eq!(
+            s.effective_scanner_flp_dirs(),
+            vec![PathBuf::from(r"C:\Beats"), PathBuf::from(r"E:\Archive")]
+        );
+        assert_eq!(
+            s.effective_all_project_roots(),
+            vec![
+                PathBuf::from(r"C:\Beats"),
+                PathBuf::from(r"D:\Other"),
+                PathBuf::from(r"E:\Archive"),
+            ]
+        );
     }
 }

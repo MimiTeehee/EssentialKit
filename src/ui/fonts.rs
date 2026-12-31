@@ -20,9 +20,15 @@ const TEXT: [&str; 7] = ["regular", "book", "", "light", "extralight", "bold", "
 const STRONG: [&str; 6] = ["bold", "extrabold", "heavy", "black", "regular", ""];
 
 /// Windows fallback fonts for CJK, aesthetic Unicode punctuation, and symbols
-/// (matching OpenSound & OpenExplorer).
-const FALLBACKS: [&str; 5] =
-    ["YuGothM.ttc", "meiryo.ttc", "msyh.ttc", "malgun.ttf", "seguisym.ttf"];
+/// (matching OpenSound & OpenExplorer; Hiragino Sans GB leads for Japanese).
+const FALLBACKS: [&str; 6] = [
+    "hiragino-sans-gb.otf",
+    "YuGothM.ttc",
+    "meiryo.ttc",
+    "msyh.ttc",
+    "malgun.ttf",
+    "seguisym.ttf",
+];
 
 /// The names of the Nexa files in use, for the settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -144,13 +150,14 @@ pub fn install(ctx: &Context, places: &[PathBuf]) -> Found {
     }
     // Last: CJK, aesthetic Unicode punctuation, and symbols (e.g. Japanese kit names,
     // full-width stars, and egui's color-copy icon) across proportional, strong, and monospace.
-    if let Some(folder) = std::env::var_os("WINDIR").map(|dir| PathBuf::from(dir).join("Fonts")) {
-        for file in FALLBACKS {
-            if let Some(bytes) = read(&folder.join(file)) {
+    for file in FALLBACKS {
+        for place in places {
+            if let Some(bytes) = read(&place.join(file)) {
                 fonts.font_data.insert(file.to_owned(), Arc::new(FontData::from_owned(bytes)));
                 for family in [FontFamily::Proportional, strong_family(), FontFamily::Monospace] {
                     fonts.families.entry(family).or_default().push(file.to_owned());
                 }
+                break;
             }
         }
     }

@@ -18,35 +18,63 @@ const NAMES: &[(Option<SynthTimbre>, &[&str])] = &[
         Some(SynthTimbre::Piano),
         &[
             "piano*",
-            "epiano",
-            "keys",
             "keyscape",
+            "keys",
             "keyboard*",
-            "rhodes",
-            "wurli*",
-            "ep",
             "the grand",
             "grandeur",
             "the giant",
             "ivory",
             "noire",
+            "alicia*",
+            "maverick",
+            "gentleman",
+            "hammersmith*",
             "una corda",
             "ravenscroft",
             "steinway",
             "upright",
+            "upright pno",
+            "pno",
+        ],
+    ),
+    (
+        Some(SynthTimbre::Keys),
+        &[
+            "epiano",
+            "e piano",
+            "electric piano",
+            "rhodes",
+            "wurli*",
+            "ep",
+            "key",
+            "ky",
+            "vep",
+            "tine",
+            "tines",
+            "suitcase",
+            "mkii",
+            "mk2",
+            "elektrik",
+            "fm tines*",
+            "stage 73*",
+            "scarbee mark*",
+            "scarbee a*",
             "lounge lizard",
             "clav",
             "clavinet",
-            "organ",
-            "organs",
-            "hammond",
         ],
+    ),
+    (
+        Some(SynthTimbre::Organ),
+        &["organ", "organs", "hammond", "vintage organs", "b3", "accordion*", "harmonica*"],
     ),
     (
         Some(SynthTimbre::Strings),
         &[
             "string",
             "strings",
+            "sostrings",
             "orchestra*",
             "symphon*",
             "philharmon*",
@@ -58,13 +86,56 @@ const NAMES: &[(Option<SynthTimbre>, &[&str])] = &[
             "cello*",
             "celli",
             "mellotron",
-            "choir*",
-            "pad",
-            "pads",
+        ],
+    ),
+    (
+        Some(SynthTimbre::Brass),
+        &[
             "brass",
+            "sobrass",
             "horn",
             "horns",
+            "session horns*",
+            "sax*",
+            "trumpet*",
+            "tps",
+            "trombone*",
+            "tuba",
+            "tenor",
+            "alto",
+            "bari",
+            "sforzando",
         ],
+    ),
+    (
+        Some(SynthTimbre::Flute),
+        &[
+            "flute*",
+            "panflute*",
+            "reed*",
+            "oboe*",
+            "clarinet*",
+            "recorder*",
+            "fagotto*",
+            "synfagotto*",
+            "sowoodwinds",
+            "woodwind*",
+            "piccolo*",
+            "pan flute*",
+            "ocarina",
+        ],
+    ),
+    (
+        Some(SynthTimbre::Choir),
+        &["choir*", "vox", "vocal*", "kwaya", "vocalise", "exhale", "chant"],
+    ),
+    (
+        Some(SynthTimbre::Pad),
+        &["pad", "pads", "pd", "chord", "chords", "swelly", "atmo*", "atmosphere", "ambient", "texture*"],
+    ),
+    (
+        Some(SynthTimbre::Sub808),
+        &["808", "808s", "spinz 808*", "zay 808*"],
     ),
     (
         Some(SynthTimbre::Bass),
@@ -72,14 +143,20 @@ const NAMES: &[(Option<SynthTimbre>, &[&str])] = &[
             "bass",
             "bassline*",
             "synthbass",
-            "808",
-            "808 kick",
+            "ba",
+            "bs",
             "sub",
             "subs",
             "subbass",
             "sublab",
             "subboombass",
             "reese*",
+            "reece*",
+            "fretless",
+            "slap",
+            "fingered",
+            "wobble",
+            "growl",
             "trilian",
             "trilogy",
             "boobass",
@@ -87,31 +164,120 @@ const NAMES: &[(Option<SynthTimbre>, &[&str])] = &[
             "phoscyon",
             "contrabass",
             "bass guitar",
+            "ample bass*",
+            "scarbee rickenbacker*",
+            "scarbee jay*",
+            "scarbee mm*",
+            "scarbee pre*",
+            "prime bass",
+            "trk 01 bass",
+            "substance bass",
             "bass pluck",
             "bass lead",
             "bass keys",
             "bass pad",
         ],
     ),
-    (Some(SynthTimbre::Lead), &["lead", "leads", "sax*", "trumpet*"]),
+    (
+        Some(SynthTimbre::Guitar),
+        &[
+            "ample guitar*",
+            "agm",
+            "agl",
+            "agp",
+            "agt",
+            "agtc",
+            "agsc",
+            "agpf",
+            "aglp",
+            "agsh",
+            "age",
+            "agf",
+            "agg",
+            "guitar*",
+            "gtr",
+            "odin*",
+            "shreddage*",
+            "strummed acoustic*",
+            "picked acoustic*",
+            "electric sunburst*",
+            "electric mint*",
+            "electric vintage*",
+            "session guitarist*",
+            "evolution guitar*",
+            "strat*",
+            "telecaster*",
+            "les paul*",
+            "nylon*",
+        ],
+    ),
+    (
+        Some(SynthTimbre::Lead),
+        &[
+            "lead",
+            "leads",
+            "ld",
+            "sy",
+            "syn",
+            "synth",
+            "synths",
+            "polysynth",
+            "monosynth",
+            "poly",
+            "supersaw",
+            "saw",
+            "saws",
+            "rezsaw",
+            "sine",
+            "sqr",
+            "square",
+            "pulse",
+            "pls",
+            "pwm",
+            "pw",
+            "acid",
+            "303",
+            "solo",
+            "screamer",
+            "super audio cart",
+        ],
+    ),
+    (
+        Some(SynthTimbre::Mallet),
+        &[
+            "mallet*",
+            "kalimba*",
+            "vibraphone*",
+            "vibe",
+            "vibes",
+            "xylophone*",
+            "marimba*",
+            "steel drum*",
+            "steelpan",
+            "steel pan",
+        ],
+    ),
     (
         Some(SynthTimbre::Pluck),
         &[
             "pluck*",
+            "pl",
+            "plk",
+            "plucked",
             "arp",
             "arps",
-            "guitar*",
-            "gtr",
             "harp",
             "harps",
             "harpsichord*",
-            "kalimba*",
             "koto",
             "sitar*",
             "banjo*",
             "ukulele*",
             "mandolin*",
             "shamisen",
+            "cimbalom*",
+            "dulcimer*",
+            "zither*",
             "pizzicato",
             "pizz",
         ],
@@ -120,7 +286,10 @@ const NAMES: &[(Option<SynthTimbre>, &[&str])] = &[
         Some(SynthTimbre::Bell),
         &[
             "bell",
-            "bells",
+            "bells*",
+            "sbell*",
+            "bl",
+            "tubular*",
             "glock*",
             "celesta*",
             "celeste",
@@ -128,13 +297,6 @@ const NAMES: &[(Option<SynthTimbre>, &[&str])] = &[
             "chimes",
             "music box",
             "musicbox",
-            "flute*",
-            "vibraphone*",
-            "xylophone*",
-            "marimba*",
-            "steel drum*",
-            "steelpan",
-            "steel pan",
             "cowbell",
             "cowbells",
         ],
@@ -151,6 +313,12 @@ const NAMES: &[(Option<SynthTimbre>, &[&str])] = &[
             "battery",
             "fpc",
             "ezdrummer*",
+            "drummer*",
+            "damage",
+            "action strikes",
+            "symphony series percussion*",
+            "taiko*",
+            "timpani*",
             "bfd",
             "microtonic",
             "punchbox",
@@ -306,15 +474,240 @@ fn sum<'a>(weights: impl Iterator<Item = &'a [f64; 12]>) -> [f64; 12] {
     weights.fold([0.0; 12], |sum, w| std::array::from_fn(|i| sum[i] + w[i]))
 }
 
-/// The sound that the name of the channel tells, or else that of its plugin or its sample.
-fn name_of(ch: &FlpChannel) -> Option<SynthTimbre> {
-    names(ch).into_iter().find_map(sound_in_name)
+/// Returns true when the plugin is an Ample Guitar VST (excluding Ample Bass).
+fn is_ample_guitar(plugin_name: &str) -> bool {
+    let lower = plugin_name.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains("bass") {
+        return false;
+    }
+    if lower.contains("ample guitar") {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "agm" | "agl" | "agp" | "agt" | "agtc" | "agsc" | "agpf" | "aglp" | "agsh" | "age" | "agf" | "agg"
+    )
 }
 
-fn names(ch: &FlpChannel) -> [&str; 3] {
+/// True when a channel's display name looks like an unedited plugin/generic name
+/// (e.g. `"Purity"`, `"Purity #2"`, `"Pianoteq 6 (64-bit)"`, `"Channel 3"`).
+fn is_default_channel_name(ch: &FlpChannel) -> bool {
+    let raw = ch.name.trim();
+    if raw.is_empty() {
+        return true;
+    }
+    let ch_norm = normalize_plugin_label(raw);
+    if ch_norm.is_empty() || ch_norm == "channel" || ch_norm == "sampler" {
+        return true;
+    }
+    let pl_norm = normalize_plugin_label(&ch.plugin_name);
+    if !pl_norm.is_empty() && (ch_norm == pl_norm || ch_norm.starts_with(&pl_norm)) {
+        return true;
+    }
+    false
+}
+
+fn normalize_plugin_label(s: &str) -> String {
+    let mut t = s.to_ascii_lowercase();
+    for strip in ["(64-bit)", "(64 bit)", "64-bit", "64bit", "vst3", "vst2", "_x64", "x64", "portable"]
+    {
+        t = t.replace(strip, " ");
+    }
+    // Strip trailing `#N` instance suffixes and punctuation/whitespace.
+    if let Some((head, tail)) = t.rsplit_once('#')
+        && tail.trim().chars().all(|c| c.is_ascii_digit())
+    {
+        t = head.to_owned();
+    }
+    t.chars().filter(|c| c.is_ascii_alphabetic()).collect()
+}
+
+fn preset_sound(preset: &str, plugin_name: &str) -> Option<SynthTimbre> {
+    if let Some(t) = preset_prefix_timbre(preset) {
+        if let Some(specific) = sound_in_name(preset) {
+            return Some(specific);
+        }
+        return Some(t);
+    }
+    if let Some(t) = sound_in_name(preset) {
+        return Some(t);
+    }
+    if plugin_name.to_ascii_lowercase().contains("purity") {
+        return purity_preset_timbre(preset);
+    }
+    None
+}
+
+/// Parses Serum / Sylenth1 / Spire style shorthand category prefixes and bracket/underscore tags
+/// (e.g. `"SY - Dotted Flicker"`, `"71. PL Expectation"`, `"Kazuma_BS_Reese"`, `"PD Whisper [FN]"`).
+fn preset_prefix_timbre(preset: &str) -> Option<SynthTimbre> {
+    let map_tok = |tok: &str| -> Option<SynthTimbre> {
+        match tok {
+            "sy" | "syn" | "synth" | "ld" | "lead" => Some(SynthTimbre::Lead),
+            "pl" | "plk" | "pluck" | "ar" | "arp" | "sq" | "seq" => Some(SynthTimbre::Pluck),
+            "pd" | "pad" | "at" | "atm" | "chd" | "chord" => Some(SynthTimbre::Pad),
+            "ba" | "bs" | "bass" => Some(SynthTimbre::Bass),
+            "808" => Some(SynthTimbre::Sub808),
+            "ky" | "key" | "keys" | "ep" | "vep" => Some(SynthTimbre::Keys),
+            "pn" | "pno" | "piano" => Some(SynthTimbre::Piano),
+            "bl" | "bell" => Some(SynthTimbre::Bell),
+            "gt" | "gtr" => Some(SynthTimbre::Guitar),
+            "br" | "brs" => Some(SynthTimbre::Brass),
+            "fl" | "flt" => Some(SynthTimbre::Flute),
+            "st" | "str" => Some(SynthTimbre::Strings),
+            "or" | "org" => Some(SynthTimbre::Organ),
+            "ch" | "chr" | "vx" | "vox" => Some(SynthTimbre::Choir),
+            "ml" | "mal" => Some(SynthTimbre::Mallet),
+            "dr" | "drm" | "kit" => Some(SynthTimbre::Drumkit),
+            _ => None,
+        }
+    };
+
+    let lower = preset.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+
+    // 1. Check explicit bracketed tags like `[BASS]`, `[PL]`, `[SY]`.
+    let mut rest = lower.as_str();
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find(']') else { break };
+        let inner = after[..close].trim();
+        if let Some(t) = map_tok(inner) {
+            return Some(t);
+        }
+        rest = &after[close + 1..];
+    }
+
+    // 2. Strip leading track numbers (`"71. "`, `"01 - "`, `"004 "`) and leading `[TAG] `.
+    let mut s = lower.as_str();
+    loop {
+        s = s.trim_start();
+        let after_digits = s.trim_start_matches(|c: char| c.is_ascii_digit());
+        if after_digits.len() < s.len() {
+            let trimmed = after_digits.trim_start_matches(['.', '-', '_', ' ', ':']);
+            if trimmed.len() < after_digits.len() {
+                s = trimmed;
+                continue;
+            }
+        }
+        if let Some(after_open) = s.strip_prefix('[')
+            && let Some(close) = after_open.find(']')
+        {
+            s = after_open[close + 1..].trim_start_matches(['-', '_', ' ', ':']);
+            continue;
+        }
+        break;
+    }
+
+    // 3. Check leading token before separator.
+    let first_tok = s.split([' ', '-', '_', ':', '.', ']', ')']).next().unwrap_or("");
+    if let Some(t) = map_tok(first_tok) {
+        return Some(t);
+    }
+
+    // 4. Check underscore-delimited internal category tags (e.g. `"Kazuma_BS_Reese"`, `"spire_ld_4"`).
+    for part in s.split('_').skip(1) {
+        let tok = part.trim();
+        if let Some(t) = map_tok(tok) {
+            return Some(t);
+        }
+    }
+    None
+}
+
+/// Curated mapping for well-known SonicCat Purity factory presets whose names don't
+/// directly contain an instrument keyword.
+fn purity_preset_timbre(preset: &str) -> Option<SynthTimbre> {
+    let lower = preset.trim().to_ascii_lowercase();
+    let has = |list: &[&str]| list.iter().any(|needle| lower.contains(needle));
+    if has(&[
+        "1st impression",
+        "air in dimension",
+        "late shine",
+        "slow 5th",
+        "rainy silktek",
+        "fairytek",
+        "pantasia",
+        "morning star",
+        "autumn",
+        "lovely japanese girl",
+    ]) {
+        return Some(SynthTimbre::Pad);
+    }
+    if has(&[
+        "pw for president",
+        "why va",
+        "super jp",
+        "fat draken",
+        "lucky emerson",
+        "glide gas",
+        "analogus",
+        "nitro",
+        "hysteria",
+        "temp 1osc",
+        "temp 2osc",
+    ]) {
+        return Some(SynthTimbre::Lead);
+    }
+    if has(&["legato hall", "short section"]) {
+        return Some(SynthTimbre::Strings);
+    }
+    if has(&["gbsn pha", "mute & harm", "clean pha dly"]) {
+        return Some(SynthTimbre::Guitar);
+    }
+    if has(&["dew drops"]) {
+        return Some(SynthTimbre::Bell);
+    }
+    if has(&["o-wa"]) {
+        return Some(SynthTimbre::Choir);
+    }
+    if has(&["naruse attack"]) {
+        return Some(SynthTimbre::Pluck);
+    }
+    None
+}
+
+/// The sound that the name of the channel tells, or else its preset, library, plugin, or sample.
+/// When the channel still has its default/plugin name, the loaded preset & library take priority
+/// (e.g. Purity `"Simple Saw"` -> `Lead`, Pianoteq `"Concert Harp Recording"` -> `Pluck`).
+fn name_of(ch: &FlpChannel) -> Option<SynthTimbre> {
+    if is_ample_guitar(&ch.plugin_name) {
+        return Some(SynthTimbre::Guitar);
+    }
     let file = ch.sample_path.rsplit(['/', '\\']).next().unwrap_or("");
     let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
-    [&ch.name, &ch.plugin_name, stem]
+    let preset = ch.preset_name.as_deref().unwrap_or("");
+    let lib = ch.library_name.as_deref().unwrap_or("");
+
+    if is_default_channel_name(ch) {
+        return preset_sound(preset, &ch.plugin_name)
+            .or_else(|| sound_in_name(lib))
+            .or_else(|| preset_prefix_timbre(lib))
+            .or_else(|| sound_in_name(&ch.name))
+            .or_else(|| sound_in_name(&ch.plugin_name))
+            .or_else(|| sound_in_name(stem));
+    }
+
+    sound_in_name(&ch.name)
+        .or_else(|| preset_sound(preset, &ch.plugin_name))
+        .or_else(|| sound_in_name(lib))
+        .or_else(|| preset_prefix_timbre(lib))
+        .or_else(|| sound_in_name(&ch.plugin_name))
+        .or_else(|| sound_in_name(stem))
+}
+
+fn names(ch: &FlpChannel) -> [&str; 5] {
+    let file = ch.sample_path.rsplit(['/', '\\']).next().unwrap_or("");
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    [
+        &ch.name,
+        ch.preset_name.as_deref().unwrap_or(""),
+        ch.library_name.as_deref().unwrap_or(""),
+        &ch.plugin_name,
+        stem,
+    ]
 }
 
 /// The General MIDI key of the drum in the name of a channel, if it names a single one.
@@ -760,6 +1153,8 @@ mod tests {
             enabled: true,
             name: name.to_owned(),
             plugin_name: plugin.to_owned(),
+            preset_name: None,
+            library_name: None,
             sample_path: String::new(),
             color: None,
             note_count: 0,
@@ -848,7 +1243,7 @@ mod tests {
 
     #[test]
     fn names_tell_the_sound() {
-        use SynthTimbre::{Bass, Bell, Drumkit, Lead, Piano, Pluck, Strings};
+        use SynthTimbre::{Bass, Bell, Brass, Drumkit, Flute, Guitar, Lead, Mallet, Organ, Pad, Piano, Pluck, Strings, Sub808};
         for (name, sound) in [
             ("Pianoteq 8", Piano),
             ("BASSLINE 2", Bass),
@@ -858,14 +1253,14 @@ mod tests {
             ("Addictive Keys", Piano),
             ("Keyscape", Piano),
             ("Una Corda", Piano),
-            ("Rock Organ #2", Piano),
+            ("Rock Organ #2", Organ),
             ("SRX ORCHESTRA", Strings),
             ("Session Strings Pro 2", Strings),
             ("BBC Symphony Orchestra", Strings),
-            ("Soft_Pad", Strings),
+            ("Soft_Pad", Pad),
             ("SubLab", Bass),
-            ("808", Bass),
-            ("Spinz 808s", Bass),
+            ("808", Sub808),
+            ("Spinz 808s", Sub808),
             ("Dark_Bass2", Bass),
             ("DarkBass", Bass),
             ("BooBass", Bass),
@@ -873,12 +1268,22 @@ mod tests {
             ("Bass Guitar", Bass),
             ("Monster Bass", Bass),
             ("Synth Lead 3", Lead),
-            ("Ample Guitar", Pluck),
+            ("Ample Guitar", Guitar),
+            ("Ample Guitar SC", Guitar),
+            ("Hemisphere Guitars", Guitar),
+            ("Noire", Piano),
+            ("Mallet Flux", Mallet),
+            ("Symphony Series Percussion", Drumkit),
+            ("Super Audio Cart", Lead),
+            ("AX Alto Sax", Brass),
+            ("Smooth Tps", Brass),
+            ("Double Flute", Flute),
+            ("Reed Duet", Flute),
             ("Bell Pluck", Pluck),
             ("Harp", Pluck),
             ("Music Box", Bell),
             ("808 Bells", Bell),
-            ("Steel Drums", Bell),
+            ("Steel Drums", Mallet),
             ("MT-PowerDrumKit", Drumkit),
             ("Addictive Drums 2", Drumkit),
             ("EZdrummer", Drumkit),
@@ -912,6 +1317,80 @@ mod tests {
         assert_eq!(pick(&p)[&0], SynthTimbre::Strings);
         p.channels[0] = channel(0, "Intro", "Purity");
         assert_eq!(pick(&p)[&0], SynthTimbre::Piano);
+        // Ample Guitar VST always maps to Guitar even if channel is renamed
+        p.channels[0] = channel(0, "Main Chords", "Ample Guitar SC");
+        assert_eq!(pick(&p)[&0], SynthTimbre::Guitar);
+        // Kontakt library_name drives instrument guess instead of falling back to Piano
+        let mut kontakt = channel(0, "Kontakt Portable x64", "Kontakt");
+        kontakt.library_name = Some("Symphony Series Percussion".to_owned());
+        p.channels[0] = kontakt;
+        assert_eq!(pick(&p)[&0], SynthTimbre::Drumkit);
+        // VST preset name drives instrument guess
+        let mut omni = channel(0, "Omnisphere", "Omnisphere");
+        omni.preset_name = Some("Age of Illumination Bass".to_owned());
+        p.channels[0] = omni;
+        assert_eq!(pick(&p)[&0], SynthTimbre::Bass);
+    }
+
+    #[test]
+    fn purity_presets_and_vst_prefixes_drive_instrument_choice() {
+        use SynthTimbre::{Bass, Bell, Brass, Flute, Guitar, Keys, Lead, Pad, Pluck, Strings};
+
+        // Purity factory presets on default "Purity" channel names
+        for (preset, expected) in [
+            ("Simple Sine", Lead),
+            ("Simple Saw", Lead),
+            ("Simple Sqr", Lead),
+            ("Desolate solo", Lead),
+            ("PW for president", Lead),
+            ("1st Impression", Pad),
+            ("Panflute", Flute),
+            ("Pretty Suitcase", Keys),
+            ("Legato Hall", Strings),
+            ("Solo Tenor", Brass),
+            ("VEP+SBell", Bell),
+            ("Glockenspiel", Bell),
+            ("Gbsn Pha", Guitar),
+            ("Naruse Attack", Pluck),
+        ] {
+            let mut p = project(&[chords()], false);
+            let mut ch = channel(0, "Purity #2", "Purity");
+            ch.preset_name = Some(preset.to_owned());
+            p.channels[0] = ch;
+            assert_eq!(pick(&p)[&0], expected, "Purity preset {preset:?}");
+        }
+
+        // Serum / Sylenth1 / Spire preset prefixes
+        for (plugin, preset, expected) in [
+            ("Serum2", "SY - Dotted Flicker", Lead),
+            ("Spire", "71. PL Expectation", Pluck),
+            ("Sylenth1", "LD Hands up Detroit", Lead),
+            ("Sylenth1", "Kazuma_BS_Reese", Bass),
+            ("Serum", "PD Whispering Voice [FN]", Pad),
+            ("Serum", "KY Fairytales", Keys),
+            ("Serum", "BL Brittle Bell", Bell),
+            ("Sylenth1", "ARP Northern Light", Pluck),
+            ("Serum", "XOXO - [BASS] $0FTZY", Bass),
+        ] {
+            let mut p = project(&[chords()], false);
+            let mut ch = channel(0, plugin, plugin);
+            ch.preset_name = Some(preset.to_owned());
+            p.channels[0] = ch;
+            assert_eq!(pick(&p)[&0], expected, "{plugin} preset {preset:?}");
+        }
+
+        // Default plugin channel name yields to preset instrument
+        let mut p = project(&[chords()], false);
+        let mut pt = channel(0, "Pianoteq 6 (64-bit)", "Pianoteq 6");
+        pt.preset_name = Some("Concert Harp Recording".to_owned());
+        p.channels[0] = pt;
+        assert_eq!(pick(&p)[&0], Pluck);
+
+        let mut p = project(&[chords()], false);
+        let mut ks = channel(0, "Keyscape", "Keyscape");
+        ks.preset_name = Some("Celeste - Staccato Soft Church".to_owned());
+        p.channels[0] = ks;
+        assert_eq!(pick(&p)[&0], Bell);
     }
 
     #[test]
@@ -933,7 +1412,7 @@ mod tests {
         });
         let sounds = pick(&p);
         assert_eq!(sounds.get(&1), Some(&SynthTimbre::Piano));
-        assert_eq!(sounds.get(&2), Some(&SynthTimbre::Bass));
+        assert_eq!(sounds.get(&2), Some(&SynthTimbre::Sub808));
         assert_eq!(sounds.get(&3), None);
     }
 

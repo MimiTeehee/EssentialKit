@@ -4,9 +4,109 @@ use std::{
     ffi::OsString,
     fs::{self, File},
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicBool, Ordering},
 };
+
+static USE_OPEN_EXPLORER: AtomicBool = AtomicBool::new(true);
+
+/// Configures whether `reveal` and `open_folder` prefer OpenPilot / OpenExplorer when installed.
+pub fn set_use_open_explorer(enabled: bool) {
+    USE_OPEN_EXPLORER.store(enabled, Ordering::Relaxed);
+}
+
+/// Locates an installed OpenPilot / OpenExplorer executable, if present.
+pub fn find_open_explorer_exe() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(p) = read_open_explorer_registry() {
+        return Some(p);
+    }
+    let mut candidates = vec![
+        PathBuf::from(r"Z:\RustPilot\OpenExplorer.exe"),
+        PathBuf::from(r"Z:\Projects\RustPilot\OpenExplorer.exe"),
+    ];
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        candidates.push(local.join("OpenExplorer").join("OpenExplorer.exe"));
+        candidates.push(local.join("OpenPilot").join("OpenExplorer.exe"));
+        candidates.push(local.join("OpenPilot").join("OpenPilot.exe"));
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles").map(PathBuf::from) {
+        candidates.push(pf.join("OpenExplorer").join("OpenExplorer.exe"));
+        candidates.push(pf.join("OpenPilot").join("OpenPilot.exe"));
+    }
+    for cand in candidates {
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in ["OpenExplorer.exe", "OpenPilot.exe"] {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn read_open_explorer_registry() -> Option<PathBuf> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+    let subkey: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_name: Vec<u16> = "OpenExplorerDaemon".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut hkey = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let mut size = 0u32;
+        let mut typ = 0u32;
+        let q = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut typ,
+            std::ptr::null_mut(),
+            &mut size,
+        );
+        if q != 0 || size < 2 {
+            RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        let q2 = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut typ,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        );
+        RegCloseKey(hkey);
+        if q2 != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let raw = String::from_utf16_lossy(&buf[..end]);
+        let trimmed = raw.trim();
+        let exe_str = if let Some(rest) = trimmed.strip_prefix('"') {
+            rest.split_once('"').map_or(rest, |(p, _)| p)
+        } else {
+            trimmed.split_whitespace().next().unwrap_or(trimmed)
+        };
+        let path = PathBuf::from(exe_str);
+        path.is_file().then_some(path)
+    }
+}
 
 /// Replaces `path` with `contents` so that a crash leaves either the old file
 /// or the new one, never half of each. Creates parent folders as needed.
@@ -73,8 +173,22 @@ pub fn safe_component(name: &str) -> String {
     if cleaned.is_empty() || reserved { format!("_{cleaned}") } else { cleaned.to_owned() }
 }
 
-/// Opens the system file browser with `path` selected.
+/// Opens OpenPilot/OpenExplorer (when enabled & installed) or the system file browser
+/// with `path` selected.
 pub fn reveal(path: &Path) -> io::Result<()> {
+    if USE_OPEN_EXPLORER.load(Ordering::Relaxed)
+        && let Some(exe) = find_open_explorer_exe()
+    {
+        let mut cmd = Command::new(exe);
+        if path.is_dir() {
+            cmd.arg(path);
+        } else {
+            cmd.arg("--select").arg(path);
+        }
+        if cmd.spawn().is_ok() {
+            return Ok(());
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -86,9 +200,16 @@ pub fn reveal(path: &Path) -> io::Result<()> {
     open_folder(path.parent().unwrap_or(path))
 }
 
-/// Shows a folder in the system file browser, creating it first if needed.
+/// Shows a folder in OpenPilot/OpenExplorer (when enabled & installed) or the system
+/// file browser, creating it first if needed.
 pub fn open_folder(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)?;
+    if USE_OPEN_EXPLORER.load(Ordering::Relaxed)
+        && let Some(exe) = find_open_explorer_exe()
+        && Command::new(exe).arg(path).spawn().is_ok()
+    {
+        return Ok(());
+    }
     let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
     Command::new(program).arg(path).spawn().map(drop)
 }

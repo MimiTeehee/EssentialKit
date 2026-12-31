@@ -263,24 +263,18 @@ fn images_are_dropped_on_folders_and_the_cover() {
     wait(&mut harness, "not on the folder", |app| name(app, Some(2)).is_some());
     assert_eq!([name(&harness, None), name(&harness, Some(1))], [None, None]);
 
-    // The cover is there on every page.
+    // The bottom-left sidebar cover preview was removed.
     harness.state_mut().navigate(Module::Library);
     harness.run_steps(5);
-    let slot = harness.get_by_role_and_label(Role::Button, "Kit cover").rect().center();
-    drop_file(&mut harness, &art, slot);
-    wait(&mut harness, "not the cover", |app| name(app, None) == Some("art.jpg"));
+    assert!(harness.query_by_role_and_label(Role::Button, "Kit cover").is_none());
 
-    // One that the kit uses already.
-    click(&mut harness, "Kit cover");
-    click(&mut harness, "Cover badge.png");
-    assert_eq!(name(&harness, None), Some("badge.png"));
-    assert!(harness.query_by_label("Choose a cover").is_none());
-    click(&mut harness, "Remove cover");
-    assert_eq!(name(&harness, None), None);
+    // Cover assignment still works through the library/image manager API.
+    let ctx = harness.ctx.clone();
+    harness.state_mut().add_images(vec![art.clone()], ImageUse::Folder(None), &ctx);
+    wait(&mut harness, "not the cover", |app| name(app, None) == Some("art.jpg"));
     assert_eq!(library(&harness).images().len(), 2);
 
     // Next to the folders, it is added without one.
-    let ctx = harness.ctx.clone();
     harness.state_mut().add_images(vec![art, badge], ImageUse::Folder(Some(1)), &ctx);
     wait(&mut harness, "not the first one", |app| name(app, Some(1)) == Some("art.jpg"));
     assert_eq!(library(&harness).images().len(), 2);

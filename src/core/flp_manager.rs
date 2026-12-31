@@ -20,11 +20,14 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use super::{
+    audio_match, categorizer,
     daw_files::{self, Metadata},
-    flp_parser::is_backup_flp,
+    flp_parser::{CHANNEL_TYPE_AUDIO_CLIP, CHANNEL_TYPE_AUTOMATION, CHANNEL_TYPE_GENERATOR, FlpProject, is_backup_flp},
+    flp_sounds,
+    flp_synth::SynthTimbre,
     importer::now,
 };
-use crate::utils::filesystem::write_atomic;
+use crate::{database::models::CategoryKind, utils::filesystem::write_atomic};
 
 /// Folders where programs put copies of projects by themselves.
 const BACKUP_FOLDERS: [&str; 6] =
@@ -47,6 +50,9 @@ const SAVE_DELAY: Duration = Duration::from_millis(600);
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 const UPDATE_EVERY: Duration = Duration::from_millis(80);
 
+/// Bumped when FLP analysis adds new derived fields so cached entries re-scan once.
+pub const ANALYSIS_VERSION: u8 = 2;
+
 /// How far along a song is.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
@@ -54,7 +60,8 @@ const UPDATE_EVERY: Duration = Duration::from_millis(80);
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     #[default]
-    Idea,
+    #[serde(alias = "idea")]
+    Melody,
     Arranging,
     Mixing,
     Mastering,
@@ -63,17 +70,143 @@ pub enum Phase {
 
 impl Phase {
     pub const ALL: [Self; 5] =
-        [Self::Idea, Self::Arranging, Self::Mixing, Self::Mastering, Self::Finished];
+        [Self::Melody, Self::Arranging, Self::Mixing, Self::Mastering, Self::Finished];
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Idea => "Idea",
+            Self::Melody => "Melody",
             Self::Arranging => "Arranging",
             Self::Mixing => "Mixing",
             Self::Mastering => "Mastering",
             Self::Finished => "Finished",
         }
     }
+}
+
+/// Automatically infers a project's workflow phase from its FL Studio structure.
+pub fn infer_flp_phase(project: &FlpProject, has_exported_audio: bool) -> Phase {
+    let active_patterns = project.patterns.iter().filter(|p| !p.notes.is_empty()).count();
+    let bar_ticks = project.bar_ticks().max(1);
+    let active_clips: Vec<_> = project
+        .primary_arrangement()
+        .map(|arr| arr.clips.iter().filter(|c| !c.muted).collect())
+        .unwrap_or_default();
+    let active_clip_count = active_clips.len();
+    let song_bars = active_clips
+        .iter()
+        .map(|c| c.pos.saturating_add(c.length.max(1)))
+        .max()
+        .map_or(0, |ticks| ticks.div_ceil(bar_ticks));
+
+    let sounds = flp_sounds::pick(project);
+    let mut has_drums = false;
+    let mut has_melody = false;
+    for ch in &project.channels {
+        if !ch.is_used() || matches!(ch.channel_type, Some(CHANNEL_TYPE_AUTOMATION)) {
+            continue;
+        }
+        let timbre = sounds.get(&ch.iid).copied();
+        if timbre == Some(SynthTimbre::Drumkit) {
+            has_drums = true;
+            continue;
+        }
+        if matches!(ch.channel_type, Some(CHANNEL_TYPE_GENERATOR)) {
+            has_melody = true;
+            continue;
+        }
+        if matches!(ch.channel_type, Some(CHANNEL_TYPE_AUDIO_CLIP)) {
+            continue;
+        }
+        let norm = ch.sample_path.replace('\\', "/");
+        let (folder, fname) = norm.rsplit_once('/').unwrap_or(("", &norm));
+        let name = if !fname.is_empty() { fname } else { &ch.name };
+        if let Some(kind) = categorizer::suggest_kind(name, folder) {
+            if matches!(
+                kind,
+                CategoryKind::Kicks
+                    | CategoryKind::Snares
+                    | CategoryKind::Claps
+                    | CategoryKind::HiHats
+                    | CategoryKind::Percussion
+                    | CategoryKind::Bass808
+            ) {
+                has_drums = true;
+            }
+        }
+    }
+
+    let fx_count = project.fx_plugins.len();
+    let has_mastering_fx = project.fx_plugins.iter().any(|fx| {
+        let l = fx.to_ascii_lowercase();
+        [
+            "ozone",
+            "pro-l",
+            "pro l",
+            "maximus",
+            "soft clipper",
+            "fruity limiter",
+            "loudmax",
+            "gclip",
+            "standardclip",
+            "gold clip",
+            "t-racks",
+            "soothe",
+            "gullfoss",
+            "l2",
+            "clipper",
+        ]
+        .iter()
+        .any(|needle| l.contains(needle))
+    });
+
+    if has_exported_audio && song_bars >= 24 {
+        Phase::Finished
+    } else if song_bars >= 24
+        && has_drums
+        && has_melody
+        && active_clip_count >= 8
+        && has_mastering_fx
+    {
+        Phase::Mastering
+    } else if song_bars >= 16 && has_drums && has_melody && active_clip_count >= 6 && fx_count >= 4
+    {
+        Phase::Mixing
+    } else if (active_clip_count >= 4 && song_bars >= 8)
+        || (active_patterns >= 2 && (has_drums || active_clip_count >= 2))
+    {
+        Phase::Arranging
+    } else {
+        Phase::Melody
+    }
+}
+
+/// Computes the song duration in seconds for an FL Studio project.
+pub fn flp_duration_secs(project: &FlpProject) -> Option<f64> {
+    let tps = project.ticks_per_second();
+    if tps <= 0.0 || !tps.is_finite() {
+        return None;
+    }
+    let bar = project.bar_ticks().max(1);
+    let max_ticks = project
+        .primary_arrangement()
+        .and_then(|arr| {
+            arr.clips
+                .iter()
+                .filter(|c| !c.muted)
+                .map(|c| c.pos.saturating_add(c.length))
+                .max()
+        })
+        .filter(|&t| t > 0)
+        .or_else(|| {
+            project
+                .patterns
+                .iter()
+                .filter(|p| !p.notes.is_empty())
+                .map(|p| p.length_ticks(bar))
+                .max()
+        })?;
+    let secs = f64::from(max_ticks) / tps;
+    (secs >= 1.0 && secs.is_finite()).then_some(secs)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,8 +233,25 @@ pub struct Project {
     #[serde(skip_serializing_if = "is_false")]
     pub hidden: bool,
     pub phase: Phase,
+    /// True once the user explicitly picked a phase (disables auto-phase overwrite).
+    #[serde(skip_serializing_if = "is_false")]
+    pub phase_manual: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase_changed: Option<i64>,
+    /// User-defined custom tags attached to this project.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// User-imported final audio export (WAV/MP3/FLAC) to play instead of MIDI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked_audio: Option<PathBuf>,
+    /// Auto-matched exported audio file found by name or duration+BPM/key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_audio: Option<PathBuf>,
+    /// Estimated MIDI/playlist length in seconds (for smart export matching).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub midi_duration_secs: Option<f64>,
+    #[serde(skip_serializing_if = "is_zero_u8")]
+    pub analysis_version: u8,
     /// `YYYY-MM-DD`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deadline: Option<String>,
@@ -121,6 +271,10 @@ fn is_false(value: &bool) -> bool {
     !value
 }
 
+fn is_zero_u8(value: &u8) -> bool {
+    *value == 0
+}
+
 impl Project {
     pub fn name(&self) -> String {
         self.path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
@@ -134,7 +288,27 @@ impl Project {
         self.own_key.as_deref().or(self.metadata.key.as_deref())
     }
 
+    /// Returns the user-linked final export if present on disk, otherwise the auto-matched export.
+    pub fn audio_export(&self) -> Option<&Path> {
+        if let Some(p) = self.linked_audio.as_deref()
+            && p.is_file()
+        {
+            return Some(p);
+        }
+        if let Some(p) = self.matched_audio.as_deref()
+            && p.is_file()
+        {
+            return Some(p);
+        }
+        None
+    }
+
+    pub fn has_linked_audio(&self) -> bool {
+        self.linked_audio.as_deref().is_some_and(Path::is_file)
+    }
+
     pub fn set_phase(&mut self, phase: Phase) {
+        self.phase_manual = true;
         if self.phase != phase {
             self.phase = phase;
             self.phase_changed = Some(now());
@@ -143,7 +317,8 @@ impl Project {
 
     /// Whether the user noted anything that must not get lost.
     pub fn is_tracked(&self) -> bool {
-        self.phase != Phase::Idea
+        self.phase != Phase::Melody
+            || self.phase_manual
             || self.phase_changed.is_some()
             || self.hidden
             || self.deadline.is_some()
@@ -151,6 +326,8 @@ impl Project {
             || self.own_bpm.is_some()
             || self.own_key.is_some()
             || !self.todos.is_empty()
+            || !self.tags.is_empty()
+            || self.linked_audio.is_some()
     }
 }
 
@@ -298,6 +475,10 @@ impl Projects {
                 size: project.size,
                 modified: project.modified,
                 metadata: project.metadata.clone(),
+                midi_duration_secs: project.midi_duration_secs,
+                matched_audio: project.matched_audio.clone(),
+                inferred_phase: None,
+                analysis_version: project.analysis_version,
             })
             .collect()
     }
@@ -365,9 +546,28 @@ impl Projects {
 
 impl Project {
     fn update(&mut self, found: Found) {
-        let Found { path, daw, size, modified, metadata } = found;
+        let Found {
+            path,
+            daw,
+            size,
+            modified,
+            metadata,
+            midi_duration_secs,
+            matched_audio,
+            inferred_phase,
+            analysis_version,
+        } = found;
         (self.path, self.daw, self.size, self.modified) = (path, daw, size, modified);
         self.metadata = metadata;
+        self.midi_duration_secs = midi_duration_secs;
+        self.matched_audio = matched_audio;
+        self.analysis_version = analysis_version;
+        if !self.phase_manual
+            && self.phase_changed.is_none()
+            && let Some(auto_phase) = inferred_phase
+        {
+            self.phase = auto_phase;
+        }
         self.missing = false;
     }
 }
@@ -379,6 +579,10 @@ pub struct Known {
     size: u64,
     modified: i64,
     metadata: Metadata,
+    midi_duration_secs: Option<f64>,
+    matched_audio: Option<PathBuf>,
+    inferred_phase: Option<Phase>,
+    analysis_version: u8,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -388,6 +592,10 @@ pub struct Found {
     pub size: u64,
     pub modified: i64,
     pub metadata: Metadata,
+    pub midi_duration_secs: Option<f64>,
+    pub matched_audio: Option<PathBuf>,
+    pub inferred_phase: Option<Phase>,
+    pub analysis_version: u8,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -536,12 +744,59 @@ fn scan(
         let Ok(about) = std::fs::metadata(&path) else { continue };
         let size = if about.is_dir() { size_of(&path) } else { about.len() };
         let modified = seconds(about.modified());
-        // One that nothing is known of may just have been in use.
+        // One that nothing is known of may just have been in use. Re-analyze once when
+        // `analysis_version` bumps so existing FLP entries gain key, duration, auto-phase, and export match.
+        let is_flp = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("flp"));
         let before = known.get(&key(&path)).filter(|k| {
-            k.size == size && k.modified == modified && k.metadata != Metadata::default()
+            k.size == size
+                && k.modified == modified
+                && k.metadata != Metadata::default()
+                && (!is_flp || k.analysis_version >= ANALYSIS_VERSION)
         });
-        let metadata = before.map(|k| k.metadata.clone()).unwrap_or_else(|| daw_files::read(&path));
-        scan.found.push(Found { path, daw, size, modified, metadata });
+        let (metadata, midi_duration_secs, matched_audio, inferred_phase, ver) =
+            if let Some(k) = before {
+                (
+                    k.metadata.clone(),
+                    k.midi_duration_secs,
+                    k.matched_audio.clone().filter(|p| p.is_file()),
+                    k.inferred_phase,
+                    k.analysis_version,
+                )
+            } else if is_flp {
+                if let Some((meta, flp)) = daw_files::read_flp_full_safe(&path) {
+                    let dur = flp_duration_secs(&flp);
+                    let matched = audio_match::find_matching_export(
+                        &path,
+                        meta.bpm,
+                        meta.key.as_deref(),
+                        dur,
+                    );
+                    let auto_phase = infer_flp_phase(&flp, matched.is_some());
+                    (meta, dur, matched, Some(auto_phase), ANALYSIS_VERSION)
+                } else {
+                    (Metadata::default(), None, None, None, ANALYSIS_VERSION)
+                }
+            } else {
+                let meta = daw_files::read(&path);
+                let matched = audio_match::find_matching_export(
+                    &path,
+                    meta.bpm,
+                    meta.key.as_deref(),
+                    None,
+                );
+                (meta, None, matched, None, ANALYSIS_VERSION)
+            };
+        scan.found.push(Found {
+            path,
+            daw,
+            size,
+            modified,
+            metadata,
+            midi_duration_secs,
+            matched_audio,
+            inferred_phase,
+            analysis_version: ver,
+        });
     }
     scan.gone = known
         .into_values()
@@ -711,5 +966,115 @@ mod tests {
         assert!(empty.all().is_empty() && problem.is_some());
         let kept = fs::read_to_string(file.with_extension("toml.invalid")).unwrap();
         assert_eq!(kept, "projects = [broken");
+    }
+
+    #[test]
+    fn old_idea_phase_migrates_to_melody_and_infers_phases() {
+        let old = r#"phase = "idea""#;
+        let p: Project = toml::from_str(old).unwrap();
+        assert_eq!(p.phase, Phase::Melody);
+
+        let mut flp = super::super::flp_parser::FlpProject::blank("sketch.flp".into());
+        flp.tempo_bpm = Some(140.0);
+        // Single melody channel, no drums, no playlist -> Melody
+        flp.channels.push(super::super::flp_parser::FlpChannel {
+            iid: 0,
+            channel_type: Some(CHANNEL_TYPE_GENERATOR),
+            enabled: true,
+            name: "Keys".to_owned(),
+            plugin_name: "FL Keys".to_owned(),
+            preset_name: None,
+            library_name: None,
+            sample_path: String::new(),
+            color: None,
+            note_count: 8,
+            playlist_count: 0,
+            active_playlist_count: 0,
+        });
+        flp.patterns.push(super::super::flp_parser::FlpPattern {
+            id: 1,
+            name: "Mel".to_owned(),
+            color: None,
+            notes: vec![super::super::flp_parser::FlpNote {
+                pos: 0,
+                duration: 96,
+                channel_iid: 0,
+                key: 60,
+                fine_pitch: 120,
+                pan: 64,
+                velocity: 100,
+                flags: 0,
+            }],
+        });
+        assert_eq!(infer_flp_phase(&flp, false), Phase::Melody);
+
+        // Add a drum channel + second active pattern -> Arranging
+        flp.channels.push(super::super::flp_parser::FlpChannel {
+            iid: 1,
+            channel_type: Some(super::super::flp_parser::CHANNEL_TYPE_SAMPLER),
+            enabled: true,
+            name: "Kick".to_owned(),
+            plugin_name: "Sampler".to_owned(),
+            preset_name: None,
+            library_name: None,
+            sample_path: r"C:\Kits\Kick 01.wav".to_owned(),
+            color: None,
+            note_count: 4,
+            playlist_count: 0,
+            active_playlist_count: 0,
+        });
+        flp.patterns.push(super::super::flp_parser::FlpPattern {
+            id: 2,
+            name: "Drums".to_owned(),
+            color: None,
+            notes: vec![super::super::flp_parser::FlpNote {
+                pos: 0,
+                duration: 24,
+                channel_iid: 1,
+                key: 60,
+                fine_pitch: 120,
+                pan: 64,
+                velocity: 100,
+                flags: 0,
+            }],
+        });
+        assert_eq!(infer_flp_phase(&flp, false), Phase::Arranging);
+
+        // Populate 24 bars (24 * 384 = 9216 ticks) across 8 clips + 4 FX -> Mixing
+        let clips: Vec<_> = (0..8u32)
+            .map(|i| super::super::flp_parser::PlaylistClip {
+                pos: i * 1152,
+                length: 1152,
+                track_index: 0,
+                kind: super::super::flp_parser::PlaylistClipKind::Pattern(1),
+                muted: false,
+                start_offset_beats: None,
+            })
+            .collect();
+        flp.arrangements.push(super::super::flp_parser::FlpArrangement {
+            id: 0,
+            name: "Main".to_owned(),
+            clips,
+        });
+        flp.fx_plugins = ["EQ", "Comp", "Reverb", "Delay"].map(str::to_owned).to_vec();
+        assert_eq!(infer_flp_phase(&flp, false), Phase::Mixing);
+
+        // Add mastering limiter -> Mastering
+        flp.fx_plugins.push("FabFilter Pro-L 2".to_owned());
+        assert_eq!(infer_flp_phase(&flp, false), Phase::Mastering);
+
+        // With exported audio -> Finished
+        assert_eq!(infer_flp_phase(&flp, true), Phase::Finished);
+    }
+
+    #[test]
+    fn custom_tags_and_linked_audio_mark_project_tracked() {
+        let mut p = Project::default();
+        assert!(!p.is_tracked());
+        p.tags.push("Placement".to_owned());
+        assert!(p.is_tracked());
+        p.tags.clear();
+        p.linked_audio = Some(PathBuf::from("C:/Exports/song.wav"));
+        assert!(p.is_tracked());
     }
 }
