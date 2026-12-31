@@ -1,4 +1,5 @@
 //! The player: a large waveform, transport, and the samples the library shows.
+//! What can be trimmed there is in `audio_trim.rs`.
 
 use eframe::egui::{
     Align, Align2, FontId, Label, Layout, Margin, Rect, RichText, Role, ScrollArea, Sense, Stroke,
@@ -6,7 +7,7 @@ use eframe::egui::{
 };
 
 use super::{
-    Action, PageContext, glass, library,
+    Action, PageContext, audio_trim, glass, library,
     player::{self, Glyph},
     shortcuts, theme,
     widgets::{checkbox, empty_state, import_menu, page_header, primary_button},
@@ -24,11 +25,12 @@ pub struct State {
     view: (f64, f64),
     /// Part that was played at the last frame.
     played: Option<f64>,
+    trim: audio_trim::State,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { sample: None, view: (0.0, 1.0), played: None }
+        Self { sample: None, view: (0.0, 1.0), played: None, trim: audio_trim::State::default() }
     }
 }
 
@@ -51,7 +53,8 @@ pub fn show(
         });
         return;
     };
-    let library: &Library = library;
+    let project = library;
+    let library: &Library = project;
     samples.prepare(library);
     if library.samples().is_empty() {
         let text = "Import samples to listen to them here.";
@@ -73,6 +76,7 @@ pub fn show(
         *state = State { sample: Some(sample.id), ..State::default() };
     }
 
+    let mut edits = Vec::new();
     glass::show(ui, cx.palette, Margin::same(16), |ui| {
         title(ui, cx, library, sample);
         if library.is_missing(sample.id) {
@@ -80,12 +84,22 @@ pub fn show(
         }
         let room = ui.available_height();
         // The controls and a few rows of the list need the rest.
-        let height = (room * 0.4).min(room - 310.0).round().clamp(80.0, 340.0);
-        wave(state, ui, cx, library, sample, height);
+        let rows = 1 + audio_trim::rows(library, sample, ui.available_width());
+        let rest = 258.0 + 33.0 * rows as f32;
+        // With a notice in the smallest window, the waveform gives way as well.
+        let least = (room - rest + 60.0).clamp(40.0, 80.0);
+        let height = (room * 0.4).min(room - rest).clamp(least, 340.0).round();
+        let kept = wave(state, ui, cx, library, sample, height, &mut edits);
+        audio_trim::longest(&mut state.trim, ui, cx.palette, library, sample, kept, &mut edits);
         transport(samples, ui, cx, library, sample, row);
     });
     ui.add_space(6.0);
-    list(samples, ui, cx, library, sample.id);
+    let sample = sample.id;
+    list(samples, ui, cx, library, sample);
+    if !edits.is_empty() {
+        audio_trim::apply(edits, project, sample, cx.actions);
+        ui.ctx().request_repaint();
+    }
 }
 
 fn title(ui: &mut Ui, cx: &PageContext<'_>, library: &Library, sample: &Sample) {
@@ -103,6 +117,7 @@ fn title(ui: &mut Ui, cx: &PageContext<'_>, library: &Library, sample: &Sample) 
     });
 }
 
+/// Returns how much of the sample is kept, in milliseconds, once that is known.
 fn wave(
     state: &mut State,
     ui: &mut Ui,
@@ -110,15 +125,20 @@ fn wave(
     library: &Library,
     sample: &Sample,
     height: f32,
-) {
+    edits: &mut Vec<audio_trim::Edit>,
+) -> Option<f64> {
     let (response, waveform) =
         player::waveform(ui, cx.palette, cx.audio, library, sample, height, state.view);
     let Some(waveform) = waveform else {
-        ui.add_space(38.0);
-        return;
+        if !library.is_missing(sample.id) {
+            // The room of the ruler and both rows, so that nothing jumps.
+            ui.add_space(87.0);
+        }
+        return None;
     };
     let rect = response.rect;
-    if response.hovered() {
+    // A handle on it doesn't change what the wheel does.
+    if response.contains_pointer() {
         let (zoom, scroll, pointer) = ui.input(|input| {
             (input.zoom_delta(), input.smooth_scroll_delta(), input.pointer.hover_pos())
         });
@@ -136,9 +156,13 @@ fn wave(
         state.shift(-f64::from(response.drag_delta().x / rect.width()));
     }
     let played = cx.audio.position(sample.id).map(|now| now / waveform.seconds());
-    state.follow(played);
+    // The waveform must not move under a handle.
+    state.follow(played.filter(|_| !state.trim.is_held()));
 
     let (from, to) = state.view;
+    let trim = &mut state.trim;
+    let mut cut = audio_trim::Cut::new(trim, library, sample, waveform.seconds() * 1000.0);
+    let held = audio_trim::handles(trim, ui, cx.palette, rect, state.view, sample.id, &mut cut);
     ruler(ui, cx, rect, from * waveform.seconds(), to * waveform.seconds());
     ui.horizontal(|ui| {
         let whole = to - from >= 1.0;
@@ -163,6 +187,9 @@ fn wave(
         };
         ui.add(Label::new(RichText::new(hint).small().color(cx.palette.muted)).truncate());
     });
+    let typing = audio_trim::row(ui, cx.palette, library, sample, &mut cut, edits);
+    state.trim.settle(library, sample, &cut, held || typing, edits);
+    Some(cut.kept())
 }
 
 impl State {
@@ -314,7 +341,11 @@ fn list(
     let mut clicked = None;
     glass::show(ui, palette, Margin::same(8), |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        let mut area = ScrollArea::vertical().id_salt("up_next").auto_shrink(false);
+        // In a small window it is lower than a scroll area would like to be.
+        let mut area = ScrollArea::vertical()
+            .id_salt("up_next")
+            .auto_shrink(false)
+            .min_scrolled_height(0.0);
         if let Some(row) = samples.take_scroll() {
             // Centered, so that what comes next is visible as well.
             let offset = (row as f32 + 0.5) * ROW - ui.available_height() / 2.0;
@@ -356,7 +387,13 @@ fn entry(
         let quiet = |text: String| {
             Label::new(RichText::new(text).color(palette.muted)).selectable(false).truncate()
         };
-        ui.add_sized([64.0, ROW], quiet(format::duration(sample.info.duration_ms)));
+        let length = format::duration(sample.info.duration_ms);
+        match audio_trim::shortened(library, sample) {
+            Some(kept) => ui
+                .add_sized([64.0, ROW], quiet(format::duration(Some(kept))))
+                .on_hover_text(format!("Trimmed. The file is {length} long.")),
+            None => ui.add_sized([64.0, ROW], quiet(length)),
+        };
         let missing = library.is_missing(sample.id);
         ui.allocate_ui(vec2(110.0, ROW), |ui| {
             if !missing {
