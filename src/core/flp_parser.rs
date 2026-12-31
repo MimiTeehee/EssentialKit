@@ -31,7 +31,7 @@ const PLAYLIST_STRIDES: &[usize] = &[88, 80, 76, 72, 68, 64, 60, 56, 32];
 /// How much detail to extract from an `.flp` file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ParseMode {
-    /// Fast summary pass for bulk FLP Scanner (skips note & arrangement vectors).
+    /// Fast summary pass for bulk Scanner (skips note & arrangement vectors).
     #[default]
     Summary,
     /// Full pass extracting patterns, MIDI notes, playlist arrangements, track names & timestamps.

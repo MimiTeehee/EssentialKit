@@ -1708,7 +1708,7 @@ impl RumbleApp {
         }
     }
 
-    /// Stores what the FLP Manager keeps track of, once the user has stopped
+    /// Stores what the Manager keeps track of, once the user has stopped
     /// changing it.
     fn store_projects(&mut self, ctx: &Context) {
         match self.pages.flp_manager.store(false) {
@@ -1728,7 +1728,7 @@ impl RumbleApp {
         self.audio.poll(ctx, self.library.as_ref());
         let Some(id) = self.audio.player.sample() else { return };
         if id < 0 {
-            // Negative IDs are FLP Scanner previews of files outside the open project.
+            // Negative IDs are Scanner previews of files outside the open project.
             if let Some(error) = self.audio.player.take_error() {
                 let text = format!("Sample can't be played: {error}.");
                 self.notice = Some(Notice { text, playback: true, paste: false, report: None });

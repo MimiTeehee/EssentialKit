@@ -189,7 +189,7 @@ impl Projects {
             }
             Err(TryLockError::WouldBlock) => {
                 projects.file = None;
-                Some("The app is open in another window, which keeps the FLP Manager's notes. Changes to them in this window are not saved.".to_owned())
+                Some("The app is open in another window, which keeps the Manager's notes. Changes to them in this window are not saved.".to_owned())
             }
             // Some drives can't lock. The notes are kept there all the same.
             Err(TryLockError::Error(error)) => {
@@ -204,7 +204,7 @@ impl Projects {
                 tracing::error!(%error, path = %file.display(), "projects not read");
                 projects.file = None;
                 let text = format!(
-                    "The FLP Manager's notes could not be read ({error}). Changes are not saved until you start the app again."
+                    "The Manager's notes could not be read ({error}). Changes are not saved until you start the app again."
                 );
                 return (projects, Some(text));
             }
@@ -221,7 +221,7 @@ impl Projects {
                     projects.file = None;
                 }
                 let text = format!(
-                    "The FLP Manager's notes could not be understood. The old file was kept at {}.",
+                    "The Manager's notes could not be understood. The old file was kept at {}.",
                     copy.display()
                 );
                 (projects, Some(text))

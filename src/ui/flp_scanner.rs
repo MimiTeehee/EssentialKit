@@ -1,4 +1,4 @@
-//! Dedicated FLP Scanner page: scan FL Studio `.flp` projects across one or more
+//! Dedicated Scanner page: scan FL Studio `.flp` projects across one or more
 //! folders, rank your most-used drum samples, filter by date & style (EDM vs. Trap),
 //! resolve moved or ambiguous paths, audition inline waveforms, and import selected
 //! samples safely into your open project.
@@ -152,7 +152,7 @@ impl State {
                 self.progress = None;
             }
             Err(err) => {
-                self.error = Some(format!("Could not start FLP scanner: {err}"));
+                self.error = Some(format!("Could not start the scanner: {err}"));
             }
         }
     }

@@ -67,10 +67,10 @@ impl Module {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Dashboard => "Dashboard",
-            Self::FlpScanner => "FLP Scanner",
+            Self::FlpScanner => "Scanner",
             Self::FlpPreview => "FLP Preview",
-            Self::FlpOrganizer => "FLP Organizer",
-            Self::FlpManager => "FLP Manager",
+            Self::FlpOrganizer => "Organizer",
+            Self::FlpManager => "Manager",
             Self::Kit => "Kit Studio",
             Self::Library => "Library",
             Self::BulkRenamer => "Bulk Renamer",

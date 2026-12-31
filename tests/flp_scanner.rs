@@ -1,4 +1,4 @@
-//! End-to-end tests driving the real application shell through the FLP Scanner page
+//! End-to-end tests driving the real application shell through the Scanner page
 //! into importing selected drum samples into an EssentialKit project.
 
 use std::fs;
@@ -128,7 +128,7 @@ fn scans_flp_folder_ranks_samples_and_imports_selected_into_project() {
     let mut harness = launch(&app_data);
     harness.run_steps(3);
 
-    // Open the dedicated FLP Scanner sidebar page.
+    // Open the dedicated Scanner sidebar page.
     harness.get_by_role_and_label(Role::Button, Module::FlpScanner.title()).click();
     harness.run_steps(3);
     assert_eq!(harness.state().current(), Module::FlpScanner);

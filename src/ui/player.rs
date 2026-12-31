@@ -291,7 +291,7 @@ pub fn thumbnail(
     thumbnail_path(ui, palette, audio, &library.path_of(sample), sample.id);
 }
 
-/// Inline waveform thumbnail for any audio file on disk (used by Library & FLP Scanner).
+/// Inline waveform thumbnail for any audio file on disk (used by Library & Scanner).
 pub fn thumbnail_path(
     ui: &mut Ui,
     palette: Palette,
@@ -310,7 +310,7 @@ pub fn thumbnail_path(
     }
 }
 
-/// Click-to-audition/seek waveform for any audio file on disk (used by FLP Scanner Inspector).
+/// Click-to-audition/seek waveform for any audio file on disk (used by Scanner Inspector).
 pub fn waveform_path(
     ui: &mut Ui,
     palette: Palette,

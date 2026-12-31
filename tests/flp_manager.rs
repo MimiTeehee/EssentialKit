@@ -1,4 +1,4 @@
-//! End-to-end tests driving the real application shell through the FLP Manager: it finds
+//! End-to-end tests driving the real application shell through the Manager: it finds
 //! projects of several DAWs, and keeps what the user notes about them.
 
 use std::{
@@ -346,8 +346,8 @@ fn folders_come_from_the_scanner_and_broken_notes_are_reported() {
     fs::write(data.join("settings.toml"), settings).unwrap();
 
     let mut harness = launch(&data, [1280.0, 800.0]);
-    harness.get_by_label_contains("The FLP Manager's notes could not be understood");
-    click(&mut harness, "Use my FLP Scanner folders");
+    harness.get_by_label_contains("The Manager's notes could not be understood");
+    click(&mut harness, "Use my Scanner folders");
     wait_for_scan(&mut harness);
     assert_eq!(harness.state().settings().flp_manager.folders, [folder]);
     assert_eq!(harness.state().flp_manager().projects().len(), 4);

@@ -1,4 +1,4 @@
-//! FLP Organizer page: native macOS 26 Tahoe 4-step organizer with automatic folder
+//! Organizer page: native macOS 26 Tahoe 4-step organizer with automatic folder
 //! convention inference, subfolder exclusions (e.g. skip `Drums`), 3-stage recording
 //! detection, diff preview, and 1-click Undo.
 

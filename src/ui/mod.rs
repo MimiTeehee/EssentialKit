@@ -134,7 +134,7 @@ pub enum Action {
     Paste,
     /// Show a problem to the user in the notice bar.
     Report(String),
-    /// Add one or more `.flp` project folders to the FLP Scanner / Preview.
+    /// Add one or more `.flp` project folders to the Scanner / Preview.
     ChooseFlpFolders,
     /// Pick a single `.flp` project file to audition in FLP Preview.
     ChooseFlpFile,
@@ -147,17 +147,17 @@ pub enum Action {
     },
     /// Start a native OS external file drag for an `.flp` project.
     DragFlpFile(PathBuf),
-    /// Choose the root FLP folder for FLP Organizer.
+    /// Choose the root FLP folder for Organizer.
     ChooseFlpOrganizerRoot,
-    /// Choose a separate inbox folder for FLP Organizer.
+    /// Choose a separate inbox folder for Organizer.
     ChooseFlpOrganizerInbox,
-    /// Pick an additional subfolder to exclude from FLP Organizer.
+    /// Pick an additional subfolder to exclude from Organizer.
     ChooseFlpOrganizerExclude,
-    /// Add folders with projects of any DAW to the FLP Manager.
+    /// Add folders with projects of any DAW to the Manager.
     ChooseProjectFolders,
-    /// Add an extra sample search folder to the FLP Scanner.
+    /// Add an extra sample search folder to the Scanner.
     ChooseFlpSearchFolder,
-    /// Import selected resolved samples from the FLP Scanner into the project.
+    /// Import selected resolved samples from the Scanner into the project.
     ImportFlpSamples(Vec<PathBuf>),
     /// Open the Backups & Restore dialog.
     OpenBackups,

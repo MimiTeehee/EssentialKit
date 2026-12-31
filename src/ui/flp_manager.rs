@@ -1,4 +1,4 @@
-//! The FLP Manager page: how far along every project is, whatever DAW it was made
+//! The Manager page: how far along every project is, whatever DAW it was made
 //! with, and the notes, to-dos and deadline that belong to it. Project files are
 //! only read.
 
@@ -398,7 +398,7 @@ fn controls(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
         let from_scanner = &cx.settings.flp_scanner.flp_dirs;
         if cx.settings.flp_manager.folders.is_empty()
             && !from_scanner.is_empty()
-            && capsule(ui, palette, Some(SfSymbol::Folder), "Use my FLP Scanner folders", false)
+            && capsule(ui, palette, Some(SfSymbol::Folder), "Use my Scanner folders", false)
                 .clicked()
         {
             let folders = from_scanner.clone();

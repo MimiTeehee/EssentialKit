@@ -60,10 +60,10 @@ integration tests can use the engines and the shell without opening a window.
         sf_svg.rs       Apple SF Symbols SVG rasterizer (resvg)
         fonts.rs        finds Apple SF Pro or Nexa on this computer, or falls back to Segoe UI
         sidebar.rs      floating Liquid Glass navigation sidebar (`FL PROJECTS` & `KIT MAKER`)
-        flp_scanner.rs  dedicated FLP Scanner page with ranked table, waveforms, ambiguity resolver
+        flp_scanner.rs  dedicated Scanner page with ranked table, waveforms, ambiguity resolver
         flp_preview.rs  instant FLP Preview deck with timeline/piano-roll, transport pill & channel mixer
-        flp_organizer.rs guided 4-step FLP Organizer with convention inference, diff preview & 1-click undo
-        flp_manager.rs  FLP Manager: list of projects by phase, with an inspector for notes and to-dos
+        flp_organizer.rs guided 4-step Organizer with convention inference, diff preview & 1-click undo
+        flp_manager.rs  Manager: list of projects by phase, with an inspector for notes and to-dos
         backups.rs      Backups & Restore dialog for projects, drumkits, settings & templates
         widgets.rs      shared building blocks
         glass.rs        Tahoe backdrop, Liquid Glass panels, cards and rows
@@ -147,7 +147,7 @@ waveform at the position of the player (`Audio::poll`).
 `Library` holds a project in memory and writes each change to SQLite before
 changing memory. Only the GUI thread touches it. The importer runs on a worker
 and sends batches of samples back over a channel. The project file stays locked
-while it is open, so two windows can't edit one project. The FLP Manager's
+while it is open, so two windows can't edit one project. The Manager's
 notes have `flp-manager.lock` for the same reason: a second window shows them but
 doesn't write them. `user_version` in the
 file is the schema version: raise it, and add a migration, when tables change.

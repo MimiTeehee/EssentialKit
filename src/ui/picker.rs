@@ -48,13 +48,13 @@ pub enum Pick {
         name: String,
         flp_path: PathBuf,
     },
-    /// Destination library root folder for FLP Organizer.
+    /// Destination library root folder for Organizer.
     FlpOrganizerRoot,
-    /// Separate inbox folder to sort into FLP Organizer's root.
+    /// Separate inbox folder to sort into Organizer's root.
     FlpOrganizerInbox,
-    /// Subfolder to exclude from FLP Organizer scanning & moves.
+    /// Subfolder to exclude from Organizer scanning & moves.
     FlpOrganizerExclude(Option<PathBuf>),
-    /// Folders with projects of any DAW for the FLP Manager.
+    /// Folders with projects of any DAW for the Manager.
     ProjectFolders,
     /// Extra sample/drum search folder for resolving moved `.flp` samples.
     FlpSearchFolder,

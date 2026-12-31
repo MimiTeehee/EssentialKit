@@ -134,7 +134,7 @@ impl Default for PreviewSettings {
     }
 }
 
-/// Saved preferences for the FLP Scanner page.
+/// Saved preferences for the Scanner page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FlpScannerSettings {
@@ -175,7 +175,7 @@ impl Default for FlpScannerSettings {
     }
 }
 
-/// Where the FLP Manager looks for projects.
+/// Where the Manager looks for projects.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FlpManagerSettings {
@@ -376,7 +376,7 @@ impl Settings {
     }
 }
 
-/// Versions without the FLP Manager would not understand its name, and drop all
+/// Versions without the Manager would not understand its name, and drop all
 /// settings because of it.
 fn page_for_all_versions<S: serde::Serializer>(page: &Module, to: S) -> Result<S::Ok, S::Error> {
     let known = if *page == Module::FlpManager { Module::Dashboard } else { *page };

@@ -1,4 +1,4 @@
-//! End-to-end integration test driving the real application shell through FLP Organizer:
+//! End-to-end integration test driving the real application shell through Organizer:
 //! analyzes a folder with an existing `<year>/beats/flps` & `<year>/recordings/flps`
 //! convention, classifies unsorted beats & FL 21+ vocal recording bundles, previews &
 //! applies moves with a ZIP backup, and verifies 1-click Undo restores every file intact.
@@ -166,7 +166,7 @@ fn infers_hierarchy_moves_beats_and_recordings_and_undoes_cleanly() {
     harness.run_steps(3);
     harness.state_mut().settings_mut().flp_scanner.auto_discover_fl = false;
 
-    // Open FLP Organizer page from sidebar
+    // Open Organizer page from sidebar
     harness.get_by_role_and_label(Role::Button, Module::FlpOrganizer.title()).click();
     harness.run_steps(3);
     assert_eq!(harness.state().current(), Module::FlpOrganizer);

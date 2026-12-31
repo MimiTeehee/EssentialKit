@@ -16,9 +16,9 @@ pub struct AppPaths {
     pub templates_dir: PathBuf,
     /// Where the user can put custom fonts.
     pub fonts_dir: PathBuf,
-    /// Persistent undo journals for FLP Organizer batches.
+    /// Persistent undo journals for Organizer batches.
     pub history_dir: PathBuf,
-    /// What the user keeps track of in the FLP Manager.
+    /// What the user keeps track of in the Manager.
     pub flp_manager_file: PathBuf,
     /// Waveforms that can be made again at any time.
     pub waveforms_dir: PathBuf,
