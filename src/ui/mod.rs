@@ -183,6 +183,14 @@ pub enum Action {
     ChooseRestoreProject,
     /// Pick a settings & templates backup `.zip` to restore.
     ChooseRestoreSettings,
+    /// Check GitHub Releases for a newer version of EssentialKit.
+    CheckForUpdates,
+    /// Download, verify, and apply the offered release update.
+    DownloadAndInstallUpdate(crate::utils::updater::ReleaseInfo),
+    /// Cancel an in-progress update download.
+    CancelUpdateDownload,
+    /// Open an external `https://` URL in the default browser.
+    OpenExternalUrl(String),
 }
 
 /// What a page may read and change while it draws.
@@ -197,6 +205,8 @@ pub struct PageContext<'a> {
     pub busy: bool,
     /// Live Sync status for an opened drumkit folder.
     pub live_sync: kit_edit::LiveSyncState,
+    /// Current state of the in-app GitHub Releases updater.
+    pub update_status: &'a crate::utils::updater::UpdateStatus,
     pub templates: &'a TemplateStore<Template>,
     pub folder_templates: &'a TemplateStore<FolderTemplate>,
     pub nfo_templates: &'a TemplateStore<NfoTemplate>,

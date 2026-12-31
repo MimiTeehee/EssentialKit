@@ -585,3 +585,15 @@ fn repeated_names_are_numbered_from_the_library() {
     assert_eq!(name_of(&harness, "KICK - ONE.wav"), "KICK - ONE.wav");
     assert!(harness.query_by_label_contains("repeat").is_none());
 }
+
+#[test]
+fn updates_card_shows_in_settings_without_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = launch(dir.path());
+    harness.run_steps(3);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Num0);
+    harness.run_steps(3);
+    harness.get_by_label("Updates");
+    harness.get_by_label_contains(&format!("Current version: v{}", env!("CARGO_PKG_VERSION")));
+    harness.get_by_role_and_label(Role::Button, "Check for updates");
+}

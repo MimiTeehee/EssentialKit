@@ -1373,6 +1373,7 @@ mod tests {
             library: None,
             busy: false,
             live_sync: LiveSyncState::NotLinked,
+            update_status: &crate::utils::updater::UpdateStatus::Idle,
             templates: &templates,
             folder_templates: &folder_templates,
             nfo_templates: &nfo_templates,

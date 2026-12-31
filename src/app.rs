@@ -116,6 +116,7 @@ pub struct RumbleApp {
     /// Native Win32 HWND for frameless rounded corners & behind-window Liquid Glass.
     native_hwnd: Option<isize>,
     smtc: crate::utils::smtc::SmtcController,
+    updater: crate::utils::updater::UpdaterState,
     applied_glass: Option<(bool, bool, u8)>,
     base_wallpaper: Option<Arc<win_glass::DecodedWallpaper>>,
     wallpaper_rx: Option<Receiver<Arc<win_glass::DecodedWallpaper>>>,
@@ -252,6 +253,7 @@ impl RumbleApp {
             pasted: None,
             native_hwnd: None,
             smtc: crate::utils::smtc::SmtcController::new(),
+            updater: crate::utils::updater::UpdaterState::default(),
             applied_glass: None,
             base_wallpaper: None,
             wallpaper_rx: None,
@@ -833,6 +835,12 @@ impl RumbleApp {
             Action::ChooseRestoreSettings => {
                 self.pick = Some(Pick::RestoreSettingsBackup(self.default_backup_folder()));
             }
+            Action::CheckForUpdates => self.updater.start_check(ctx),
+            Action::DownloadAndInstallUpdate(info) => {
+                self.updater.start_download_and_apply(info, ctx);
+            }
+            Action::CancelUpdateDownload => self.updater.cancel(),
+            Action::OpenExternalUrl(url) => crate::utils::updater::open_url(&url),
         }
     }
 
@@ -1868,6 +1876,12 @@ impl RumbleApp {
         self.pages.flp_organizer.poll();
         self.pages.flp_manager.poll();
         self.pages.flp_manager.poll_playback(&mut self.audio);
+        if self.updater.poll(ctx) {
+            if self.settings != self.saved {
+                self.save_now();
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
 
         for cmd in self.smtc.drain_commands() {
             use crate::utils::smtc::SmtcCommand;
@@ -2316,6 +2330,7 @@ impl RumbleApp {
                     || self.kit.is_some()
                     || self.backup.is_some(),
                 live_sync,
+                update_status: &self.updater.status,
                 templates: &self.templates,
                 folder_templates: &self.folder_templates,
                 nfo_templates: &self.nfo_templates,
@@ -2354,6 +2369,7 @@ impl RumbleApp {
                         || self.kit.is_some()
                         || self.backup.is_some(),
                     live_sync,
+                    update_status: &self.updater.status,
                     templates: &self.templates,
                     folder_templates: &self.folder_templates,
                     nfo_templates: &self.nfo_templates,

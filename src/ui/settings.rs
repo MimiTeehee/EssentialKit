@@ -12,7 +12,7 @@ use super::{
     theme::{self, Palette},
     widgets::{
         card, checkbox, choice, combo, dialog, import_options, open_folder, page_header,
-        page_scroll, section_title,
+        page_scroll, primary_button, section_title,
     },
 };
 use crate::{
@@ -98,6 +98,7 @@ fn tabs(ui: &mut Ui, palette: Palette, current: &mut Tab) {
 
 fn general_tab(ui: &mut Ui, cx: &mut PageContext<'_>) {
     appearance_and_startup(ui, cx);
+    updates_section(ui, cx);
     global_folders(ui, cx);
     audio(ui, cx);
     drumkits_and_export(ui, cx);
@@ -213,6 +214,239 @@ fn appearance_and_startup(ui: &mut Ui, cx: &mut PageContext<'_>) {
             cx.palette,
         )
         .on_hover_text(oe_hint);
+    });
+}
+
+fn updates_section(ui: &mut Ui, cx: &mut PageContext<'_>) {
+    use crate::utils::updater::{CURRENT_VERSION, RELEASES_PAGE_URL, UpdateStatus};
+    let palette = cx.palette;
+    card(ui, palette, |ui| {
+        section_title(ui, palette, "Updates");
+        ui.label(
+            RichText::new(format!("Current version: v{CURRENT_VERSION}")).color(palette.muted),
+        );
+        ui.add_space(4.0);
+        match cx.update_status {
+            UpdateStatus::Idle => {
+                ui.horizontal_wrapped(|ui| {
+                    if theme::draw_glass_capsule_button(
+                        ui,
+                        Some(SfSymbol::ArrowTrianglehead2Clockwise),
+                        "Check for updates",
+                        28.0,
+                        false,
+                        false,
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        cx.actions.push(Action::CheckForUpdates);
+                    }
+                    ui.label(
+                        RichText::new("Checks GitHub Releases on demand.")
+                            .small()
+                            .color(palette.muted),
+                    );
+                });
+            }
+            UpdateStatus::Checking => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled_ui(false, |ui| {
+                        let _ = theme::draw_glass_capsule_button(
+                            ui,
+                            Some(SfSymbol::ArrowTrianglehead2Clockwise),
+                            "Checking…",
+                            28.0,
+                            false,
+                            false,
+                            palette,
+                        );
+                    });
+                    ui.label(
+                        RichText::new("Checking GitHub for updates…")
+                            .small()
+                            .color(palette.muted),
+                    );
+                });
+            }
+            UpdateStatus::UpToDate { checked_version } => {
+                ui.horizontal_wrapped(|ui| {
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(eframe::egui::vec2(16.0, 16.0), eframe::egui::Sense::hover());
+                    theme::draw_sf(
+                        ui.painter(),
+                        SfSymbol::CheckmarkCircleFill,
+                        icon_rect,
+                        15.0,
+                        palette.live,
+                    );
+                    ui.label(format!("You're up to date (v{checked_version})."));
+                    if theme::draw_glass_capsule_button(
+                        ui,
+                        Some(SfSymbol::ArrowTrianglehead2Clockwise),
+                        "Check again",
+                        28.0,
+                        false,
+                        false,
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        cx.actions.push(Action::CheckForUpdates);
+                    }
+                });
+            }
+            UpdateStatus::Available(info) => {
+                ui.label(
+                    RichText::new(format!("EssentialKit v{} is available", info.version))
+                        .font(theme::strong(14.0))
+                        .color(palette.text),
+                );
+                if !info.notes.trim().is_empty() {
+                    let box_fill = if palette.dark {
+                        eframe::egui::Color32::from_white_alpha(10)
+                    } else {
+                        eframe::egui::Color32::from_black_alpha(8)
+                    };
+                    eframe::egui::Frame::new()
+                        .fill(box_fill)
+                        .corner_radius(eframe::egui::CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            eframe::egui::ScrollArea::vertical()
+                                .id_salt("update_release_notes")
+                                .max_height(110.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(info.notes.trim())
+                                                .small()
+                                                .color(palette.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        });
+                }
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if primary_button(ui, palette, "Download & Update").clicked() {
+                        cx.actions.push(Action::DownloadAndInstallUpdate(info.clone()));
+                    }
+                    if theme::draw_glass_capsule_button(
+                        ui,
+                        Some(SfSymbol::ArrowUpRightSquare),
+                        "View on GitHub",
+                        28.0,
+                        false,
+                        false,
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        cx.actions.push(Action::OpenExternalUrl(info.html_url.clone()));
+                    }
+                    if theme::draw_glass_capsule_button(
+                        ui,
+                        Some(SfSymbol::ArrowTrianglehead2Clockwise),
+                        "Recheck",
+                        28.0,
+                        false,
+                        false,
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        cx.actions.push(Action::CheckForUpdates);
+                    }
+                });
+            }
+            UpdateStatus::Downloading { release, downloaded, total } => {
+                let dl_mb = *downloaded as f64 / (1024.0 * 1024.0);
+                let label = if let Some(tot) = total.filter(|&t| t > 0) {
+                    let tot_mb = tot as f64 / (1024.0 * 1024.0);
+                    let pct = ((*downloaded as f64 / tot as f64) * 100.0).clamp(0.0, 100.0);
+                    format!("Downloading v{}… {dl_mb:.1} / {tot_mb:.1} MB ({pct:.0}%)", release.version)
+                } else {
+                    format!("Downloading v{}… {dl_mb:.1} MB", release.version)
+                };
+                ui.label(RichText::new(label).color(palette.text));
+                let frac = total
+                    .filter(|&t| t > 0)
+                    .map(|t| (*downloaded as f32 / t as f32).clamp(0.0, 1.0))
+                    .unwrap_or(0.0);
+                let (bar_rect, _) = ui.allocate_exact_size(
+                    eframe::egui::vec2(ui.available_width().min(420.0), 8.0),
+                    eframe::egui::Sense::hover(),
+                );
+                let track = if palette.dark {
+                    eframe::egui::Color32::from_white_alpha(26)
+                } else {
+                    eframe::egui::Color32::from_black_alpha(22)
+                };
+                ui.painter().rect_filled(bar_rect, 4.0, track);
+                if frac > 0.0 {
+                    let fill_rect = eframe::egui::Rect::from_min_size(
+                        bar_rect.min,
+                        eframe::egui::vec2(bar_rect.width() * frac, bar_rect.height()),
+                    );
+                    ui.painter().rect_filled(fill_rect, 4.0, palette.accent);
+                }
+                ui.add_space(4.0);
+                if theme::draw_glass_capsule_button(
+                    ui,
+                    Some(SfSymbol::Xmark),
+                    "Cancel download",
+                    28.0,
+                    false,
+                    false,
+                    palette,
+                )
+                .clicked()
+                {
+                    cx.actions.push(Action::CancelUpdateDownload);
+                }
+            }
+            UpdateStatus::Applying { version } => {
+                ui.label(
+                    RichText::new(format!("Verifying and restarting into v{version}…"))
+                        .color(palette.text),
+                );
+            }
+            UpdateStatus::Error(msg) => {
+                ui.add(Label::new(RichText::new(msg).color(palette.error)).wrap());
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if theme::draw_glass_capsule_button(
+                        ui,
+                        Some(SfSymbol::ArrowTrianglehead2Clockwise),
+                        "Retry",
+                        28.0,
+                        false,
+                        false,
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        cx.actions.push(Action::CheckForUpdates);
+                    }
+                    if theme::draw_glass_capsule_button(
+                        ui,
+                        Some(SfSymbol::ArrowUpRightSquare),
+                        "Open Releases",
+                        28.0,
+                        false,
+                        false,
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        cx.actions.push(Action::OpenExternalUrl(RELEASES_PAGE_URL.to_owned()));
+                    }
+                });
+            }
+        }
     });
 }
 
@@ -664,8 +898,10 @@ fn storage(ui: &mut Ui, cx: &mut PageContext<'_>) {
     card(ui, cx.palette, |ui| {
         section_title(ui, cx.palette, "Files on this computer");
         ui.label(
-            RichText::new("EssentialKit is 100% local and never connects to the internet.")
-                .color(cx.palette.muted),
+            RichText::new(
+                "EssentialKit runs locally and only contacts GitHub when you check for updates.",
+            )
+            .color(cx.palette.muted),
         );
         let paths = cx.paths;
         let settings_dir = paths.settings_file.parent();

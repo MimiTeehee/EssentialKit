@@ -10,11 +10,22 @@ use essentialkit::{
 };
 
 fn main() -> eframe::Result {
+    // Clean up previous executable after an in-app self-update restart.
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--cleanup-old"
+            && let Some(old) = args.next()
+        {
+            essentialkit::utils::updater::cleanup_old_binary_async(std::path::PathBuf::from(old));
+        }
+    }
+
     // Lightweight headless mode launched at Windows login when FL Studio auto-start is opted in.
     if std::env::args().any(|arg| arg == "--fl-watcher") {
         essentialkit::utils::fl_startup::run_fl_watcher_loop();
         return Ok(());
     }
+    essentialkit::utils::updater::cleanup_stale_old_beside_exe();
     let _gui_guard = essentialkit::utils::fl_startup::GuiInstanceGuard::acquire();
 
     let paths = AppPaths::discover();

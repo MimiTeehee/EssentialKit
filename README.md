@@ -1,77 +1,116 @@
 # EssentialKit
 
-A native Windows FL Studio project toolkit (**Scanner**, **Organizer**, **Manager** with project preview) and drumkit studio (**Kit Maker**) written in Rust with `egui` and OpenExplorer / OpenSound’s **macOS 26 Tahoe Liquid Glass** UI. Runs 100% locally and offline — no accounts, telemetry, or network access.
+A native Windows toolkit for FL Studio producers — manage, organize, and audition `.flp` projects without opening FL Studio, scan your most-used samples, and build/style custom drumkits. Written in Rust; runs locally and offline (only contacts GitHub if you check for updates).
 
-## Look & Window
+## Download
 
-- **1:1 OpenSound / OpenExplorer macOS 26 Tahoe 4-Tier Material System** (`src/ui/glass.rs`, `src/ui/theme.rs`):
-  - **Tier 0 (Canvas):** Ambient wallpaper-tinted Tahoe canvas backdrop.
-  - **Tier 1 (Workspace Sheets & Cards):** Solid Apple continuous-curvature squircles (`#262628` dark / `#FFFFFF` light) with hairline borders and zero blurry framebuffer readbacks on static panes.
-  - **Tier 2 (Floating Sidebar):** Wallpaper GPU Liquid Glass (`GlassBackdrop::Wallpaper`) refracting hardware-mipmapped desktop wallpaper, frameless Win11 rounded corners, OS-DPI-locked macOS traffic lights, and `NyanWM_NativeChrome` integration.
-  - **Tier 3 (Floating Overlays & Capsules):** Framebuffer GPU Liquid Glass (`GlassBackdrop::Framebuffer`) for modals, notice/progress bars, and floating transport/zoom capsules, plus animated segmented glass tabs.
-  - Auto-syncs Dark/Light theme and glass opacity from OpenExplorer (`%APPDATA%\RustPilot\prefs.json`, read-only) — configurable under **Settings → General → Advanced**.
-  - Crisp Apple SF Symbols (`src/ui/sf_svg.rs`), system Apple SF Pro / Nexa / Segoe UI typography with Windows CJK & Unicode symbol fallbacks (`YuGothM`, `meiryo`, `msyh`, `malgun`, `seguisym`), a clean 2-section collapsible sidebar (**FL PROJECTS** & **KIT MAKER**), and a decluttered 3-tab **Settings** (`General`, `Kit Defaults`, `Shortcuts & Data`).
+Grab the latest build from [GitHub Releases](https://github.com/MimiTeehee/EssentialKit/releases/latest):
 
-## FL Projects (`FL PROJECTS` Sidebar Category)
+- **`EssentialKit-vX.Y.Z-Setup.exe`** — Windows installer (per-user by default, optional Desktop shortcut, Start Menu entry, `PATH` integration, and clean uninstaller).
+- **`EssentialKit.exe`** — portable standalone Windows x64 binary.
+- **`EssentialKit-vX.Y.Z-windows-x64.zip`** — portable archive with `EssentialKit.exe`, `README.md`, and `THIRD_PARTY.md`.
 
-- **Scanner** *(read-only)*: Scan one or more folders containing FL Studio `.flp` projects (FL Studio 12–2026+), count real pattern notes (`ev=224`) and playlist clips (`ev=233`), rank your most-used samples across moved paths, resolve ambiguities explicitly in the Inspector, filter by date & **EDM vs. Trap**, audition waveforms, and import selected drums straight into your kit. See [docs/flp-format.md](docs/flp-format.md).
-- **Organizer** *(hierarchy-aware sorting & recording separation)*:
-  - Analyzes your existing folder structure (e.g. `<year>/recordings/flps/` and `<year>/beats/flps/` or `<year>/flps/`) and infers editable destination patterns automatically (`src/core/flp_organizer.rs`).
-  - 3-stage recording detector distinguishes real vocal/audio recordings (`\Audio\Recorded\`, live FL insert timestamps, mono/32-bit float project-local takes, vocal FX) from consolidated/rendered beat stems and pack loops.
-  - Shows a full color-coded Preview Diff table with inline **▶ Preview**, per-row `Beat ↔ Recording` and year overrides, atomic FL 21+ project folder preservation (`Audio/` & `Recorded/` stay intact), optional pre-move `.flp` ZIP backup, zero overwrites, and a persistent **1-click Undo Journal** + Move History browser.
-- **Manager** *(how far along every project is, from any DAW)*:
-  - Scans your project folders for FL Studio, Ableton Live, Logic Pro, Cubase, Pro Tools, REAPER, Studio One, Bitwig Studio and more. A file type it doesn't know can be added under **Options** (`src/core/flp_manager.rs`).
-  - Gives each project a phase (**Idea → Arranging → Mixing → Mastering → Finished**), deadline, notes, to-dos, BPM and key, with search, filters and sorting. Project files are only read. Notes follow a file that moved and stay when it is gone.
-  - Two views: **Projects** lists them, and **Folders** browses the same folders and those of the Scanner for `.flp` files (`Ctrl+Shift+P`). The selected project stays beside both. A click in **Folders**, or a double click in **Projects**, plays an FL Studio project.
-  - **Preview** *(instant beat audition without opening FL Studio)*, in a window over either view:
-    - Parses tempo, time signature, musical key (Krumhansl-Schmuckler), full MIDI notes, and playlist arrangements in milliseconds (`src/core/flp_parser.rs`).
-    - Plays melodies via a built-in pure-Rust synth (**Piano**, **Pluck**, **Bass**, **Lead**, **Strings**, **Bell**, **Drumkit**), which picks the sound of each part from the name of its plugin or, if that says nothing, from its notes, sample-locked inside `rodio` with your real resolved `.wav`/`.mp3`/`.flac` drums, 808s, and audio clips (`src/core/flp_synth.rs`).
-    - Interactive seekable Arrangement / Piano-Roll timeline, **Smart-Start Drop** jump, automatic **MIDI Preview | Audio Bounce** toggle when a matching sibling `.mp3`/`.wav` exists, floating Liquid Glass transport capsule, per-channel **Mute/Solo**, live trigger LEDs, stem macros (**Drums Only**, **Melody Only**, **Mute Vocals**), **Open in FL Studio**, and 1-click **+ Kit** sample grab.
-    - Under the player, **Channels | Notes** switches to the phase, to-dos and notes of the project, so they can be written while it plays. Previous and next go through the list that it was opened from.
+Requires Windows 10 or Windows 11 (64-bit).
 
-## Kit Maker (`KIT MAKER` Sidebar Category)
+### Updates
 
-- **Projects**: SQLite (`project.rumble`) with exclusive open-project lock and automatic schema migrations; existing `.rumble` projects open directly. Importing WAV, MP3, FLAC, OGG, AIFF, and ZIPs never modifies original audio files.
-- **Library & Duplicates**: Search, filter, enhanced drum categorization, and acoustic duplicate detection.
-- **Bulk Renamer** *(redesigned progressive disclosure)*: Clean Quick Mode by default with canonical templates, 3 one-click naming styles (**Clean Numbered**, **Kit Pack Caps**, **Keep Words, Clean Junk**), inline sample auditioning, and a live Before → After preview — with full per-category rules neatly tucked inside a collapsible **Rules** drawer. Still backed by full undo history and crash-safe journaled renames.
-- **Audio Preview**: Low-latency playback with cached content-fingerprinted waveforms, zoom, and seek. Trim a sample with the handles on its waveform or in milliseconds, or set a longest length for a whole category or kit folder (a sample's own trim goes first, then its folder, then its category). Trims are project settings that playback and written kits follow; your audio files never change.
-- **Folder Builder, Image Manager, NFO Editor & Kit Studio**: Build nested kit layouts, drag and scroll directly on Image Manager artwork to pan & zoom the frame before opening Crop & Resize, style folders with 12 curated producer gradient presets (plus saveable custom gradients), click any sample in the FL Studio preview to audition it immediately (`Space` pause / `Shift+Space` or `■` stop / `Up`/`Down` step), and inspect live FL Studio Browser drag handles. See [docs/nfo-format.md](docs/nfo-format.md).
-- **Live Sync for Existing Drumkits**: Opening a drumkit folder via **Edit a drumkit…** enables debounced **Live Sync** by default — style, cover, and folder edits write directly to disk via crash-recoverable transactions with an automatic session backup + rolling backup. Any external file modification, sample deletion, or root kit rename automatically pauses Live Sync and opens the confirmation diff so nothing is ever overwritten silently. Toggle **Live Sync** anytime in Kit Studio’s header or **Settings → General**.
-- **Export Studio**: Atomic staged export to folder, ZIP, or both with full rollback on error/cancel and a one-click **Back up existing kit first** safeguard before replacing files. *(The legacy destructive `kit_builder.rs` folder wiper has been retired.)*
+Open **Settings → General → Updates** and click **Check for updates**. When a newer release is available, EssentialKit can download it, verify the SHA-256 digest, replace itself in place (or launch the Setup installer if installed in a read-only folder), and restart automatically.
 
-## Backups & Restore
+---
 
-Open **Backups & Restore** from the Dashboard, the sidebar cover menu, or **Settings → Backups**:
+## Features
 
-- **Project backup (`.zip`)**: Snapshots the open SQLite database cleanly via `VACUUM INTO` even while exclusively locked, plus `samples/` and `images/`, with an optional **Include referenced external audio files** toggle for self-contained backups.
-- **Project restore**: Validates `backup.toml` and blocks path traversal, always extracts into a fresh unique folder (never overwrites existing projects), and automatically relinks bundled external samples when originals are gone.
-- **Drumkit folder backup (`.zip`)**: Read-only full snapshot of any drumkit folder (plus its sibling `<Kit>.nfo`) into a timestamped `.zip`, plus quick access to automatic `kit_edit` backups in `<project>/backups/`.
-- **Settings & Templates backup / restore**: Backs up and atomically restores `settings.toml` and all saved templates.
+### Projects
 
-## Build & Test
+- **Manager**
+  - Tracks projects across FL Studio (12–2026+) as well as Ableton Live, Logic Pro, Cubase, Pro Tools, REAPER, Studio One, Bitwig, and custom extensions. (DAW filter tabs hide automatically if only FL Studio projects are found.)
+  - Automatically detects BPM, musical key, and workflow phase (**Melody**, **Arranging**, **Mixing**, **Mastering**, **Finished**) from `.flp` structure, with support for custom tags, hideable tags, multi-tag & year filters, deadlines, notes, and to-dos.
+  - Project files are read-only; metadata is stored separately and follows moved files.
+  - Single-click any project to inspect it, use the inline play button to audition right from the list, or switch to the **Folders** view (`Ctrl+Shift+P`) to browse `.flp` folders directly.
 
-Requires Rust 1.95+ (pinned via `rust-toolchain.toml` to `1.98.1` on this machine) and Windows MSVC build tools:
+- **Instant `.flp` Preview & Persistent Playbar**
+  - Audition FL Studio projects in milliseconds without launching FL Studio.
+  - Decodes your real `.wav`/`.mp3`/`.flac`/`.ogg` drum samples, audio clips, and 808s (with automatic 808 root-note pitch detection) alongside a built-in 16-voice synth (**Piano, Guitar, Keys, Organ, Pluck, Mallet, Bell, Strings, Brass, Flute, Choir, Pad, Lead, Bass, 808, Drumkit**).
+  - Extracts plugin, preset, and library names directly from saved VST chunks (Kontakt, Serum 1 & 2, Sylenth1, Omnisphere / Keyscape / Trilian, Purity, Roland Cloud / XV-5080, Ample Guitar, Arturia, KORG TRITON, Pianoteq, Spire, Surge, Massive, Xpand!2, Electra, Spitfire LABS, and more) to auto-pick matching voices. Left/right-click any channel badge (or open its menu) to change the synth voice on the fly.
+  - Missing drum samples automatically fall back to your most-used samples during playback while still flagging them as missing.
+  - Seekable **Song / Pattern** timeline, **Drop** jump, per-channel **Mute / Solo**, stem macros (**Drums Only**, **Melody Only**, **Mute Vocals**), **Export MIDI**, **Open in FL**, **+ Kit** sample grab, and drag-and-drop the `.flp` right out of the header pill to Discord or Explorer.
+  - Links finished `.wav`/`.mp3` exports (strict auto-match or manual import) and switches between **MIDI** and **Audio** without losing your playback position.
+  - Playback keeps running when you open or close Preview and across every page via the persistent bottom playbar, with `Space` / `Shift+Space` shortcuts and native Windows media controls (SMTC hardware media keys & flyout).
+
+- **Organizer**
+  - Learns your existing folder layout (e.g. `<year>/beats/flps/` and `<year>/recordings/flps/`) and turns it into editable sort rules.
+  - Separates vocal/audio recordings from beat projects, shows a full preview diff before moving anything, supports per-row overrides and inline auditioning, preserves FL 21+ project folders (`Audio/`, `Recorded/`), supports optional pre-move `.zip` backups, and records a persistent 1-click Undo journal.
+
+### Kit Maker
+
+- **FL Project Scanner**: Read-only scan across your `.flp` folders to count and rank your most-used samples (even across moved paths), filter by date or genre, audition waveforms, and pull selected drums straight into a kit.
+- **Library & Audio Preview**: Non-destructive SQLite projects (`.rumble`) supporting WAV, MP3, FLAC, OGG, AIFF, and ZIPs. Includes search, category filtering, acoustic duplicate detection, cached waveforms, and non-destructive per-sample / per-folder / per-category trims.
+- **Bulk Renamer**: Quick naming presets (**Clean Numbered**, **Kit Pack Caps**, **Keep Words, Clean Junk**) with live Before → After preview, inline auditioning, collapsible per-category rules, and crash-safe undo history.
+- **Folder Builder, Cover Art, NFO & Kit Studio**: Build nested kit layouts, pan/zoom artwork cropping, customize FL Studio Browser `.nfo` colors, icons, and gradients, preview how your kit looks inside FL Studio, and edit existing drumkit folders in place with **Live Sync** (automatic rolling backups + external-change protection).
+- **Export & Backups**: Atomic staged export to folder and/or `.zip` with rollback, plus `.zip` backup and restore for projects, drumkits, and settings.
+
+### Settings & Desktop Integration
+
+- **Global Folders**: Configure project and sample folders once and share them across Manager, Scanner, and Organizer.
+- **Appearance**: Frameless Windows 11 rounded window, Dark & Light modes, UI scaling (`80%–150%`), custom font support (including CJK/Japanese fallback), and optional theme/glass sync with OpenExplorer & NyanWM.
+- **Workflow Helpers**: Opt-in **Start with FL Studio** launcher and **OpenPilot / OpenExplorer** reveal integration.
+
+---
+
+## Keyboard Shortcuts
+
+Most shortcuts can be remapped under **Settings → Shortcuts & Data**.
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Space` | Play / Pause active project or sample |
+| `Shift+Space` | Stop playback |
+| `Ctrl+Shift+M` | Project Manager |
+| `Ctrl+Shift+O` | Project Organizer |
+| `Ctrl+Shift+P` | Folders view (browse & preview `.flp`s) |
+| `Ctrl+L` | FL Project Scanner |
+| `Ctrl+1` | Dashboard |
+| `Ctrl+K` | Kit Studio |
+| `Ctrl+2` – `Ctrl+9` | Kit Maker pages (Library → Export Studio) |
+| `Ctrl+0` | Settings |
+| `Ctrl+B` | Collapse / expand sidebar |
+| `Ctrl+P` | Toggle FL Studio Browser preview |
+| `Ctrl+F` | Search / filter |
+| `F2` | Rename selected item |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
+| `Ctrl+C` / `Ctrl+V` | Copy / paste samples or Explorer files |
+| `Esc` | Clear selection or close Preview / dialog |
+
+Hardware Play / Pause / Next / Previous media keys are supported via Windows SMTC.
+
+---
+
+## Build from Source
+
+Requires Windows 10/11, the MSVC C++ build tools, and Rust `1.95+` (pinned via `rust-toolchain.toml`):
 
 ```powershell
-cargo run
-cargo build --release   # target\release\essentialkit.exe
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cargo build --release   # outputs target\release\essentialkit.exe
+cargo test
 ```
 
-## Files It Writes
+## Data & Config Locations
 
-| What | Where |
-|---|---|
+| Data | Path |
+| :--- | :--- |
 | Settings | `%APPDATA%\EssentialKit\config\settings.toml` |
-| Projects | `Documents\EssentialKit Projects`, unless you pick another folder |
-| Exported kits | `Documents\EssentialKit Kits`, unless you pick another folder |
-| Backups | `Documents\EssentialKit Backups`, unless you pick another folder |
+| Manager metadata & notes | `%APPDATA%\EssentialKit\data\flp-manager.toml` |
 | Templates | `%APPDATA%\EssentialKit\data\templates` |
-| Organizer Undo History | `%APPDATA%\EssentialKit\data\history` |
-| Manager notes | `%APPDATA%\EssentialKit\data\flp-manager.toml` |
-| Waveforms (at most 512 MB) | `%LOCALAPPDATA%\EssentialKit\data\waveforms` |
-| Logs (7 days) | `%LOCALAPPDATA%\EssentialKit\data\logs` |
+| Organizer undo history | `%APPDATA%\EssentialKit\data\history` |
+| Custom fonts | `%APPDATA%\EssentialKit\data\fonts` |
+| Waveform cache (≤ 512 MB) | `%LOCALAPPDATA%\EssentialKit\data\waveforms` |
+| Logs (7-day retention) | `%LOCALAPPDATA%\EssentialKit\data\logs` |
+| Default projects / kits / backups | `Documents\EssentialKit {Projects, Kits, Backups}` |
 
-Set `ESSENTIALKIT_LOG=debug` (or `RUMBLE_LOG=debug`) for verbose logs.
+Set `ESSENTIALKIT_LOG=debug` for verbose logging.
+
+## Technical Docs
+
+- [FL Studio `.flp` Parser Notes](docs/flp-format.md)
+- [Supported DAW Project Formats](docs/daw-formats.md)
+- [FL Studio `.nfo` Format Notes](docs/nfo-format.md)

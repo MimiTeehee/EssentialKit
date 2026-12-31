@@ -147,6 +147,12 @@ pub fn sync_startup_registration(enabled: bool, exe_path: &Path) -> io::Result<(
     }
 }
 
+/// Signals any running `--fl-watcher` background process to exit cleanly.
+pub fn stop_watcher() {
+    #[cfg(windows)]
+    signal_stop_event();
+}
+
 /// Runs the lightweight background watcher loop (`--fl-watcher`).
 /// Exits immediately if another watcher is running or when signaled to stop.
 pub fn run_fl_watcher_loop() {
