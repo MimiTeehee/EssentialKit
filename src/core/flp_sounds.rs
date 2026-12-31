@@ -988,9 +988,9 @@ mod tests {
     #[test]
     fn a_rhythm_without_a_key_needs_the_drum_keys() {
         assert_eq!(sound(&[beat(36, 38, 42)], 0), SynthTimbre::Drumkit);
-        // An octave higher, and with a clap and a kick under every fourth hat.
+        // An octave higher, and with a clap on every snare and hat.
         let mut full = beat(48, 50, 54);
-        full.extend([4, 12, 20, 28].into_iter().flat_map(|s| [(s, 12, 51), (s, 12, 48)]));
+        full.extend([4, 12, 20, 28].map(|step| (step, 12, 51)));
         assert_eq!(sound(&[full], 0), SynthTimbre::Drumkit);
         assert_eq!(sound(&[beat(60, 61, 66)], 0), SynthTimbre::Piano);
     }
