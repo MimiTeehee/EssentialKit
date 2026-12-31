@@ -492,7 +492,7 @@ pub fn prepare_flp(path: &Path, resolver: &SampleResolver) -> Result<PreparedFlp
         });
     }
 
-    let inferred_key = project.infer_musical_key();
+    let inferred_key = flp_sounds::musical_key(&project, &sounds);
     let drop_tick = project.find_drop_tick();
     let bar = project.bar_ticks().max(1);
 

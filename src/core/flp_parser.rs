@@ -9,7 +9,7 @@
 //! or adversarial files return a per-file error and never panic. See
 //! `docs/flp-format.md` for what is assumed about the binary format.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -55,7 +55,7 @@ pub struct FlpNote {
     pub pan: u8,
     /// Velocity (`0..=128`, default `100`).
     pub velocity: u8,
-    /// Raw note flags (`0x0001` slide, `0x0010` porta).
+    /// Raw note flags. `0x0008` is a slide note, according to PyFLP.
     pub flags: u16,
 }
 
@@ -124,6 +124,7 @@ pub struct FlpChannel {
     pub channel_type: Option<u8>,
     pub enabled: bool,
     pub name: String,
+    /// For a VST its own name, or "Fruity Wrapper" if the project does not tell it.
     pub plugin_name: String,
     pub sample_path: String,
     pub color: Option<[u8; 3]>,
@@ -206,7 +207,7 @@ pub struct FlpProject {
 }
 
 impl FlpProject {
-    fn blank(path: PathBuf) -> Self {
+    pub(crate) fn blank(path: PathBuf) -> Self {
         Self {
             path,
             fl_version: String::new(),
@@ -255,72 +256,53 @@ impl FlpProject {
         self.arrangements.iter().find(|a| !a.clips.is_empty()).or_else(|| self.arrangements.first())
     }
 
-    /// Rough musical key estimation (e.g. `"F# min"`, `"C maj"`) using Krumhansl-Schmuckler
-    /// pitch-class correlation over melodic notes. Returns `None` if too few distinct pitches exist.
+    /// Rough musical key estimation (e.g. `"F# min"`, `"C maj"`) over melodic notes.
+    /// Returns `None` if too few distinct pitches exist.
     pub fn infer_musical_key(&self) -> Option<String> {
-        const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
-        const MAJOR: [f64; 12] =
-            [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
-        const MINOR: [f64; 12] =
-            [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
+        self.infer_key_without(&HashSet::new())
+    }
 
-        // Identify channels that actually carry melodic pitch variation (generators or multi-key samplers).
-        let mut ch_keys: HashMap<u16, Vec<u16>> = HashMap::new();
-        for pat in &self.patterns {
-            for note in &pat.notes {
-                ch_keys.entry(note.channel_iid).or_default().push(note.key);
+    /// The same without the notes of these channels: drums have no key.
+    pub fn infer_key_without(&self, drums: &HashSet<u16>) -> Option<String> {
+        const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+        let mut all = [0.0; 12];
+        for (iid, weights) in self.pitch_weights() {
+            if drums.contains(&iid) {
+                continue;
+            }
+            for (sum, weight) in all.iter_mut().zip(weights) {
+                *sum += weight;
             }
         }
-        let mut hist = [0.0f64; 12];
-        let mut total = 0.0f64;
-        for pat in &self.patterns {
-            for note in &pat.notes {
-                let is_melodic = self.channel(note.channel_iid).is_some_and(|ch| {
-                    ch.channel_type == Some(CHANNEL_TYPE_GENERATOR)
-                        || ch_keys.get(&note.channel_iid).is_some_and(|ks| {
-                            let first = ks.first().copied().unwrap_or(60);
-                            ks.iter().any(|&k| k != first)
-                        })
-                });
-                if is_melodic {
-                    let weight = (note.duration.max(24) as f64).min(1920.0);
-                    hist[(note.key % 12) as usize] += weight;
-                    total += weight;
-                }
-            }
+        let (root, minor) = key_of_pitches(&all)?;
+        Some(format!("{} {}", NAMES[root], if minor { "min" } else { "maj" }))
+    }
+
+    /// How long each of the 12 pitches sounds, for each channel that carries a melody:
+    /// generators, and samplers played on more than one key.
+    pub fn pitch_weights(&self) -> HashMap<u16, [f64; 12]> {
+        struct Part {
+            first_key: u16,
+            melodic: bool,
+            weights: [f64; 12],
         }
-        let active_pcs = hist.iter().filter(|&&w| w > 0.0).count();
-        if total <= 0.0 || active_pcs < 3 {
-            return None;
+        let types: HashMap<u16, Option<u8>> =
+            self.channels.iter().map(|ch| (ch.iid, ch.channel_type)).collect();
+        let mut parts: HashMap<u16, Part> = HashMap::new();
+        for note in self.patterns.iter().flat_map(|pat| &pat.notes) {
+            let Some(channel_type) = types.get(&note.channel_iid) else {
+                continue;
+            };
+            let part = parts.entry(note.channel_iid).or_insert_with(|| Part {
+                first_key: note.key,
+                melodic: *channel_type == Some(CHANNEL_TYPE_GENERATOR),
+                weights: [0.0; 12],
+            });
+            part.melodic |= note.key != part.first_key;
+            part.weights[usize::from(note.key % 12)] += f64::from(note.duration.clamp(24, 1920));
         }
-        let mean_h = total / 12.0;
-        let corr = |profile: &[f64; 12], shift: usize| -> f64 {
-            let mean_p: f64 = profile.iter().sum::<f64>() / 12.0;
-            let (mut num, mut den_h, mut den_p) = (0.0, 0.0, 0.0);
-            for i in 0..12 {
-                let dh = hist[(i + shift) % 12] - mean_h;
-                let dp = profile[i] - mean_p;
-                num += dh * dp;
-                den_h += dh * dh;
-                den_p += dp * dp;
-            }
-            if den_h <= 1e-9 || den_p <= 1e-9 { 0.0 } else { num / (den_h * den_p).sqrt() }
-        };
-        let mut best = (f64::NEG_INFINITY, 0usize, false);
-        for root in 0..12 {
-            let r_maj = corr(&MAJOR, root);
-            if r_maj > best.0 {
-                best = (r_maj, root, false);
-            }
-            let r_min = corr(&MINOR, root);
-            if r_min > best.0 {
-                best = (r_min, root, true);
-            }
-        }
-        if best.0 < 0.25 {
-            return None;
-        }
-        Some(format!("{} {}", NAMES[best.1], if best.2 { "min" } else { "maj" }))
+        parts.retain(|_, part| part.melodic);
+        parts.into_iter().map(|(iid, part)| (iid, part.weights)).collect()
     }
 
     /// Finds the first bar where drums and melodic channels overlap in the playlist
@@ -376,6 +358,44 @@ impl FlpProject {
         }
         first_active_bar.unwrap_or(0).saturating_mul(bar)
     }
+}
+
+/// The key that fits these pitch weights best, as its root (`0` = C) and whether it is minor:
+/// Krumhansl-Schmuckler pitch-class correlation. `None` if too few distinct pitches exist.
+pub fn key_of_pitches(hist: &[f64; 12]) -> Option<(usize, bool)> {
+    const MAJOR: [f64; 12] =
+        [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
+    const MINOR: [f64; 12] =
+        [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
+
+    if hist.iter().filter(|&&w| w > 0.0).count() < 3 {
+        return None;
+    }
+    let mean_h = hist.iter().sum::<f64>() / 12.0;
+    let corr = |profile: &[f64; 12], shift: usize| -> f64 {
+        let mean_p: f64 = profile.iter().sum::<f64>() / 12.0;
+        let (mut num, mut den_h, mut den_p) = (0.0, 0.0, 0.0);
+        for i in 0..12 {
+            let dh = hist[(i + shift) % 12] - mean_h;
+            let dp = profile[i] - mean_p;
+            num += dh * dp;
+            den_h += dh * dh;
+            den_p += dp * dp;
+        }
+        if den_h <= 1e-9 || den_p <= 1e-9 { 0.0 } else { num / (den_h * den_p).sqrt() }
+    };
+    let mut best = (f64::NEG_INFINITY, 0usize, false);
+    for root in 0..12 {
+        let r_maj = corr(&MAJOR, root);
+        if r_maj > best.0 {
+            best = (r_maj, root, false);
+        }
+        let r_min = corr(&MINOR, root);
+        if r_min > best.0 {
+            best = (r_min, root, true);
+        }
+    }
+    (best.0 >= 0.25).then_some((best.1, best.2))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -459,6 +479,28 @@ fn decode_flp_string(raw: &[u8]) -> String {
             raw.iter().map(|&b| b as char).collect::<String>().trim_end_matches('\0').to_owned()
         }
     }
+}
+
+/// True if FL Studio only names the wrapper that every VST runs in, not the VST itself.
+fn is_wrapper(plugin_name: &str) -> bool {
+    plugin_name.trim().eq_ignore_ascii_case("fruity wrapper")
+}
+
+/// The name of the VST inside a "Fruity Wrapper", from the wrapper's saved state (`ev=213`):
+/// a `u32` version, then records of `u32 id, u64 length, bytes`.
+fn wrapped_plugin_name(state: &[u8]) -> Option<String> {
+    const PLUGIN_NAME: u32 = 54;
+    let mut rest = state.get(4..)?;
+    while let Some((head, tail)) = rest.split_first_chunk::<12>() {
+        let length = u64::from_le_bytes(head[4..].try_into().ok()?);
+        let (value, after) = tail.split_at_checked(usize::try_from(length).ok()?)?;
+        if read_u32_le(head, 0) == Some(PLUGIN_NAME) {
+            let name = decode_flp_string(value.get(..512).unwrap_or(value)).trim().to_owned();
+            return (!name.is_empty() && !name.chars().any(char::is_control)).then_some(name);
+        }
+        rest = after;
+    }
+    None
 }
 
 /// Parse raw FLdt events without copying large binary payloads.
@@ -623,7 +665,9 @@ fn extract_pattern_notes(
             let pos = read_u32_le(payload, off).unwrap_or(0);
             let flags = read_u16_le(payload, off + 4).unwrap_or(0);
             let duration = read_u32_le(payload, off + 8).unwrap_or(0);
-            let key = read_u16_le(payload, off + 12).unwrap_or(60).min(131);
+            // The shorter records have a one-byte key, with the fine pitch in the byte after it.
+            let key_mask = if stride == 24 { 0xFFFF } else { 0xFF };
+            let key = (read_u16_le(payload, off + 12).unwrap_or(60) & key_mask).min(131);
             let (fine_pitch, pan, velocity) = if stride == 24 {
                 (payload[off + 16], payload[off + 20].min(128), payload[off + 21].min(128))
             } else {
@@ -934,6 +978,17 @@ pub fn parse_flp_bytes_with_mode(data: &[u8], project: &mut FlpProject, mode: Pa
                     }
                 }
             }
+            (213, EventVal::Bytes(raw)) => {
+                if let Some(iid) = current_iid
+                    && let Some(ch) = channels.get_mut(&iid)
+                    && is_wrapper(&ch.plugin_name)
+                    && let Some(name) = wrapped_plugin_name(raw)
+                {
+                    ch.plugin_name = name;
+                }
+            }
+            // The mixer starts here: its effects must not end up on the last channel.
+            (236, _) => current_iid = None,
             (203, EventVal::Bytes(raw)) => {
                 if let Some(iid) = current_iid
                     && let Some(ch) = channels.get_mut(&iid)
@@ -1449,6 +1504,99 @@ mod tests {
         // Drop starts at bar 2 (tick 384) where melody + drums overlap!
         assert_eq!(proj.find_drop_tick(), 384);
         assert_eq!(proj.infer_musical_key().as_deref(), Some("A min"));
+    }
+
+    /// An event with data shorter than 128 bytes.
+    fn data_event(id: u8, data: &[u8]) -> Vec<u8> {
+        [&[id, data.len() as u8], data].concat()
+    }
+
+    /// What a "Fruity Wrapper" saves: a version, then records of id, length and bytes.
+    fn wrapper_state(records: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut state = 10u32.to_le_bytes().to_vec();
+        for (id, bytes) in records {
+            state.extend(id.to_le_bytes());
+            state.extend((bytes.len() as u64).to_le_bytes());
+            state.extend(*bytes);
+        }
+        state
+    }
+
+    fn file_with(events: &[Vec<u8>]) -> Vec<u8> {
+        let body = events.concat();
+        let mut file = b"FLhd\x06\x00\x00\x00\x00\x00\x01\x00\x60\x00FLdt".to_vec();
+        file.extend((body.len() as u32).to_le_bytes());
+        file.extend(body);
+        file
+    }
+
+    fn parse_bytes(file: &[u8], mode: ParseMode) -> FlpProject {
+        let mut project = FlpProject::blank(PathBuf::from("test.flp"));
+        parse_flp_bytes_with_mode(file, &mut project, mode);
+        project
+    }
+
+    #[test]
+    fn a_vst_has_its_own_name_and_mixer_effects_stay_out_of_the_channels() {
+        let vst = wrapper_state(&[(1, &[0; 20]), (54, b"Pianoteq 8"), (56, b"Modartt")]);
+        let effect = wrapper_state(&[(54, b"Some Reverb")]);
+        let old = [&[4, 0, 0, 0][..], &[0xFF; 60]].concat();
+        let wrapper = data_event(201, b"Fruity Wrapper\0");
+        let file = file_with(&[
+            data_event(199, b"20.8.4.2576\0"),
+            vec![64, 0, 0],
+            wrapper.clone(),
+            data_event(203, b"My intro\0"),
+            data_event(213, &vst),
+            vec![64, 1, 0],
+            wrapper.clone(),
+            data_event(213, &old),
+            vec![64, 2, 0],
+            data_event(236, &[0; 12]),
+            wrapper,
+            data_event(203, b"Hall\0"),
+            data_event(213, &effect),
+        ]);
+        for mode in [ParseMode::Summary, ParseMode::Full] {
+            let p = parse_bytes(&file, mode);
+            let names: Vec<_> =
+                p.channels.iter().map(|c| (c.name.as_str(), c.plugin_name.as_str())).collect();
+            assert_eq!(names, [("My intro", "Pianoteq 8"), ("", "Fruity Wrapper"), ("", "")]);
+            assert_eq!(p.fx_plugins, ["Fruity Wrapper"]);
+        }
+        for len in 0..file.len() {
+            parse_bytes(&file[..len], ParseMode::Full);
+        }
+    }
+
+    #[test]
+    fn damaged_wrapper_states_have_no_name() {
+        let good = wrapper_state(&[(54, b"Serum")]);
+        assert_eq!(wrapped_plugin_name(&good).as_deref(), Some("Serum"));
+        for len in 0..good.len() {
+            assert_eq!(wrapped_plugin_name(&good[..len]), None);
+        }
+        let mut huge = good.clone();
+        huge[8..16].fill(0xFF);
+        assert_eq!(wrapped_plugin_name(&huge), None);
+        assert_eq!(wrapped_plugin_name(&wrapper_state(&[(54, b"")])), None);
+        assert_eq!(wrapped_plugin_name(&wrapper_state(&[(54, b"\x01\x02\x03")])), None);
+    }
+
+    #[test]
+    fn old_note_records_have_a_one_byte_key() {
+        // As in files of FL Studio 7: key 60 with a fine pitch of 120 after it.
+        let mut record = [0u8; 20];
+        record[8] = 24;
+        record[12] = 60;
+        record[13] = 120;
+        let file = file_with(&[
+            data_event(199, b"7.0.0\0"),
+            vec![64, 0, 0],
+            vec![65, 1, 0],
+            data_event(224, &record),
+        ]);
+        assert_eq!(parse_bytes(&file, ParseMode::Full).patterns[0].notes[0].key, 60);
     }
 
     #[test]
