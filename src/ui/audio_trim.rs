@@ -418,7 +418,7 @@ fn limit(
     let text = format!("Longest in {}", group.name);
     let switch = ui.add_enabled_ui(possible, |ui| checkbox(ui, &mut on, text)).inner;
     let hint = "Longer samples are cut off there. One with a trim of its own keeps that, and a \
-                folder goes before a category.";
+                folder goes before a category. Folders inside a folder have their own.";
     let switch = switch.on_hover_text(hint);
     if switch.changed() {
         let length = kept.filter(|_| on).map(|ms| ms.ceil().max(1.0) as u64 * 1000);
