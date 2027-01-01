@@ -68,11 +68,18 @@ pub fn install(ctx: &Context, places: &[PathBuf]) -> Found {
         fonts.families.entry(family).or_default().insert(0, name.to_owned());
     };
     if let Some(folder) = std::env::var_os("WINDIR").map(|dir| PathBuf::from(dir).join("Fonts")) {
-        for (file, family) in
-            [("segoeui.ttf", FontFamily::Proportional), ("seguisb.ttf", strong_family())]
-        {
+        for (file, family) in [
+            ("segoeui.ttf", FontFamily::Proportional),
+            ("seguisb.ttf", strong_family()),
+            ("consola.ttf", FontFamily::Monospace),
+        ] {
             match read(&folder.join(file)) {
                 Some(bytes) => add(family, file, bytes, FontTweak::default()),
+                None if family == FontFamily::Monospace => {
+                    if let Some(bytes) = read(&folder.join("segoeui.ttf")) {
+                        add(family, "segoeui-mono.ttf", bytes, FontTweak::default());
+                    }
+                }
                 None => tracing::info!(file, "using the built-in font instead"),
             }
         }

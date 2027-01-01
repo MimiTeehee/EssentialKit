@@ -1,13 +1,13 @@
 [package]
 name = "essentialkit"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 rust-version = "1.95"
 description = "Native Windows FL Studio drumkit studio, FLP usage scanner, customizer, and backup manager"
 publish = false
 
 [dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "x11"] }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "glow"] }
 egui_extras = "0.38.1"
 directories = "6.0"
 serde = { version = "1.0", features = ["derive"] }
@@ -62,5 +62,7 @@ zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 winresource = "0.1"
 
 [profile.release]
-lto = "thin"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
 strip = true

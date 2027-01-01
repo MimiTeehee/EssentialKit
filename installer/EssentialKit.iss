@@ -1,6 +1,6 @@
 ; Inno Setup 6 script for EssentialKit (Windows x64)
 #ifndef AppVersion
-  #define AppVersion "0.4.2"
+  #define AppVersion "0.4.3"
 #endif
 
 [Setup]
