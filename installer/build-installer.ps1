@@ -24,7 +24,7 @@ if ($Build) {
     }
 }
 
-$ReleaseExe = Join-Path $RepoRoot 'target\release\essentialkit.exe'
+$ReleaseExe = Join-Path $RepoRoot 'target\release\EssentialKit.exe'
 if (-not (Test-Path $ReleaseExe)) {
     throw "Missing release binary: $ReleaseExe (run with -Build or cargo build --release first)"
 }

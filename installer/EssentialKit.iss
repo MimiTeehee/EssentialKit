@@ -1,6 +1,6 @@
 ; Inno Setup 6 script for EssentialKit (Windows x64)
 #ifndef AppVersion
-  #define AppVersion "0.4.3"
+  #define AppVersion "0.4.4"
 #endif
 
 [Setup]
@@ -38,7 +38,7 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription
 Name: "addtopath"; Description: "Add EssentialKit to &PATH"; GroupDescription: "Additional options:"; Flags: checkedonce
 
 [Files]
-Source: "..\target\release\essentialkit.exe"; DestDir: "{app}"; DestName: "EssentialKit.exe"; Flags: ignoreversion
+Source: "..\target\release\EssentialKit.exe"; DestDir: "{app}"; DestName: "EssentialKit.exe"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion

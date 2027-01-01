@@ -53,7 +53,7 @@ Open **Settings → General → Updates** and click **Check for updates**. When 
 
 - **Global Folders**: Configure project and sample folders once and share them across Manager, Scanner, and Organizer.
 - **Appearance**: Frameless Windows 11 rounded window, Dark & Light modes, UI scaling (`80%-150%`), custom font support (including CJK/Japanese fallback), and optional theme/glass sync with OpenExplorer & NyanWM.
-- **Workflow Helpers**: Opt-in **Start with FL Studio** launcher and **OpenPilot / OpenExplorer** reveal integration.
+- **Workflow Helpers**: Opt-in **Start with FL Studio** launcher and **OpenExplorer** reveal integration.
 
 ---
 
@@ -90,7 +90,7 @@ Hardware Play / Pause / Next / Previous media keys are supported via Windows SMT
 Requires Windows 10/11, the MSVC C++ build tools, and Rust `1.95+` (pinned via `rust-toolchain.toml`):
 
 ```powershell
-cargo build --release   # outputs target\release\essentialkit.exe
+cargo build --release   # outputs target\release\EssentialKit.exe
 cargo test
 ```
 

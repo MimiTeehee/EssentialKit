@@ -1,11 +1,15 @@
 [package]
 name = "essentialkit"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2024"
 rust-version = "1.95"
 description = "A native Windows toolkit for FL Studio producers to manage projects and build drumkits, written in Rust."
 publish = false
 license = "GPL-3.0-or-later"
+
+[[bin]]
+name = "EssentialKit"
+path = "src/main.rs"
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "glow"] }

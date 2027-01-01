@@ -203,13 +203,13 @@ fn appearance_and_startup(ui: &mut Ui, cx: &mut PageContext<'_>) {
         ));
 
         let oe_hint = filesystem::find_open_explorer_exe().map_or_else(
-            || "OpenPilot / OpenExplorer not found — falls back to Windows Explorer.".to_owned(),
+            || "OpenExplorer not found (falls back to Windows Explorer).".to_owned(),
             |p| format!("Detected: {}", p.display()),
         );
         theme::draw_pill_toggle(
             ui,
             Id::unique("set_use_oe"),
-            "Open folders with OpenPilot / OpenExplorer",
+            "Open folders with OpenExplorer",
             &mut cx.settings.use_open_explorer,
             cx.palette,
         )
