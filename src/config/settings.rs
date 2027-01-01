@@ -202,6 +202,8 @@ pub struct Settings {
     pub glass_opacity: f32,
     /// Sync dark/light & Liquid Glass opacity from OpenExplorer (`%APPDATA%\RustPilot\prefs.json`).
     pub sync_openexplorer_theme: bool,
+    #[serde(default)]
+    pub onboarding_completed: bool,
     /// Interface scale in percent, on top of the Windows display scale.
     pub scale_percent: u16,
     pub reopen_last_page: bool,
@@ -256,6 +258,7 @@ impl Default for Settings {
             liquid_glass: true,
             glass_opacity: 0.74,
             sync_openexplorer_theme: true,
+            onboarding_completed: false,
             scale_percent: 100,
             reopen_last_page: true,
             last_page: Module::Dashboard,

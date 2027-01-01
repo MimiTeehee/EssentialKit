@@ -41,6 +41,7 @@ Name: "addtopath"; Description: "Add EssentialKit to &PATH"; GroupDescription: "
 Source: "..\target\release\essentialkit.exe"; DestDir: "{app}"; DestName: "EssentialKit.exe"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\EssentialKit"; Filename: "{app}\EssentialKit.exe"

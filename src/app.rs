@@ -117,6 +117,9 @@ pub struct RumbleApp {
     native_hwnd: Option<isize>,
     smtc: crate::utils::smtc::SmtcController,
     updater: crate::utils::updater::UpdaterState,
+    sf_fonts: fonts::SfFontInstaller,
+    sf_font_status: fonts::SfFontDownloadStatus,
+    onboarding_open: bool,
     applied_glass: Option<(bool, bool, u8)>,
     base_wallpaper: Option<Arc<win_glass::DecodedWallpaper>>,
     wallpaper_rx: Option<Receiver<Arc<win_glass::DecodedWallpaper>>>,
@@ -173,7 +176,11 @@ struct RunningBackup {
 
 impl RumbleApp {
     pub fn new(ctx: &Context, paths: AppPaths, loaded: LoadedSettings, output: Output) -> Self {
-        let font = fonts::install(ctx, &fonts::places(&paths.fonts_dir));
+        let font_places = fonts::places(&paths.fonts_dir);
+        let font = fonts::install(ctx, &font_places);
+        let onboarding_open = matches!(output, Output::System)
+            && !loaded.settings.onboarding_completed
+            && !fonts::is_sf_pro_installed(&font_places);
         // The scale lives in settings; egui's own zoom keys would bypass it.
         ctx.options_mut(|options| options.zoom_with_keyboard = false);
 
@@ -248,6 +255,9 @@ impl RumbleApp {
             picker: Picker::default(),
             pick: None,
             system_output,
+            sf_fonts: fonts::SfFontInstaller::default(),
+            sf_font_status: fonts::SfFontDownloadStatus::default(),
+            onboarding_open,
             clipboard,
             copied: None,
             pasted: None,
@@ -840,6 +850,8 @@ impl RumbleApp {
                 self.updater.start_download_and_apply(info, ctx);
             }
             Action::CancelUpdateDownload => self.updater.cancel(),
+            Action::DownloadSfProFonts => self.sf_fonts.start(ctx),
+            Action::OpenOnboarding => self.onboarding_open = true,
             Action::OpenExternalUrl(url) => crate::utils::updater::open_url(&url),
         }
     }
@@ -2167,6 +2179,100 @@ impl RumbleApp {
         }
     }
 
+    fn show_onboarding(&mut self, ctx: &Context, palette: theme::Palette) {
+        if !self.onboarding_open {
+            return;
+        }
+        let sf_installed =
+            fonts::is_sf_pro_installed(&fonts::places(&self.paths.fonts_dir));
+        let sf = self.sf_font_status.clone();
+        let mut close = false;
+        let mut start_dl = false;
+        let modal = ui::widgets::dialog("onboarding", palette).show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.heading(egui::RichText::new("Welcome to EssentialKit").color(palette.text));
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    "Optional setup for Apple-style SF Pro typography used across the UI.",
+                )
+                .color(palette.muted),
+            );
+            ui.add_space(12.0);
+            ui::widgets::card(ui, palette, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(egui::RichText::new("Apple SF Pro Fonts").color(palette.text));
+                    ui.add_space(6.0);
+                    let (badge, col) = if sf_installed {
+                        ("Installed", palette.live)
+                    } else {
+                        ("Not installed", palette.warning)
+                    };
+                    ui.label(egui::RichText::new(badge).small().color(col));
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Source:")
+                            .small()
+                            .color(palette.muted),
+                    );
+                    if ui.link("github.com/barracudagouda/San-Francisco-Pro-Fonts ↗").clicked() {
+                        crate::utils::updater::open_url(fonts::SF_PRO_REPO_URL);
+                    }
+                });
+                ui.add_space(8.0);
+                let btn_label = if sf.running {
+                    "Downloading…"
+                } else if sf_installed {
+                    "Reinstall SF Pro"
+                } else {
+                    "Download SF Pro"
+                };
+                if ui
+                    .add_enabled(!sf.running, egui::Button::new(btn_label))
+                    .clicked()
+                {
+                    start_dl = true;
+                }
+                if sf.running {
+                    ui.add_space(6.0);
+                    let total = sf.total.max(1) as f32;
+                    let frac = (sf.done as f32 / total).clamp(0.0, 1.0);
+                    let text = format!(
+                        "Downloading ({}/{}): {}",
+                        (sf.done + 1).min(sf.total),
+                        sf.total,
+                        sf.current_file
+                    );
+                    theme::progress_bar(ui, palette, frac, &text, ui.available_width());
+                } else if let Some((ref msg, is_err)) = sf.message {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(msg).small().color(if is_err {
+                            palette.error
+                        } else {
+                            palette.live
+                        }),
+                    );
+                }
+            });
+            ui.add_space(12.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui::widgets::primary_button(ui, palette, "Get Started").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if start_dl {
+            self.sf_fonts.start(ctx);
+        }
+        if close || modal.should_close() {
+            self.onboarding_open = false;
+            self.settings.onboarding_completed = true;
+        }
+    }
+
     fn show_dialog(&mut self, ctx: &Context, palette: theme::Palette) {
         let Some(mut dialog) = self.dialog.take() else { return };
         match (project::show(&mut dialog, ctx, palette), dialog) {
@@ -2295,6 +2401,14 @@ impl RumbleApp {
     pub fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.poll_background(&ctx);
+        self.sf_font_status = self.sf_fonts.snapshot();
+        if self.sf_font_status.running {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        if self.sf_fonts.take_needs_reload() {
+            self.font = fonts::install(&ctx, &fonts::places(&self.paths.fonts_dir));
+            self.report("Installed Apple SF Pro fonts.");
+        }
         if self.applied_shortcuts.as_ref() != Some(&self.settings.shortcuts) {
             shortcuts::install(&ctx, &self.settings.shortcuts);
             self.applied_shortcuts = Some(self.settings.shortcuts.clone());
@@ -2331,6 +2445,7 @@ impl RumbleApp {
                     || self.backup.is_some(),
                 live_sync,
                 update_status: &self.updater.status,
+                sf_font_status: &self.sf_font_status,
                 templates: &self.templates,
                 folder_templates: &self.folder_templates,
                 nfo_templates: &self.nfo_templates,
@@ -2370,6 +2485,7 @@ impl RumbleApp {
                         || self.backup.is_some(),
                     live_sync,
                     update_status: &self.updater.status,
+                sf_font_status: &self.sf_font_status,
                     templates: &self.templates,
                     folder_templates: &self.folder_templates,
                     nfo_templates: &self.nfo_templates,
@@ -2428,6 +2544,7 @@ impl RumbleApp {
             self.apply_action(action, &ctx);
         }
         self.show_dialog(&ctx, palette);
+        self.show_onboarding(&ctx, palette);
         self.ask_save(&ctx, palette);
         self.accept_drops(&ctx, palette);
         self.apply_look(&ctx);

@@ -1374,6 +1374,7 @@ mod tests {
             busy: false,
             live_sync: LiveSyncState::NotLinked,
             update_status: &crate::utils::updater::UpdateStatus::Idle,
+            sf_font_status: &fonts::SfFontDownloadStatus::default(),
             templates: &templates,
             folder_templates: &folder_templates,
             nfo_templates: &nfo_templates,

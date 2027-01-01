@@ -1,14 +1,14 @@
 # EssentialKit
 
-A native Windows toolkit for FL Studio producers — manage, organize, and audition `.flp` projects without opening FL Studio, scan your most-used samples, and build/style custom drumkits. Written in Rust; runs locally and offline (only contacts GitHub if you check for updates).
+A native Windows toolkit for FL Studio producers to manage projects, audition `.flp` files without opening FL Studio, scan sample usage, and build custom drumkits, written in Rust.
 
 ## Download
 
 Grab the latest build from [GitHub Releases](https://github.com/MimiTeehee/EssentialKit/releases/latest):
 
-- **`EssentialKit-vX.Y.Z-Setup.exe`** — Windows installer (per-user by default, optional Desktop shortcut, Start Menu entry, `PATH` integration, and clean uninstaller).
-- **`EssentialKit.exe`** — portable standalone Windows x64 binary.
-- **`EssentialKit-vX.Y.Z-windows-x64.zip`** — portable archive with `EssentialKit.exe`, `README.md`, and `THIRD_PARTY.md`.
+- **`EssentialKit-vX.Y.Z-Setup.exe`**: Windows installer (per-user by default, optional Desktop shortcut, Start Menu entry, `PATH` integration, and clean uninstaller).
+- **`EssentialKit.exe`**: portable standalone Windows x64 binary.
+- **`EssentialKit-vX.Y.Z-windows-x64.zip`**: portable archive with `EssentialKit.exe`, `README.md`, and `THIRD_PARTY.md`.
 
 Requires Windows 10 or Windows 11 (64-bit).
 
@@ -23,7 +23,7 @@ Open **Settings → General → Updates** and click **Check for updates**. When 
 ### Projects
 
 - **Manager**
-  - Tracks projects across FL Studio (12–2026+) as well as Ableton Live, Logic Pro, Cubase, Pro Tools, REAPER, Studio One, Bitwig, and custom extensions. (DAW filter tabs hide automatically if only FL Studio projects are found.)
+  - Tracks projects across FL Studio (12-2026+) as well as Ableton Live, Logic Pro, Cubase, Pro Tools, REAPER, Studio One, Bitwig, and custom extensions. (DAW filter tabs hide automatically if only FL Studio projects are found.)
   - Automatically detects BPM, musical key, and workflow phase (**Melody**, **Arranging**, **Mixing**, **Mastering**, **Finished**) from `.flp` structure, with support for custom tags, hideable tags, multi-tag & year filters, deadlines, notes, and to-dos.
   - Project files are read-only; metadata is stored separately and follows moved files.
   - Single-click any project to inspect it, use the inline play button to audition right from the list, or switch to the **Folders** view (`Ctrl+Shift+P`) to browse `.flp` folders directly.
@@ -52,7 +52,7 @@ Open **Settings → General → Updates** and click **Check for updates**. When 
 ### Settings & Desktop Integration
 
 - **Global Folders**: Configure project and sample folders once and share them across Manager, Scanner, and Organizer.
-- **Appearance**: Frameless Windows 11 rounded window, Dark & Light modes, UI scaling (`80%–150%`), custom font support (including CJK/Japanese fallback), and optional theme/glass sync with OpenExplorer & NyanWM.
+- **Appearance**: Frameless Windows 11 rounded window, Dark & Light modes, UI scaling (`80%-150%`), custom font support (including CJK/Japanese fallback), and optional theme/glass sync with OpenExplorer & NyanWM.
 - **Workflow Helpers**: Opt-in **Start with FL Studio** launcher and **OpenPilot / OpenExplorer** reveal integration.
 
 ---
@@ -71,7 +71,7 @@ Most shortcuts can be remapped under **Settings → Shortcuts & Data**.
 | `Ctrl+L` | FL Project Scanner |
 | `Ctrl+1` | Dashboard |
 | `Ctrl+K` | Kit Studio |
-| `Ctrl+2` – `Ctrl+9` | Kit Maker pages (Library → Export Studio) |
+| `Ctrl+2` to `Ctrl+9` | Kit Maker pages (Library → Export Studio) |
 | `Ctrl+0` | Settings |
 | `Ctrl+B` | Collapse / expand sidebar |
 | `Ctrl+P` | Toggle FL Studio Browser preview |
@@ -114,3 +114,7 @@ Set `ESSENTIALKIT_LOG=debug` for verbose logging.
 - [FL Studio `.flp` Parser Notes](docs/flp-format.md)
 - [Supported DAW Project Formats](docs/daw-formats.md)
 - [FL Studio `.nfo` Format Notes](docs/nfo-format.md)
+
+## License
+
+Licensed under the [GNU General Public License v3.0](LICENSE).

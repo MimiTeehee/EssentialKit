@@ -189,6 +189,10 @@ pub enum Action {
     DownloadAndInstallUpdate(crate::utils::updater::ReleaseInfo),
     /// Cancel an in-progress update download.
     CancelUpdateDownload,
+    /// Download and install Apple SF Pro fonts from GitHub.
+    DownloadSfProFonts,
+    /// Re-open the first-run onboarding modal.
+    OpenOnboarding,
     /// Open an external `https://` URL in the default browser.
     OpenExternalUrl(String),
 }
@@ -207,6 +211,8 @@ pub struct PageContext<'a> {
     pub live_sync: kit_edit::LiveSyncState,
     /// Current state of the in-app GitHub Releases updater.
     pub update_status: &'a crate::utils::updater::UpdateStatus,
+    /// Current state of the optional Apple SF Pro font download.
+    pub sf_font_status: &'a fonts::SfFontDownloadStatus,
     pub templates: &'a TemplateStore<Template>,
     pub folder_templates: &'a TemplateStore<FolderTemplate>,
     pub nfo_templates: &'a TemplateStore<NfoTemplate>,

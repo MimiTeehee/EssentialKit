@@ -891,6 +891,52 @@ fn font_section(ui: &mut Ui, cx: &mut PageContext<'_>) {
                 open_folder(cx, &cx.paths.fonts_dir.clone());
             }
         });
+        ui.add_space(6.0);
+        let sf_installed = crate::ui::fonts::is_sf_pro_installed(
+            &crate::ui::fonts::places(&cx.paths.fonts_dir),
+        );
+        let sf = cx.sf_font_status;
+        ui.horizontal_wrapped(|ui| {
+            let btn_label = if sf.running {
+                "Downloading SF Pro…"
+            } else if sf_installed {
+                "Reinstall SF Pro"
+            } else {
+                "Download SF Pro"
+            };
+            if ui.add_enabled(!sf.running, eframe::egui::Button::new(btn_label)).clicked() {
+                cx.actions.push(Action::DownloadSfProFonts);
+            }
+            if ui.button("Onboarding…").clicked() {
+                cx.actions.push(Action::OpenOnboarding);
+            }
+            if ui.link("barracudagouda/San-Francisco-Pro-Fonts ↗").clicked() {
+                cx.actions.push(Action::OpenExternalUrl(
+                    crate::ui::fonts::SF_PRO_REPO_URL.to_owned(),
+                ));
+            }
+        });
+        if sf.running {
+            ui.add_space(4.0);
+            let total = sf.total.max(1) as f32;
+            let frac = (sf.done as f32 / total).clamp(0.0, 1.0);
+            let text = format!(
+                "Downloading ({}/{}): {}",
+                (sf.done + 1).min(sf.total),
+                sf.total,
+                sf.current_file
+            );
+            super::theme::progress_bar(ui, cx.palette, frac, &text, ui.available_width().min(420.0));
+        } else if let Some((ref msg, is_err)) = sf.message {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(msg).small().color(if is_err {
+                    cx.palette.error
+                } else {
+                    cx.palette.live
+                }),
+            );
+        }
     });
 }
 

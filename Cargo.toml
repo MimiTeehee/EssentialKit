@@ -3,8 +3,9 @@ name = "essentialkit"
 version = "0.4.3"
 edition = "2024"
 rust-version = "1.95"
-description = "Native Windows FL Studio drumkit studio, FLP usage scanner, customizer, and backup manager"
+description = "A native Windows toolkit for FL Studio producers to manage projects and build drumkits, written in Rust."
 publish = false
+license = "GPL-3.0-or-later"
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "glow"] }
