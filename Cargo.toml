@@ -1,6 +1,6 @@
 [package]
 name = "essentialkit"
-version = "0.4.4"
+version = "0.4.5"
 edition = "2024"
 rust-version = "1.95"
 description = "A native Windows toolkit for FL Studio producers to manage projects and build drumkits, written in Rust."
