@@ -6,7 +6,8 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,7 +18,7 @@ use super::categorizer;
 use super::flp_parser::{
     CHANNEL_TYPE_AUDIO_CLIP, CHANNEL_TYPE_SAMPLER, FlpProject, find_flp_files, parse_flp,
 };
-use super::flp_resolver::{Resolved, SampleResolver, canonical_sample_key};
+use super::flp_resolver::{Resolved, canonical_sample_key, cached_sample_resolver};
 use crate::database::models::{Category, CategoryKind};
 
 /// High-level drumkit style bucket (optional EDM vs. Trap split).
@@ -653,26 +654,92 @@ fn analyze_directories_with_progress(
     }
 
     emit(ScanEvent::Indexing { search_dirs: options.search_dirs.len() });
-    let resolver = SampleResolver::new(&options.search_dirs, options.auto_discover_fl);
+    let resolver = cached_sample_resolver(&options.search_dirs, options.auto_discover_fl);
     let cats = default_categories();
 
     let total = flp_files.len();
-    let mut parsed_projects: Vec<FlpProject> = Vec::with_capacity(total);
-    let mut last_emit = Instant::now();
-    let mut cancelled = false;
-
-    for (idx, path) in flp_files.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            cancelled = true;
-            break;
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8).min(total.max(1));
+    let next_idx = AtomicUsize::new(0);
+    let done_count = AtomicUsize::new(0);
+    let last_emit = Mutex::new(Instant::now());
+    let has_progress = progress.is_some();
+    let mut ordered_results: Vec<(usize, FlpProject)> = if workers <= 1 || total <= 4 {
+        let mut out = Vec::with_capacity(total);
+        for (idx, path) in flp_files.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if idx == 0 || last_emit.lock().is_ok_and(|t| t.elapsed() >= Duration::from_millis(75)) {
+                let current = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_owned();
+                emit(ScanEvent::Progress { done: idx, total, current });
+                if let Ok(mut t) = last_emit.lock() {
+                    *t = Instant::now();
+                }
+            }
+            out.push((idx, parse_flp(path)));
         }
-        if idx == 0 || last_emit.elapsed() >= Duration::from_millis(75) {
-            let current = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_owned();
-            emit(ScanEvent::Progress { done: idx, total, current });
-            last_emit = Instant::now();
-        }
-        parsed_projects.push(parse_flp(path));
-    }
+        out
+    } else {
+        let (prog_tx, prog_rx) = channel::<(usize, String)>();
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let flp_files = &flp_files;
+                    let next_idx = &next_idx;
+                    let done_count = &done_count;
+                    let last_emit = &last_emit;
+                    let prog_tx = prog_tx.clone();
+                    s.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= total {
+                                break;
+                            }
+                            let path = &flp_files[idx];
+                            let proj = parse_flp(path);
+                            let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                            if has_progress
+                                && (done == 1
+                                    || done == total
+                                    || last_emit.try_lock().is_ok_and(|mut t| {
+                                        if t.elapsed() >= Duration::from_millis(75) {
+                                            *t = Instant::now();
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }))
+                            {
+                                let current =
+                                    path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_owned();
+                                let _ = prog_tx.send((done, current));
+                            }
+                            local.push((idx, proj));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            drop(prog_tx);
+            while let Ok((done, current)) = prog_rx.recv() {
+                emit(ScanEvent::Progress { done, total, current });
+            }
+            let mut combined = Vec::with_capacity(total);
+            for h in handles {
+                if let Ok(mut part) = h.join() {
+                    combined.append(&mut part);
+                }
+            }
+            combined
+        })
+    };
+    let cancelled = cancel.load(Ordering::Relaxed);
+    ordered_results.sort_by_key(|(idx, _)| *idx);
+    let parsed_projects: Vec<FlpProject> = ordered_results.into_iter().map(|(_, p)| p).collect();
 
     let mut parsed_count = 0usize;
     let mut failed_flps: Vec<(PathBuf, String)> = Vec::new();
@@ -822,7 +889,7 @@ fn analyze_directories_with_progress(
         newest_flp_date,
         parsed_flps: parsed_count,
         failed_flps,
-        search_dirs: resolver.search_dirs,
+        search_dirs: resolver.search_dirs.clone(),
         indexed_audio_files,
         samples,
         cancelled,

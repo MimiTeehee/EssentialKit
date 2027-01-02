@@ -985,7 +985,7 @@ pub fn parse_flp_bytes_with_mode(data: &[u8], project: &mut FlpProject, mode: Pa
                     }
                 }
             }
-            (213, EventVal::Bytes(raw)) => {
+            (213, EventVal::Bytes(raw)) if mode == ParseMode::Full => {
                 if let Some(iid) = current_iid
                     && let Some(ch) = channels.get_mut(&iid)
                 {
@@ -1580,7 +1580,8 @@ mod tests {
             let p = parse_bytes(&file, mode);
             let names: Vec<_> =
                 p.channels.iter().map(|c| (c.name.as_str(), c.plugin_name.as_str())).collect();
-            assert_eq!(names, [("My intro", "Pianoteq 8"), ("", "Fruity Wrapper"), ("", "")]);
+            let expected_vst = if mode == ParseMode::Full { "Pianoteq 8" } else { "Fruity Wrapper" };
+            assert_eq!(names, [("My intro", expected_vst), ("", "Fruity Wrapper"), ("", "")]);
             assert_eq!(p.fx_plugins, ["Fruity Wrapper"]);
         }
         for len in 0..file.len() {

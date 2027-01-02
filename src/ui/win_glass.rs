@@ -63,15 +63,117 @@ pub fn unpack_lparam_coords(lparam: isize) -> (i32, i32) {
     (x, y)
 }
 
+/// Packs signed screen/client coordinates into a Win32 `LPARAM` (`MAKELPARAM`).
+#[inline]
+pub fn pack_lparam_coords(x: i32, y: i32) -> isize {
+    ((x as i16 as u16 as u32) | ((y as i16 as u16 as u32) << 16)) as isize
+}
+
+/// Pure double-click detector for manual `WM_LBUTTONDOWN` tracking on drag zones.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn is_drag_double_click(
+    prev_ms: u32,
+    prev_x: i32,
+    prev_y: i32,
+    now_ms: u32,
+    x: i32,
+    y: i32,
+    max_dt_ms: u32,
+    max_dx: i32,
+    max_dy: i32,
+) -> bool {
+    if prev_ms == 0 {
+        return false;
+    }
+    now_ms.wrapping_sub(prev_ms) <= max_dt_ms
+        && (x - prev_x).abs() <= max_dx
+        && (y - prev_y).abs() <= max_dy
+}
+
+pub const RESIZE_EDGE_LEFT: u8 = 1 << 0;
+pub const RESIZE_EDGE_RIGHT: u8 = 1 << 1;
+pub const RESIZE_EDGE_TOP: u8 = 1 << 2;
+pub const RESIZE_EDGE_BOTTOM: u8 = 1 << 3;
+
+/// Pure 8-direction client-area border hit-test for frameless manual window resizing.
+/// Returns a bitmask of `RESIZE_EDGE_*` flags, or `0` when inside the interior / out of bounds.
+#[inline]
+pub fn hit_test_resize_edge(cx: i32, cy: i32, cw: i32, ch: i32, border_px: i32) -> u8 {
+    if cw <= 0 || ch <= 0 || border_px <= 0 || cx < 0 || cy < 0 || cx >= cw || cy >= ch {
+        return 0;
+    }
+    let b = border_px.min(cw / 4).min(ch / 4).max(1);
+    let corner = (b * 2 + 2).min(cw / 3).min(ch / 3);
+    let mut l = cx < b;
+    let mut r = cx >= cw - b;
+    let mut t = cy < b;
+    let mut bo = cy >= ch - b;
+    if !(l || r || t || bo) {
+        return 0;
+    }
+    if l || r {
+        t |= cy < corner;
+        bo |= cy >= ch - corner;
+    }
+    if t || bo {
+        l |= cx < corner;
+        r |= cx >= cw - corner;
+    }
+    let mut mask = 0u8;
+    if l {
+        mask |= RESIZE_EDGE_LEFT;
+    }
+    if r {
+        mask |= RESIZE_EDGE_RIGHT;
+    }
+    if t {
+        mask |= RESIZE_EDGE_TOP;
+    }
+    if bo {
+        mask |= RESIZE_EDGE_BOTTOM;
+    }
+    mask
+}
+
+/// Pure clamped resize rect calculator for frameless manual window resizing.
+/// Pins opposite edges when dragging past `min_w`/`min_h` so the window never slides.
+#[inline]
+pub fn compute_resized_rect(
+    start: [i32; 4],
+    edge: u8,
+    dx: i32,
+    dy: i32,
+    min_w: i32,
+    min_h: i32,
+) -> [i32; 4] {
+    let [mut l, mut t, mut r, mut b] = start;
+    if (edge & RESIZE_EDGE_LEFT) != 0 {
+        l = (start[0] + dx).min(start[2] - min_w);
+    }
+    if (edge & RESIZE_EDGE_RIGHT) != 0 {
+        r = (start[2] + dx).max(start[0] + min_w);
+    }
+    if (edge & RESIZE_EDGE_TOP) != 0 {
+        t = (start[1] + dy).min(start[3] - min_h);
+    }
+    if (edge & RESIZE_EDGE_BOTTOM) != 0 {
+        b = (start[3] + dy).max(start[1] + min_h);
+    }
+    [l, t, r, b]
+}
+
 #[cfg(windows)]
 mod imp {
     use super::{
-        DecodedWallpaper, DragHitZones, WinCtrlShortcuts, WindowMonitorGeometry,
-        hit_test_drag_zones, unpack_lparam_coords,
+        DecodedWallpaper, DragHitZones, RESIZE_EDGE_BOTTOM, RESIZE_EDGE_LEFT, RESIZE_EDGE_RIGHT,
+        RESIZE_EDGE_TOP, WinCtrlShortcuts, WindowMonitorGeometry, compute_resized_rect,
+        hit_test_drag_zones, hit_test_resize_edge, is_drag_double_click, pack_lparam_coords,
+        unpack_lparam_coords,
     };
     use std::ffi::c_void;
     use std::mem::size_of;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU32, Ordering};
     use std::sync::{Mutex, OnceLock};
     use windows::Win32::Foundation::{
         BOOL, CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -90,14 +192,14 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, DefWindowProcW, EnumWindows, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE,
         GWL_STYLE, GWLP_WNDPROC, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect,
-        GetWindowThreadProcessId, HTCAPTION, HTCLIENT, IsIconic, IsWindowVisible, IsZoomed,
+        GetWindowThreadProcessId, HTCAPTION, IsIconic, IsWindowVisible, IsZoomed,
         SPI_GETDESKWALLPAPER, SW_MAXIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetPropW,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_DISPLAYCHANGE,
-        WM_ERASEBKGND, WM_KEYDOWN, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
-        WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP,
-        WM_SETTINGCHANGE, WNDPROC, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-        WS_DLGFRAME, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_THICKFRAME,
+        WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCACTIVATE, WM_NCCALCSIZE,
+        WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN,
+        WM_NCRBUTTONUP, WM_SETTINGCHANGE, WNDPROC, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN,
+        WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_THICKFRAME,
     };
     use windows::core::{PCSTR, PWSTR, w};
 
@@ -106,8 +208,44 @@ mod imp {
     static PENDING_CTRL_BITS: AtomicU32 = AtomicU32::new(0);
     static WALLPAPER_DIRTY: AtomicBool = AtomicBool::new(true);
     static SETTING_CHANGED: AtomicBool = AtomicBool::new(false);
+    static LAST_DRAG_CLICK_MS: AtomicU32 = AtomicU32::new(0);
+    static LAST_DRAG_CLICK_X: AtomicI32 = AtomicI32::new(0);
+    static LAST_DRAG_CLICK_Y: AtomicI32 = AtomicI32::new(0);
+    static RESIZE_EDGE: AtomicU8 = AtomicU8::new(0);
+    static HOVER_RESIZE_EDGE: AtomicU8 = AtomicU8::new(0);
+    static RESIZE_START_CX: AtomicI32 = AtomicI32::new(0);
+    static RESIZE_START_CY: AtomicI32 = AtomicI32::new(0);
+    static RESIZE_START_L: AtomicI32 = AtomicI32::new(0);
+    static RESIZE_START_T: AtomicI32 = AtomicI32::new(0);
+    static RESIZE_START_R: AtomicI32 = AtomicI32::new(0);
+    static RESIZE_START_B: AtomicI32 = AtomicI32::new(0);
+    static RESIZE_LAST_L: AtomicI32 = AtomicI32::new(0);
+    static RESIZE_LAST_T: AtomicI32 = AtomicI32::new(0);
+    static RESIZE_LAST_R: AtomicI32 = AtomicI32::new(0);
+    static RESIZE_LAST_B: AtomicI32 = AtomicI32::new(0);
+    static RESIZE_MIN_W: AtomicI32 = AtomicI32::new(880);
+    static RESIZE_MIN_H: AtomicI32 = AtomicI32::new(540);
     static DRAG_HIT_ZONES: OnceLock<Mutex<DragHitZones>> = OnceLock::new();
     static PENDING_SIDEBAR_RCLICK: OnceLock<Mutex<Option<(i32, i32)>>> = OnceLock::new();
+
+    const BASE_MIN_W: i32 = 880;
+    const BASE_MIN_H: i32 = 540;
+    const WM_CANCELMODE: u32 = 0x001F;
+    const WM_SETCURSOR: u32 = 0x0020;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_CAPTURECHANGED: u32 = 0x0215;
+    const WM_MOUSELEAVE: u32 = 0x02A3;
+    const HTCLIENT_VAL: u16 = 1;
+    const VK_ESCAPE_VAL: usize = 0x1B;
+    const IDC_SIZENWSE: usize = 32642;
+    const IDC_SIZENESW: usize = 32643;
+    const IDC_SIZEWE: usize = 32644;
+    const IDC_SIZENS: usize = 32645;
+    const EVENT_SYSTEM_MOVESIZESTART: u32 = 0x000A;
+    const EVENT_SYSTEM_MOVESIZEEND: u32 = 0x000B;
+    const OBJID_WINDOW: i32 = 0;
+    const CHILDID_SELF: i32 = 0;
 
     fn drag_hit_zones_lock() -> &'static Mutex<DragHitZones> {
         DRAG_HIT_ZONES.get_or_init(|| Mutex::new(DragHitZones::default()))
@@ -151,12 +289,126 @@ mod imp {
         fn GetAsyncKeyState(v_key: i32) -> i16;
         fn InvalidateRect(hwnd: HWND, lp_rect: *const RECT, b_erase: i32) -> i32;
         fn PrintWindow(hwnd: HWND, hdc_blt: HDC, n_flags: u32) -> i32;
+        fn ReleaseCapture() -> i32;
+        fn SetCapture(hwnd: HWND) -> HWND;
+        fn GetCursorPos(lp_point: *mut POINT) -> i32;
+        fn GetClientRect(hwnd: HWND, lp_rect: *mut RECT) -> i32;
+        fn LoadCursorW(h_instance: *mut c_void, lp_cursor_name: *const u16) -> *mut c_void;
+        fn SetCursor(h_cursor: *mut c_void) -> *mut c_void;
+        fn NotifyWinEvent(event: u32, hwnd: HWND, id_object: i32, id_child: i32);
+        fn GetDpiForWindow(hwnd: HWND) -> u32;
+        fn GetDoubleClickTime() -> u32;
+        fn GetMessageTime() -> i32;
+        fn GetSystemMetrics(n_index: i32) -> i32;
         fn GetLayeredWindowAttributes(
             hwnd: HWND,
             pcr_key: *mut u32,
             pb_alpha: *mut u8,
             pdw_flags: *mut u32,
         ) -> i32;
+    }
+
+    #[inline]
+    unsafe fn resize_border_px(hwnd: HWND) -> i32 {
+        unsafe {
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            ((5 * dpi + 48) / 96).max(5)
+        }
+    }
+
+    #[inline]
+    unsafe fn cursor_for_resize_edge(edge: u8) -> *mut c_void {
+        let l = (edge & RESIZE_EDGE_LEFT) != 0;
+        let r = (edge & RESIZE_EDGE_RIGHT) != 0;
+        let t = (edge & RESIZE_EDGE_TOP) != 0;
+        let b = (edge & RESIZE_EDGE_BOTTOM) != 0;
+        let id = if (l && t) || (r && b) {
+            IDC_SIZENWSE
+        } else if (r && t) || (l && b) {
+            IDC_SIZENESW
+        } else if l || r {
+            IDC_SIZEWE
+        } else if t || b {
+            IDC_SIZENS
+        } else {
+            return std::ptr::null_mut();
+        };
+        unsafe { LoadCursorW(std::ptr::null_mut(), id as *const u16) }
+    }
+
+    #[inline]
+    unsafe fn current_cursor_resize_edge(hwnd: HWND) -> u8 {
+        unsafe {
+            if IsZoomed(hwnd).as_bool() {
+                return 0;
+            }
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt) == 0 || !ScreenToClient(hwnd, &mut pt).as_bool() {
+                return 0;
+            }
+            let mut cr = RECT::default();
+            if GetClientRect(hwnd, &mut cr) == 0 {
+                return 0;
+            }
+            hit_test_resize_edge(pt.x, pt.y, cr.right, cr.bottom, resize_border_px(hwnd))
+        }
+    }
+
+    unsafe fn finish_resize(hwnd: HWND, cancel: bool, call_release_capture: bool) {
+        let prev = RESIZE_EDGE.swap(0, Ordering::AcqRel);
+        if prev == 0 {
+            return;
+        }
+        HOVER_RESIZE_EDGE.store(0, Ordering::Relaxed);
+        unsafe {
+            if cancel {
+                let sl = RESIZE_START_L.load(Ordering::Relaxed);
+                let st = RESIZE_START_T.load(Ordering::Relaxed);
+                let sr = RESIZE_START_R.load(Ordering::Relaxed);
+                let sb = RESIZE_START_B.load(Ordering::Relaxed);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    sl,
+                    st,
+                    (sr - sl).max(1),
+                    (sb - st).max(1),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if call_release_capture {
+                let _ = ReleaseCapture();
+            }
+            NotifyWinEvent(EVENT_SYSTEM_MOVESIZEEND, hwnd, OBJID_WINDOW, CHILDID_SELF);
+        }
+    }
+
+    pub fn reapply_resize_cursor_if_needed() {
+        let active = RESIZE_EDGE.load(Ordering::Relaxed);
+        let hover = HOVER_RESIZE_EDGE.load(Ordering::Relaxed);
+        if active == 0 && hover == 0 {
+            return;
+        }
+        let hwnd_raw = HOOKED_HWND.load(Ordering::Relaxed);
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        unsafe {
+            let edge = if active != 0 {
+                active
+            } else {
+                let e = current_cursor_resize_edge(hwnd);
+                HOVER_RESIZE_EDGE.store(e, Ordering::Relaxed);
+                e
+            };
+            if edge != 0 {
+                let cur = cursor_for_resize_edge(edge);
+                if !cur.is_null() {
+                    let _ = SetCursor(cur);
+                }
+            }
+        }
     }
 
     pub fn is_wndproc_hooked() -> bool {
@@ -213,27 +465,223 @@ mod imp {
                     }
                     return LRESULT(1);
                 }
-                WM_NCHITTEST => {
-                    let orig = ORIG_WNDPROC.load(Ordering::Relaxed);
-                    let ht = if orig != 0 {
-                        let proc: WNDPROC = std::mem::transmute(orig);
-                        CallWindowProcW(proc, hwnd, msg, wparam, lparam)
-                    } else {
-                        DefWindowProcW(hwnd, msg, wparam, lparam)
-                    };
-                    if ht.0 == HTCLIENT as isize
-                        && hwnd.0 as isize == HOOKED_HWND.load(Ordering::Relaxed)
-                    {
-                        let (sx, sy) = unpack_lparam_coords(lparam.0);
-                        let mut pt = POINT { x: sx, y: sy };
-                        if ScreenToClient(hwnd, &mut pt).as_bool()
-                            && let Ok(zones) = drag_hit_zones_lock().try_lock()
-                            && hit_test_drag_zones(&zones, pt.x, pt.y)
-                        {
-                            return LRESULT(HTCAPTION as isize);
+                WM_SETCURSOR => {
+                    if hwnd.0 as isize == HOOKED_HWND.load(Ordering::Relaxed) {
+                        let active = RESIZE_EDGE.load(Ordering::Relaxed);
+                        if active != 0 {
+                            let cur = cursor_for_resize_edge(active);
+                            if !cur.is_null() {
+                                let _ = SetCursor(cur);
+                            }
+                            return LRESULT(1);
+                        }
+                        if (lparam.0 & 0xFFFF) as u16 == HTCLIENT_VAL {
+                            let edge = current_cursor_resize_edge(hwnd);
+                            HOVER_RESIZE_EDGE.store(edge, Ordering::Relaxed);
+                            if edge != 0 {
+                                let cur = cursor_for_resize_edge(edge);
+                                if !cur.is_null() {
+                                    let _ = SetCursor(cur);
+                                }
+                                return LRESULT(1);
+                            }
+                        } else {
+                            HOVER_RESIZE_EDGE.store(0, Ordering::Relaxed);
                         }
                     }
-                    return ht;
+                }
+                WM_MOUSELEAVE => {
+                    HOVER_RESIZE_EDGE.store(0, Ordering::Relaxed);
+                }
+                // Avoid returning HTCAPTION during passive WM_NCHITTEST hover (which causes severe
+                // mouse lag on Win11 DWM + D3D11 FLIP_DISCARD). Instead, intercept WM_LBUTTONDOWN
+                // in outer resize edges (native 8-direction resize loop) and empty sidebar/header
+                // drag zones (native OS move loop or double-click maximize).
+                WM_LBUTTONDOWN => {
+                    if hwnd.0 as isize == HOOKED_HWND.load(Ordering::Relaxed) {
+                        let alt =
+                            ((GetKeyState(0x12) | GetAsyncKeyState(0x12)) as u16 & 0x8000) != 0;
+                        if !alt {
+                            let (cx, cy) = unpack_lparam_coords(lparam.0);
+                            if !IsZoomed(hwnd).as_bool() {
+                                let mut cr = RECT::default();
+                                if GetClientRect(hwnd, &mut cr) != 0 {
+                                    let edge = hit_test_resize_edge(
+                                        cx,
+                                        cy,
+                                        cr.right,
+                                        cr.bottom,
+                                        resize_border_px(hwnd),
+                                    );
+                                    if edge != 0 {
+                                        LAST_DRAG_CLICK_MS.store(0, Ordering::Relaxed);
+                                        let mut cur_pt = POINT::default();
+                                        let mut wr = RECT::default();
+                                        if GetCursorPos(&mut cur_pt) != 0
+                                            && GetWindowRect(hwnd, &mut wr).is_ok()
+                                        {
+                                            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+                                            let min_w = (BASE_MIN_W * dpi + 48) / 96;
+                                            let min_h = (BASE_MIN_H * dpi + 48) / 96;
+                                            RESIZE_START_CX.store(cur_pt.x, Ordering::Relaxed);
+                                            RESIZE_START_CY.store(cur_pt.y, Ordering::Relaxed);
+                                            RESIZE_START_L.store(wr.left, Ordering::Relaxed);
+                                            RESIZE_START_T.store(wr.top, Ordering::Relaxed);
+                                            RESIZE_START_R.store(wr.right, Ordering::Relaxed);
+                                            RESIZE_START_B.store(wr.bottom, Ordering::Relaxed);
+                                            RESIZE_LAST_L.store(wr.left, Ordering::Relaxed);
+                                            RESIZE_LAST_T.store(wr.top, Ordering::Relaxed);
+                                            RESIZE_LAST_R.store(wr.right, Ordering::Relaxed);
+                                            RESIZE_LAST_B.store(wr.bottom, Ordering::Relaxed);
+                                            RESIZE_MIN_W.store(min_w, Ordering::Relaxed);
+                                            RESIZE_MIN_H.store(min_h, Ordering::Relaxed);
+                                            HOVER_RESIZE_EDGE.store(edge, Ordering::Relaxed);
+                                            RESIZE_EDGE.store(edge, Ordering::Release);
+                                            let _ = SetCapture(hwnd);
+                                            let cur = cursor_for_resize_edge(edge);
+                                            if !cur.is_null() {
+                                                let _ = SetCursor(cur);
+                                            }
+                                            NotifyWinEvent(
+                                                EVENT_SYSTEM_MOVESIZESTART,
+                                                hwnd,
+                                                OBJID_WINDOW,
+                                                CHILDID_SELF,
+                                            );
+                                            return LRESULT(0);
+                                        }
+                                    }
+                                }
+                            }
+                            let in_drag_zone = drag_hit_zones_lock()
+                                .try_lock()
+                                .map(|zones| hit_test_drag_zones(&zones, cx, cy))
+                                .unwrap_or(false);
+                            if !in_drag_zone {
+                                LAST_DRAG_CLICK_MS.store(0, Ordering::Relaxed);
+                            } else {
+                                let raw_ms = GetMessageTime() as u32;
+                                let now_ms = if raw_ms == 0 { 1 } else { raw_ms };
+                                let prev_ms = LAST_DRAG_CLICK_MS.load(Ordering::Relaxed);
+                                let prev_x = LAST_DRAG_CLICK_X.load(Ordering::Relaxed);
+                                let prev_y = LAST_DRAG_CLICK_Y.load(Ordering::Relaxed);
+                                let max_dt = GetDoubleClickTime().max(200);
+                                let max_dx = (GetSystemMetrics(36) / 2).max(4); // SM_CXDOUBLECLK
+                                let max_dy = (GetSystemMetrics(37) / 2).max(4); // SM_CYDOUBLECLK
+                                if is_drag_double_click(
+                                    prev_ms, prev_x, prev_y, now_ms, cx, cy, max_dt, max_dx,
+                                    max_dy,
+                                ) {
+                                    LAST_DRAG_CLICK_MS.store(0, Ordering::Relaxed);
+                                    let cmd = if IsZoomed(hwnd).as_bool() {
+                                        SW_RESTORE
+                                    } else {
+                                        SW_MAXIMIZE
+                                    };
+                                    let _ = ShowWindow(hwnd, cmd);
+                                    return LRESULT(0);
+                                }
+                                LAST_DRAG_CLICK_MS.store(now_ms, Ordering::Relaxed);
+                                LAST_DRAG_CLICK_X.store(cx, Ordering::Relaxed);
+                                LAST_DRAG_CLICK_Y.store(cy, Ordering::Relaxed);
+
+                                let mut rect_before = RECT::default();
+                                let _ = GetWindowRect(hwnd, &mut rect_before);
+                                let mut pt = POINT { x: cx, y: cy };
+                                if ClientToScreen(hwnd, &mut pt).as_bool() {
+                                    let screen_lp = LPARAM(pack_lparam_coords(pt.x, pt.y));
+                                    let _ = ReleaseCapture();
+                                    let res = DefWindowProcW(
+                                        hwnd,
+                                        WM_NCLBUTTONDOWN,
+                                        WPARAM(HTCAPTION as usize),
+                                        screen_lp,
+                                    );
+                                    let mut rect_after = RECT::default();
+                                    if GetWindowRect(hwnd, &mut rect_after).is_ok()
+                                        && (rect_after.left != rect_before.left
+                                            || rect_after.top != rect_before.top)
+                                    {
+                                        LAST_DRAG_CLICK_MS.store(0, Ordering::Relaxed);
+                                    }
+                                    return res;
+                                }
+                            }
+                        }
+                    }
+                }
+                WM_MOUSEMOVE => {
+                    let edge = RESIZE_EDGE.load(Ordering::Acquire);
+                    if edge != 0 && hwnd.0 as isize == HOOKED_HWND.load(Ordering::Relaxed) {
+                        let mut cur_pt = POINT::default();
+                        if GetCursorPos(&mut cur_pt) != 0 {
+                            let dx = cur_pt.x - RESIZE_START_CX.load(Ordering::Relaxed);
+                            let dy = cur_pt.y - RESIZE_START_CY.load(Ordering::Relaxed);
+                            let start = [
+                                RESIZE_START_L.load(Ordering::Relaxed),
+                                RESIZE_START_T.load(Ordering::Relaxed),
+                                RESIZE_START_R.load(Ordering::Relaxed),
+                                RESIZE_START_B.load(Ordering::Relaxed),
+                            ];
+                            let last = [
+                                RESIZE_LAST_L.load(Ordering::Relaxed),
+                                RESIZE_LAST_T.load(Ordering::Relaxed),
+                                RESIZE_LAST_R.load(Ordering::Relaxed),
+                                RESIZE_LAST_B.load(Ordering::Relaxed),
+                            ];
+                            let nr = compute_resized_rect(
+                                start,
+                                edge,
+                                dx,
+                                dy,
+                                RESIZE_MIN_W.load(Ordering::Relaxed),
+                                RESIZE_MIN_H.load(Ordering::Relaxed),
+                            );
+                            if nr != last {
+                                RESIZE_LAST_L.store(nr[0], Ordering::Relaxed);
+                                RESIZE_LAST_T.store(nr[1], Ordering::Relaxed);
+                                RESIZE_LAST_R.store(nr[2], Ordering::Relaxed);
+                                RESIZE_LAST_B.store(nr[3], Ordering::Relaxed);
+                                let _ = SetWindowPos(
+                                    hwnd,
+                                    None,
+                                    nr[0],
+                                    nr[1],
+                                    (nr[2] - nr[0]).max(1),
+                                    (nr[3] - nr[1]).max(1),
+                                    SWP_NOZORDER | SWP_NOACTIVATE,
+                                );
+                            }
+                        }
+                        let cur = cursor_for_resize_edge(edge);
+                        if !cur.is_null() {
+                            let _ = SetCursor(cur);
+                        }
+                        return LRESULT(0);
+                    }
+                }
+                WM_LBUTTONUP => {
+                    if RESIZE_EDGE.load(Ordering::Acquire) != 0
+                        && hwnd.0 as isize == HOOKED_HWND.load(Ordering::Relaxed)
+                    {
+                        finish_resize(hwnd, false, true);
+                        return LRESULT(0);
+                    }
+                }
+                WM_CANCELMODE => {
+                    if RESIZE_EDGE.load(Ordering::Acquire) != 0
+                        && hwnd.0 as isize == HOOKED_HWND.load(Ordering::Relaxed)
+                    {
+                        finish_resize(hwnd, false, true);
+                        return LRESULT(0);
+                    }
+                }
+                WM_CAPTURECHANGED => {
+                    if RESIZE_EDGE.load(Ordering::Acquire) != 0
+                        && hwnd.0 as isize == HOOKED_HWND.load(Ordering::Relaxed)
+                    {
+                        finish_resize(hwnd, false, false);
+                    }
                 }
                 WM_NCLBUTTONDOWN if wparam.0 == HTCAPTION as usize => {
                     return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -266,6 +714,13 @@ mod imp {
                     WALLPAPER_DIRTY.store(true, Ordering::Release);
                 }
                 WM_KEYDOWN => {
+                    if wparam.0 == VK_ESCAPE_VAL
+                        && RESIZE_EDGE.load(Ordering::Acquire) != 0
+                        && hwnd.0 as isize == HOOKED_HWND.load(Ordering::Relaxed)
+                    {
+                        finish_resize(hwnd, true, true);
+                        return LRESULT(0);
+                    }
                     let is_repeat = (lparam.0 & 0x4000_0000) != 0;
                     if !is_repeat {
                         let ctrl =
@@ -724,18 +1179,12 @@ mod imp {
         if is_bgra { [ch(2), ch(1), ch(0)] } else { [ch(0), ch(1), ch(2)] }
     }
 
-    /// Computes a monitor-exact behind-window scene texture (desktop wallpaper + every visible
-    /// non-cloaked window strictly BELOW `my_hwnd_raw` in Z-order) on a worker thread.
-    /// Never uses `WDA_EXCLUDEFROMCAPTURE` (remains 100% visible in OBS/screenshots) and never
-    /// feeds back on OpenExplorer itself.
-    pub fn compose_behind_window_backdrop(
+    /// Collects up to 8 visible non-cloaked windows strictly below `my_hwnd_raw` in Z-order
+    /// intersecting `mon_rect`. Returns `(mon_l, mon_t, mon_w, mon_h, behind)`.
+    fn collect_behind_windows(
         my_hwnd_raw: isize,
         mon_rect: [f32; 4],
-        base_wp: &DecodedWallpaper,
-    ) -> DecodedWallpaper {
-        if my_hwnd_raw == 0 || base_wp.width == 0 || base_wp.height == 0 {
-            return base_wp.clone();
-        }
+    ) -> (i32, i32, i32, i32, Vec<(HWND, RECT, RECT)>) {
         let mon_l = mon_rect[0].round() as i32;
         let mon_t = mon_rect[1].round() as i32;
         let mon_w = (mon_rect[2].round() as i32).max(1);
@@ -744,6 +1193,9 @@ mod imp {
         let mon_b = mon_t + mon_h;
 
         let mut behind: Vec<(HWND, RECT, RECT)> = Vec::new();
+        if my_hwnd_raw == 0 {
+            return (mon_l, mon_t, mon_w, mon_h, behind);
+        }
         unsafe {
             const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
             const DWMWA_CLOAKED: u32 = 14;
@@ -842,6 +1294,44 @@ mod imp {
                 }
             }
         }
+        (mon_l, mon_t, mon_w, mon_h, behind)
+    }
+
+    /// Lightweight Z-order `(HWND, RECT)` signature hash with zero `PrintWindow` calls
+    /// or pixel allocations. Returns `(has_behind_windows, signature_hash)`.
+    pub fn behind_windows_signature(my_hwnd_raw: isize, mon_rect: [f32; 4]) -> (bool, u64) {
+        use std::hash::{Hash, Hasher};
+        let (_, _, _, _, behind) = collect_behind_windows(my_hwnd_raw, mon_rect);
+        if behind.is_empty() {
+            return (false, 0);
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for (h, _wr, eb) in &behind {
+            (h.0 as isize).hash(&mut hasher);
+            eb.left.hash(&mut hasher);
+            eb.top.hash(&mut hasher);
+            eb.right.hash(&mut hasher);
+            eb.bottom.hash(&mut hasher);
+        }
+        (true, hasher.finish())
+    }
+
+    /// Computes a monitor-exact behind-window scene texture (desktop wallpaper + every visible
+    /// non-cloaked window strictly BELOW `my_hwnd_raw` in Z-order) on a worker thread.
+    /// Never uses `WDA_EXCLUDEFROMCAPTURE` (remains 100% visible in OBS/screenshots) and never
+    /// feeds back on OpenExplorer itself.
+    pub fn compose_behind_window_backdrop(
+        my_hwnd_raw: isize,
+        mon_rect: [f32; 4],
+        base_wp: &DecodedWallpaper,
+    ) -> DecodedWallpaper {
+        if my_hwnd_raw == 0 || base_wp.width == 0 || base_wp.height == 0 {
+            return base_wp.clone();
+        }
+        let (mon_l, mon_t, mon_w, mon_h, mut behind) =
+            collect_behind_windows(my_hwnd_raw, mon_rect);
+        let mon_r = mon_l + mon_w;
+        let mon_b = mon_t + mon_h;
 
         // Fast path: bare desktop wallpaper behind OpenExplorer -> 0 PrintWindow calls!
         if behind.is_empty() {
@@ -1042,11 +1532,15 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::{
-    apply_liquid_glass, compose_behind_window_backdrop, current_wallpaper_signature,
-    enforce_frameless_window, find_main_hwnd, is_wndproc_hooked, load_wallpaper_rgba,
-    query_window_monitor_geometry, set_window_drag_hit_zones, take_ctrl_shortcuts,
-    take_pending_nc_rclick, take_setting_changed, take_wallpaper_dirty,
+    apply_liquid_glass, behind_windows_signature, compose_behind_window_backdrop,
+    current_wallpaper_signature, enforce_frameless_window, find_main_hwnd, is_wndproc_hooked,
+    load_wallpaper_rgba, query_window_monitor_geometry, reapply_resize_cursor_if_needed,
+    set_window_drag_hit_zones, take_ctrl_shortcuts, take_pending_nc_rclick, take_setting_changed,
+    take_wallpaper_dirty,
 };
+
+#[cfg(not(windows))]
+pub fn reapply_resize_cursor_if_needed() {}
 
 #[cfg(not(windows))]
 pub fn set_window_drag_hit_zones(_zones: DragHitZones) {}
@@ -1100,6 +1594,11 @@ pub fn current_wallpaper_signature() -> Option<(String, u64)> {
 #[cfg(not(windows))]
 pub fn load_wallpaper_rgba(_sig: (String, u64)) -> Option<DecodedWallpaper> {
     None
+}
+
+#[cfg(not(windows))]
+pub fn behind_windows_signature(_my_hwnd_raw: isize, _mon_rect: [f32; 4]) -> (bool, u64) {
+    (false, 0)
 }
 
 #[cfg(not(windows))]
@@ -1209,5 +1708,82 @@ mod tests {
         assert_eq!(unpack_lparam_coords(make_lparam(-500, 300)), (-500, 300));
         assert_eq!(unpack_lparam_coords(make_lparam(800, -240)), (800, -240));
         assert_eq!(unpack_lparam_coords(make_lparam(-1920, -1080)), (-1920, -1080));
+    }
+
+    #[test]
+    fn pack_lparam_coords_roundtrips_with_unpack_including_negative_coords() {
+        for &(x, y) in &[
+            (0, 0),
+            (120, 450),
+            (-500, 300),
+            (800, -240),
+            (-1920, -1080),
+            (32767, -32768),
+        ] {
+            assert_eq!(unpack_lparam_coords(pack_lparam_coords(x, y)), (x, y));
+        }
+    }
+
+    #[test]
+    fn is_drag_double_click_validates_timing_radius_and_wraparound() {
+        assert!(!is_drag_double_click(0, 100, 100, 50, 100, 100, 500, 4, 4));
+        assert!(is_drag_double_click(1000, 100, 200, 1250, 103, 197, 500, 4, 4));
+        assert!(!is_drag_double_click(1000, 100, 200, 1501, 100, 200, 500, 4, 4));
+        assert!(!is_drag_double_click(1000, 100, 200, 1100, 105, 200, 500, 4, 4));
+        assert!(!is_drag_double_click(1000, 100, 200, 1100, 100, 205, 500, 4, 4));
+        assert!(is_drag_double_click(u32::MAX - 50, 100, 200, 100, 102, 201, 500, 4, 4));
+        assert!(!is_drag_double_click(u32::MAX - 50, 100, 200, 600, 100, 200, 500, 4, 4));
+    }
+
+    #[test]
+    fn hit_test_resize_edge_detects_all_eight_directions_and_interior() {
+        let (w, h, b) = (1200, 800, 5);
+        assert_eq!(hit_test_resize_edge(500, 350, w, h, b), 0);
+        assert_eq!(hit_test_resize_edge(12, 12, w, h, b), 0);
+        assert_eq!(hit_test_resize_edge(-1, 100, w, h, b), 0);
+        assert_eq!(hit_test_resize_edge(w, 100, w, h, b), 0);
+        assert_eq!(hit_test_resize_edge(100, h, w, h, b), 0);
+        assert_eq!(hit_test_resize_edge(0, 350, w, h, b), RESIZE_EDGE_LEFT);
+        assert_eq!(hit_test_resize_edge(w - 1, 350, w, h, b), RESIZE_EDGE_RIGHT);
+        assert_eq!(hit_test_resize_edge(500, 0, w, h, b), RESIZE_EDGE_TOP);
+        assert_eq!(hit_test_resize_edge(500, h - 1, w, h, b), RESIZE_EDGE_BOTTOM);
+        assert_eq!(
+            hit_test_resize_edge(1, 10, w, h, b),
+            RESIZE_EDGE_LEFT | RESIZE_EDGE_TOP
+        );
+        assert_eq!(
+            hit_test_resize_edge(w - 2, 10, w, h, b),
+            RESIZE_EDGE_RIGHT | RESIZE_EDGE_TOP
+        );
+        assert_eq!(
+            hit_test_resize_edge(10, h - 2, w, h, b),
+            RESIZE_EDGE_LEFT | RESIZE_EDGE_BOTTOM
+        );
+        assert_eq!(
+            hit_test_resize_edge(w - 1, h - 1, w, h, b),
+            RESIZE_EDGE_RIGHT | RESIZE_EDGE_BOTTOM
+        );
+    }
+
+    #[test]
+    fn compute_resized_rect_handles_all_directions_and_pins_min_size() {
+        let start = [100, 100, 1200, 900];
+        let (min_w, min_h) = (880, 540);
+        assert_eq!(
+            compute_resized_rect(start, RESIZE_EDGE_LEFT, -40, 0, min_w, min_h),
+            [60, 100, 1200, 900]
+        );
+        assert_eq!(
+            compute_resized_rect(start, RESIZE_EDGE_RIGHT, 50, 0, min_w, min_h),
+            [100, 100, 1250, 900]
+        );
+        assert_eq!(
+            compute_resized_rect(start, RESIZE_EDGE_LEFT | RESIZE_EDGE_TOP, 999, 999, min_w, min_h),
+            [1200 - min_w, 900 - min_h, 1200, 900]
+        );
+        assert_eq!(
+            compute_resized_rect(start, RESIZE_EDGE_RIGHT | RESIZE_EDGE_BOTTOM, -999, -999, min_w, min_h),
+            [100, 100, 100 + min_w, 100 + min_h]
+        );
     }
 }

@@ -6,7 +6,7 @@ use std::{
     sync::mpsc::{Receiver, Sender, channel},
 };
 
-use eframe::egui::Context;
+use egui::Context;
 use rfd::FileDialog;
 
 use super::ImageUse;
@@ -90,7 +90,7 @@ impl Default for Picker {
 
 impl Picker {
     /// Opens a window on top of `parent`. Ignored while another one is open.
-    pub fn open(&mut self, pick: Pick, parent: &eframe::Frame, ctx: &Context) {
+    pub fn open(&mut self, pick: Pick, parent: &crate::ui::d3d11_backend::D3d11Frame<'_>, ctx: &Context) {
         if self.open {
             return;
         }

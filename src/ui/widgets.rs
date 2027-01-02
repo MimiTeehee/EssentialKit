@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use eframe::egui::{
+use egui::{
     Align, Align2, Button, Color32, ComboBox, CornerRadius, CursorIcon, FontId, Frame, Id, Key,
     LayerId, Layout, Margin, Modal, Order, Pos2, Rect, Response, RichText, Role, ScrollArea, Sense,
     Shadow, Shape, Stroke, Ui, UiBuilder, Vec2, WidgetInfo, vec2,
@@ -29,7 +29,7 @@ pub fn page_header(ui: &mut Ui, palette: Palette, module: Module) {
             ui.scope(|ui| {
                 ui.set_max_width(room);
                 let summary = RichText::new(module.summary()).color(palette.muted);
-                ui.add(eframe::egui::Label::new(summary).truncate());
+                ui.add(egui::Label::new(summary).truncate());
             });
         }
     });
@@ -188,9 +188,9 @@ impl GlassModal {
 
     pub fn show<R>(
         self,
-        ctx: &eframe::egui::Context,
+        ctx: &egui::Context,
         contents: impl FnOnce(&mut Ui) -> R,
-    ) -> eframe::egui::ModalResponse<R> {
+    ) -> egui::ModalResponse<R> {
         let scrim = if self.palette.dark {
             Color32::from_black_alpha(96)
         } else {
@@ -447,7 +447,7 @@ pub fn import_menu(ui: &mut Ui, cx: &mut PageContext<'_>) {
     let text = RichText::new("Import").font(theme::strong(14.0)).color(palette.on_accent);
     ui.add_enabled_ui(!cx.busy, |ui| {
         let button = Button::new(text).fill(palette.accent);
-        eframe::egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
+        egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
             if ui.button("Files or ZIPs…").clicked() {
                 cx.actions.push(Action::ChooseFiles);
                 ui.close();

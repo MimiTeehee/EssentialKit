@@ -12,7 +12,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use eframe::egui::{
+use egui::{
     Align, Align2, Color32, ComboBox, Context, CornerRadius, CursorIcon, FontId, Frame, Id, Key,
     Label, Layout, Margin, Modal, Modifiers, Pos2, Rect, RichText, Role, ScrollArea, Sense, Shape,
     Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
@@ -331,7 +331,6 @@ impl State {
     fn effective_audio(&self) -> Option<&Path> {
         self.external_audio
             .as_deref()
-            .filter(|p| p.is_file())
             .or_else(|| self.loaded.as_ref().and_then(|p| p.sibling_bounce.as_deref()))
     }
 
@@ -662,7 +661,6 @@ impl State {
                     let bounce = self
                         .external_audio
                         .as_deref()
-                        .filter(|p| p.is_file())
                         .or(prepared.sibling_bounce.as_deref())
                         .map(Path::to_path_buf);
                     let audio_still_active = audio.player.sample() == Some(PROJECT_AUDIO_ID)
@@ -715,6 +713,16 @@ impl State {
                     self.sync_dirty = true;
                 }
             }
+        }
+        // Release decoded PCM when the preview modal is closed and nothing is playing.
+        if !self.preview_open
+            && self.load_job.is_none()
+            && self.loaded.is_some()
+            && audio.flp_player.status() == Status::Stopped
+            && (audio.player.sample() != Some(PROJECT_AUDIO_ID)
+                || audio.player.status() == Status::Stopped)
+        {
+            self.loaded = None;
         }
     }
 
@@ -2148,6 +2156,18 @@ fn preview_header(
     });
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ArrCanvasKey {
+    prepared_ptr: usize,
+    mode: PreviewMode,
+    rect_bits: [u32; 4],
+    dark: bool,
+    ppp_bits: u32,
+}
+
+#[derive(Clone, Default)]
+struct ArrCanvasCache(Option<(ArrCanvasKey, Arc<[Shape]>)>);
+
 fn arrangement_canvas(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<'_>) {
     let palette = cx.palette;
     let mode = cx.audio.flp_player.mode();
@@ -2158,15 +2178,8 @@ fn arrangement_canvas(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<
     let height = 136.0;
     let width = ui.available_width().max(160.0);
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click_and_drag());
-    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-
-    painter.rect_filled(rect, CornerRadius::same(10), palette.rail);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(10),
-        Stroke::new(0.85, palette.surface_border),
-        StrokeKind::Inside,
-    );
+    let clip_rect_outer = rect.intersect(ui.clip_rect());
+    let painter = ui.painter().with_clip_rect(clip_rect_outer);
 
     let header_h = 20.0;
     let inner = Rect::from_min_max(
@@ -2177,153 +2190,214 @@ fn arrangement_canvas(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<
         inner.left() + (t as f32 / total_ticks as f32).clamp(0.0, 1.0) * inner.width()
     };
 
-    let num_bars = total_ticks.div_ceil(bar_ticks).max(1);
-    let label_step = if num_bars > 64 {
-        8
-    } else if num_bars > 32 {
-        4
-    } else if num_bars > 16 {
-        2
-    } else {
-        1
+    let cache_id = Id::unique("flp_arrangement_canvas_cache");
+    let cache_key = ArrCanvasKey {
+        prepared_ptr: prepared as *const PreparedFlp as usize,
+        mode,
+        rect_bits: [
+            rect.min.x.to_bits(),
+            rect.min.y.to_bits(),
+            rect.max.x.to_bits(),
+            rect.max.y.to_bits(),
+        ],
+        dark: palette.dark,
+        ppp_bits: painter.pixels_per_point().to_bits(),
     };
-    let grid_col = palette.line.gamma_multiply(0.5);
-    for b in 0..=num_bars {
-        let x = tick_to_x(b.saturating_mul(bar_ticks));
-        painter.line_segment(
-            [pos2(x, inner.top()), pos2(x, inner.bottom())],
-            Stroke::new(1.0, grid_col),
+    let cached_shapes = ui.ctx().data(|d| {
+        d.get_temp::<ArrCanvasCache>(cache_id)
+            .and_then(|c| c.0)
+            .filter(|(k, _)| k == &cache_key)
+            .map(|(_, s)| s)
+    });
+
+    let static_shapes = if let Some(shapes) = cached_shapes {
+        shapes
+    } else {
+        let mut shapes: Vec<Shape> = Vec::new();
+        let bg_painter = egui::Painter::new(
+            painter.ctx().clone(),
+            painter.layer_id(),
+            clip_rect_outer,
         );
-        if b < num_bars && b % label_step == 0 {
-            painter.text(
-                pos2(x + 3.0, rect.top() + 10.0),
-                Align2::LEFT_CENTER,
-                format!("{}", b + 1),
-                FontId::proportional(10.5),
-                palette.muted,
-            );
-        }
-    }
+        // Record static geometry into an offscreen vec by emitting onto a scratch list.
+        let mut rec = |s: Shape| shapes.push(s);
 
-    let draw_playlist = mode == PreviewMode::Song
-        && prepared.has_active_playlist
-        && prepared.project.primary_arrangement().is_some();
+        rec(Shape::rect_filled(rect, CornerRadius::same(10), palette.rail));
+        rec(Shape::rect_stroke(
+            rect,
+            CornerRadius::same(10),
+            Stroke::new(0.85, palette.surface_border),
+            StrokeKind::Inside,
+        ));
 
-    if draw_playlist {
-        if let Some(arr) = prepared.project.primary_arrangement() {
-            let mut lanes: BTreeMap<u32, usize> = BTreeMap::new();
-            for c in &arr.clips {
-                let next = lanes.len();
-                lanes.entry(c.track_index).or_insert(next);
+        let num_bars = total_ticks.div_ceil(bar_ticks).max(1);
+        let label_step = if num_bars > 64 {
+            8
+        } else if num_bars > 32 {
+            4
+        } else if num_bars > 16 {
+            2
+        } else {
+            1
+        };
+        let grid_col = palette.line.gamma_multiply(0.5);
+        for b in 0..=num_bars {
+            let x = tick_to_x(b.saturating_mul(bar_ticks));
+            rec(Shape::line_segment(
+                [pos2(x, inner.top()), pos2(x, inner.bottom())],
+                Stroke::new(1.0, grid_col),
+            ));
+            if b < num_bars && b % label_step == 0 {
+                let galley = bg_painter.layout_no_wrap(
+                    format!("{}", b + 1),
+                    FontId::proportional(10.5),
+                    palette.muted,
+                );
+                let pos = Align2::LEFT_CENTER.anchor_size(pos2(x + 3.0, rect.top() + 10.0), galley.size()).min;
+                rec(Shape::galley(pos, galley, palette.muted));
             }
-            let lane_count = lanes.len().max(1);
-            let lane_h = (inner.height() / lane_count as f32).clamp(6.0, 24.0);
+        }
 
-            for clip in &arr.clips {
-                let Some(&lane_idx) = lanes.get(&clip.track_index) else {
-                    continue;
-                };
-                let y0 = inner.top() + lane_idx as f32 * lane_h + 1.5;
-                let y1 = (y0 + lane_h - 3.0).min(inner.bottom());
-                if y0 >= inner.bottom() {
-                    continue;
+        let draw_playlist = mode == PreviewMode::Song
+            && prepared.has_active_playlist
+            && prepared.project.primary_arrangement().is_some();
+
+        if draw_playlist {
+            if let Some(arr) = prepared.project.primary_arrangement() {
+                let mut lanes: BTreeMap<u32, usize> = BTreeMap::new();
+                for c in &arr.clips {
+                    let next = lanes.len();
+                    lanes.entry(c.track_index).or_insert(next);
                 }
-                let x0 = tick_to_x(clip.pos);
-                let x1 = tick_to_x(clip.pos.saturating_add(clip.length.max(bar_ticks / 4)))
-                    .max(x0 + 3.0);
-                let base_color = match clip.kind {
-                    PlaylistClipKind::Pattern(pat_id) => prepared
-                        .project
-                        .pattern(pat_id)
-                        .and_then(|p| p.color)
-                        .map(|[r, g, b]| Color32::from_rgb(r, g, b))
-                        .unwrap_or_else(|| indexed_accent(usize::from(pat_id))),
-                    PlaylistClipKind::Channel(iid) => prepared
-                        .channel_info(iid)
-                        .and_then(|ch| ch.color)
-                        .map(|[r, g, b]| Color32::from_rgb(r, g, b))
-                        .unwrap_or(palette.live),
-                };
-                let fill = if clip.muted {
-                    base_color.gamma_multiply(0.22)
-                } else {
-                    base_color.gamma_multiply(0.78)
-                };
-                let clip_rect = Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
-                painter.rect_filled(clip_rect, CornerRadius::same(4), fill);
-                if clip_rect.width() > 34.0 && clip_rect.height() >= 12.0 {
-                    let label = match clip.kind {
-                        PlaylistClipKind::Pattern(id) => prepared
+                let lane_count = lanes.len().max(1);
+                let lane_h = (inner.height() / lane_count as f32).clamp(6.0, 24.0);
+
+                for clip in &arr.clips {
+                    let Some(&lane_idx) = lanes.get(&clip.track_index) else {
+                        continue;
+                    };
+                    let y0 = inner.top() + lane_idx as f32 * lane_h + 1.5;
+                    let y1 = (y0 + lane_h - 3.0).min(inner.bottom());
+                    if y0 >= inner.bottom() {
+                        continue;
+                    }
+                    let x0 = tick_to_x(clip.pos);
+                    let x1 = tick_to_x(clip.pos.saturating_add(clip.length.max(bar_ticks / 4)))
+                        .max(x0 + 3.0);
+                    let base_color = match clip.kind {
+                        PlaylistClipKind::Pattern(pat_id) => prepared
                             .project
-                            .pattern(id)
-                            .map_or_else(|| format!("Pat {id}"), |p| p.display_name()),
+                            .pattern(pat_id)
+                            .and_then(|p| p.color)
+                            .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+                            .unwrap_or_else(|| indexed_accent(usize::from(pat_id))),
                         PlaylistClipKind::Channel(iid) => prepared
                             .channel_info(iid)
-                            .map_or_else(|| format!("Ch {iid}"), |ch| ch.display_name.clone()),
+                            .and_then(|ch| ch.color)
+                            .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+                            .unwrap_or(palette.live),
                     };
-                    painter.with_clip_rect(clip_rect.shrink2(vec2(3.0, 0.0))).text(
-                        pos2(clip_rect.left() + 4.0, clip_rect.center().y),
-                        Align2::LEFT_CENTER,
-                        label,
-                        FontId::proportional(10.0),
-                        Color32::WHITE,
-                    );
+                    let fill = if clip.muted {
+                        base_color.gamma_multiply(0.22)
+                    } else {
+                        base_color.gamma_multiply(0.78)
+                    };
+                    let clip_rect = Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
+                    rec(Shape::rect_filled(clip_rect, CornerRadius::same(4), fill));
+                    if clip_rect.width() > 34.0 && clip_rect.height() >= 12.0 {
+                        let label = match clip.kind {
+                            PlaylistClipKind::Pattern(id) => prepared
+                                .project
+                                .pattern(id)
+                                .map_or_else(|| format!("Pat {id}"), |p| p.display_name()),
+                            PlaylistClipKind::Channel(iid) => prepared
+                                .channel_info(iid)
+                                .map_or_else(|| format!("Ch {iid}"), |ch| ch.display_name.clone()),
+                        };
+                        let mut job = egui::text::LayoutJob::single_section(
+                            label,
+                            egui::TextFormat {
+                                font_id: FontId::proportional(10.0),
+                                color: Color32::WHITE,
+                                ..Default::default()
+                            },
+                        );
+                        job.wrap = egui::text::TextWrapping {
+                            max_rows: 1,
+                            max_width: (clip_rect.width() - 8.0).max(1.0),
+                            break_anywhere: true,
+                            overflow_character: Some('…'),
+                        };
+                        let galley = bg_painter.layout_job(job);
+                        let pos = Align2::LEFT_CENTER
+                            .anchor_size(pos2(clip_rect.left() + 4.0, clip_rect.center().y), galley.size())
+                            .min;
+                        rec(Shape::galley(pos, galley, Color32::WHITE));
+                    }
+                }
+            }
+        } else {
+            let notes = match mode {
+                PreviewMode::Pattern(id) => {
+                    prepared.project.pattern(id).map(|p| p.notes.as_slice()).unwrap_or(&[])
+                }
+                PreviewMode::Song => prepared
+                    .project
+                    .patterns
+                    .iter()
+                    .find(|p| !p.notes.is_empty())
+                    .map(|p| p.notes.as_slice())
+                    .unwrap_or(&[]),
+            };
+            if notes.is_empty() {
+                let galley = bg_painter.layout_no_wrap(
+                    "No MIDI notes".to_owned(),
+                    FontId::proportional(12.0),
+                    palette.muted,
+                );
+                let pos = Align2::CENTER_CENTER.anchor_size(inner.center(), galley.size()).min;
+                rec(Shape::galley(pos, galley, palette.muted));
+            } else {
+                let min_k = notes.iter().map(|n| n.key).min().unwrap_or(48).saturating_sub(2);
+                let max_k = notes.iter().map(|n| n.key).max().unwrap_or(72).saturating_add(2);
+                let span = f32::from((max_k.saturating_sub(min_k)).max(12));
+                let note_h = (inner.height() / span).clamp(3.0, 10.0);
+                let ppq = u32::from(prepared.project.ppq.max(24));
+
+                for note in notes {
+                    let x0 = tick_to_x(note.pos);
+                    let dur = if note.duration == 0 { ppq / 4 } else { note.duration };
+                    let x1 = tick_to_x(note.pos.saturating_add(dur)).max(x0 + 3.0);
+                    let norm_y = 1.0 - f32::from(note.key.saturating_sub(min_k)) / span;
+                    let cy = inner.top() + norm_y * (inner.height() - note_h) + note_h * 0.5;
+                    let color = prepared
+                        .channel_info(note.channel_iid)
+                        .and_then(|ch| ch.color)
+                        .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+                        .unwrap_or_else(|| indexed_accent(usize::from(note.channel_iid)));
+                    let nrect =
+                        Rect::from_min_max(pos2(x0, cy - note_h * 0.5), pos2(x1, cy + note_h * 0.5));
+                    rec(Shape::rect_filled(nrect, CornerRadius::same(2), color.gamma_multiply(0.88)));
                 }
             }
         }
-    } else {
-        let notes = match mode {
-            PreviewMode::Pattern(id) => {
-                prepared.project.pattern(id).map(|p| p.notes.as_slice()).unwrap_or(&[])
-            }
-            PreviewMode::Song => prepared
-                .project
-                .patterns
-                .iter()
-                .find(|p| !p.notes.is_empty())
-                .map(|p| p.notes.as_slice())
-                .unwrap_or(&[]),
-        };
-        if notes.is_empty() {
-            painter.text(
-                inner.center(),
-                Align2::CENTER_CENTER,
-                "No MIDI notes",
-                FontId::proportional(12.0),
-                palette.muted,
-            );
-        } else {
-            let min_k = notes.iter().map(|n| n.key).min().unwrap_or(48).saturating_sub(2);
-            let max_k = notes.iter().map(|n| n.key).max().unwrap_or(72).saturating_add(2);
-            let span = f32::from((max_k.saturating_sub(min_k)).max(12));
-            let note_h = (inner.height() / span).clamp(3.0, 10.0);
-            let ppq = u32::from(prepared.project.ppq.max(24));
 
-            for note in notes {
-                let x0 = tick_to_x(note.pos);
-                let dur = if note.duration == 0 { ppq / 4 } else { note.duration };
-                let x1 = tick_to_x(note.pos.saturating_add(dur)).max(x0 + 3.0);
-                let norm_y = 1.0 - f32::from(note.key.saturating_sub(min_k)) / span;
-                let cy = inner.top() + norm_y * (inner.height() - note_h) + note_h * 0.5;
-                let color = prepared
-                    .channel_info(note.channel_iid)
-                    .and_then(|ch| ch.color)
-                    .map(|[r, g, b]| Color32::from_rgb(r, g, b))
-                    .unwrap_or_else(|| indexed_accent(usize::from(note.channel_iid)));
-                let nrect =
-                    Rect::from_min_max(pos2(x0, cy - note_h * 0.5), pos2(x1, cy + note_h * 0.5));
-                painter.rect_filled(nrect, CornerRadius::same(2), color.gamma_multiply(0.88));
-            }
+        if mode == PreviewMode::Song && prepared.drop_tick > 0 && prepared.drop_tick < total_ticks {
+            let dx = tick_to_x(prepared.drop_tick);
+            rec(Shape::line_segment(
+                [pos2(dx, inner.top()), pos2(dx, inner.bottom())],
+                Stroke::new(1.5, palette.warning.gamma_multiply(0.8)),
+            ));
         }
-    }
 
-    if mode == PreviewMode::Song && prepared.drop_tick > 0 && prepared.drop_tick < total_ticks {
-        let dx = tick_to_x(prepared.drop_tick);
-        painter.line_segment(
-            [pos2(dx, inner.top()), pos2(dx, inner.bottom())],
-            Stroke::new(1.5, palette.warning.gamma_multiply(0.8)),
-        );
-    }
+        let arc: Arc<[Shape]> = shapes.into();
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(cache_id, ArrCanvasCache(Some((cache_key, Arc::clone(&arc)))));
+        });
+        arc
+    };
+
+    painter.extend(static_shapes.iter().cloned());
 
     let px = tick_to_x(playhead);
     painter.line_segment(
@@ -2592,191 +2666,209 @@ fn channel_mixer(prepared: &PreparedFlp, ui: &mut Ui, cx: &mut PageContext<'_>) 
         return;
     }
 
+    let controls = cx.audio.flp_player.controls_snapshot();
     let alt_fill =
         if palette.dark { Color32::from_white_alpha(6) } else { Color32::from_black_alpha(4) };
-    ScrollArea::vertical().id_salt("flp_preview_channels").auto_shrink(false).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 3.0;
-        for (row_i, &idx) in visible_channels.iter().enumerate() {
-            let ch = &prepared.channels[idx];
-            let muted = cx.audio.flp_player.is_channel_muted(ch.iid);
-            let soloed = cx.audio.flp_player.is_channel_soloed(ch.iid);
-            let triggered = cx.audio.flp_player.channel_triggered_recently(ch.iid);
+    let row_height = 30.0;
+    ScrollArea::vertical().id_salt("flp_preview_channels").auto_shrink(false).show_rows(
+        ui,
+        row_height,
+        visible_channels.len(),
+        |ui, range| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            for row_i in range {
+                let idx = visible_channels[row_i];
+                let ch = &prepared.channels[idx];
+                let muted = controls.muted.contains(&ch.iid);
+                let soloed = controls.soloed.contains(&ch.iid);
+                let triggered = cx.audio.flp_player.channel_triggered_recently(ch.iid);
 
-            let row_w = (ui.available_width() - 4.0).max(160.0);
-            let (row_r, row_resp) = ui.allocate_exact_size(vec2(row_w, 30.0), Sense::hover());
-            if row_resp.hovered() {
-                theme::paint_squircle_filled(ui.painter(), row_r, 8.0, palette.hover);
-            } else if row_i % 2 == 1 {
-                theme::paint_squircle_filled(ui.painter(), row_r, 8.0, alt_fill);
-            }
+                let row_w = (ui.available_width() - 4.0).max(160.0);
+                let (row_r, row_resp) =
+                    ui.allocate_exact_size(vec2(row_w, row_height), Sense::hover());
+                if row_resp.hovered() {
+                    theme::paint_squircle_filled(ui.painter(), row_r, 8.0, palette.hover);
+                } else if row_i % 2 == 1 {
+                    theme::paint_squircle_filled(ui.painter(), row_r, 8.0, alt_fill);
+                }
 
-            let inner = UiBuilder::new().id_salt(ch.iid).max_rect(row_r.shrink2(vec2(8.0, 2.0)));
-            ui.scope_builder(inner, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    // Live trigger LED
-                    let (led_rect, _) = ui.allocate_exact_size(vec2(10.0, 24.0), Sense::hover());
-                    let led_col = if triggered && !muted { palette.accent } else { palette.line };
-                    ui.painter().circle_filled(led_rect.center(), 3.6, led_col);
-
-                    if draw_ms_pill(ui, "M", muted, palette.error, palette)
-                        .on_hover_text("Mute")
-                        .clicked()
-                    {
-                        cx.audio.flp_player.toggle_mute(ch.iid);
-                    }
-                    if draw_ms_pill(ui, "S", soloed, palette.accent, palette)
-                        .on_hover_text("Solo")
-                        .clicked()
-                    {
-                        cx.audio.flp_player.toggle_solo(ch.iid);
-                    }
-
-                    if let Some([r, g, b]) = ch.color {
-                        let (sw, _) = ui.allocate_exact_size(vec2(4.0, 15.0), Sense::hover());
-                        ui.painter()
-                            .rect_filled(sw, CornerRadius::same(2), Color32::from_rgb(r, g, b));
-                    }
-
-                    // Right-aligned Tahoe Liquid Glass source/status badge FIRST so text aligns flush right
-                    let detail = match (&ch.library_name, &ch.preset_name) {
-                        (Some(lib), Some(pre)) if !lib.eq_ignore_ascii_case(pre) => {
-                            Some(format!("{lib} · {pre}"))
-                        }
-                        (Some(lib), _) => Some(lib.clone()),
-                        (None, Some(pre)) => Some(pre.clone()),
-                        (None, None) => None,
-                    };
-                    let mut tip_parts: Vec<String> = [
-                        (!ch.plugin_name.is_empty()).then(|| format!("Plugin: {}", ch.plugin_name)),
-                        ch.library_name.as_ref().map(|l| format!("Library: {l}")),
-                        ch.preset_name.as_ref().map(|p| format!("Preset: {p}")),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                    if ch.root_pitch_offset.abs() > 0.1 {
-                        tip_parts.push(format!(
-                            "808 root pitch auto-tuned ({:+.0} st → C)",
-                            ch.root_pitch_offset
-                        ));
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        const CHANNEL_BADGE_W: f32 = 128.0;
+                let inner = UiBuilder::new().id_salt(ch.iid).max_rect(row_r.shrink2(vec2(8.0, 2.0)));
+                ui.scope_builder(inner, |ui| {
+                    ui.horizontal_centered(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        match &ch.source {
-                            ChannelSourceKind::Sample(path)
-                            | ChannelSourceKind::AudioClip(path) => {
-                                let sample_id = CHANNEL_AUDITION_BASE_ID - i64::from(ch.iid);
-                                if theme::draw_glass_capsule_button_sized(
-                                    ui,
-                                    Some(SfSymbol::PlayFill),
-                                    ch.source.badge(),
-                                    Some(CHANNEL_BADGE_W),
-                                    24.0,
-                                    false,
-                                    false,
-                                    palette,
-                                )
-                                .on_hover_text("Audition sample")
-                                .clicked()
-                                {
-                                    cx.audio.flp_player.pause();
-                                    cx.audio.player.play(sample_id, path, 0.0);
-                                }
-                            }
-                            ChannelSourceKind::Synth(_) => {
-                                let timbre = cx.audio.flp_player.timbre_for(ch.iid);
-                                let synth_resp = theme::draw_glass_capsule_button_sized(
-                                    ui,
-                                    Some(SfSymbol::MusicNote),
-                                    &format!("Synth: {}", timbre.label()),
-                                    Some(CHANNEL_BADGE_W),
-                                    24.0,
-                                    false,
-                                    false,
-                                    palette,
-                                )
-                                .on_hover_text("Left-click: next synth · Right-click: previous synth");
-                                if synth_resp.clicked() {
-                                    cx.audio.flp_player.cycle_timbre(ch.iid);
-                                } else if synth_resp.secondary_clicked() {
-                                    cx.audio.flp_player.cycle_timbre_prev(ch.iid);
-                                }
-                            }
-                            ChannelSourceKind::MissingSample => {
-                                let mut miss_tip = ch.raw_sample_path.clone();
-                                if let Some(ref fb) = ch.fallback_sample
-                                    && let Some(fname) = fb.file_name().and_then(|s| s.to_str())
-                                {
-                                    miss_tip = format!("{miss_tip}\nPlayback fallback: {fname}");
-                                }
-                                let (mr, mresp) = ui.allocate_exact_size(
-                                    vec2(CHANNEL_BADGE_W, 24.0),
-                                    Sense::hover(),
-                                );
-                                let m_bg = Color32::from_rgba_unmultiplied(
-                                    palette.warning.r(),
-                                    palette.warning.g(),
-                                    palette.warning.b(),
-                                    if palette.dark { 34 } else { 26 },
-                                );
-                                let m_rim = palette.warning.gamma_multiply(0.5);
-                                theme::paint_squircle_filled(ui.painter(), mr, 12.0, m_bg);
-                                ui.painter().rect_stroke(
-                                    mr.shrink(0.5),
-                                    CornerRadius::same(12),
-                                    Stroke::new(0.75, m_rim),
-                                    StrokeKind::Middle,
-                                );
-                                ui.painter().text(
-                                    mr.center(),
-                                    Align2::CENTER_CENTER,
-                                    "Missing",
-                                    theme::strong(11.0),
-                                    palette.warning,
-                                );
-                                mresp.on_hover_text(miss_tip);
-                            }
-                            ChannelSourceKind::Automation => {}
+                        // Live trigger LED
+                        let (led_rect, _) = ui.allocate_exact_size(vec2(10.0, 24.0), Sense::hover());
+                        let led_col = if triggered && !muted { palette.accent } else { palette.line };
+                        ui.painter().circle_filled(led_rect.center(), 3.6, led_col);
+
+                        if draw_ms_pill(ui, "M", muted, palette.error, palette)
+                            .on_hover_text("Mute")
+                            .clicked()
+                        {
+                            cx.audio.flp_player.toggle_mute(ch.iid);
+                        }
+                        if draw_ms_pill(ui, "S", soloed, palette.accent, palette)
+                            .on_hover_text("Solo")
+                            .clicked()
+                        {
+                            cx.audio.flp_player.toggle_solo(ch.iid);
                         }
 
-                        // Strictly left-aligned channel name + library/preset detail
-                        let name_w = ui.available_width().max(60.0);
-                        ui.allocate_ui_with_layout(
-                            vec2(name_w, 24.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                let name_col = if muted { palette.muted } else { palette.text };
-                                let mut label_resp = ui.add(ui_layout_text_with_detail(
-                                    &ch.display_name,
-                                    detail.as_deref(),
-                                    name_col,
-                                    palette.muted,
-                                ));
-                                if !tip_parts.is_empty() {
-                                    label_resp = label_resp.on_hover_text(tip_parts.join("\n"));
+                        if let Some([r, g, b]) = ch.color {
+                            let (sw, _) = ui.allocate_exact_size(vec2(4.0, 15.0), Sense::hover());
+                            ui.painter()
+                                .rect_filled(sw, CornerRadius::same(2), Color32::from_rgb(r, g, b));
+                        }
+
+                        // Right-aligned Tahoe Liquid Glass source/status badge FIRST so text aligns flush right
+                        let detail = match (&ch.library_name, &ch.preset_name) {
+                            (Some(lib), Some(pre)) if !lib.eq_ignore_ascii_case(pre) => {
+                                Some(format!("{lib} · {pre}"))
+                            }
+                            (Some(lib), _) => Some(lib.clone()),
+                            (None, Some(pre)) => Some(pre.clone()),
+                            (None, None) => None,
+                        };
+                        let mut tip_parts: Vec<String> = [
+                            (!ch.plugin_name.is_empty()).then(|| format!("Plugin: {}", ch.plugin_name)),
+                            ch.library_name.as_ref().map(|l| format!("Library: {l}")),
+                            ch.preset_name.as_ref().map(|p| format!("Preset: {p}")),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                        if ch.root_pitch_offset.abs() > 0.1 {
+                            tip_parts.push(format!(
+                                "808 root pitch auto-tuned ({:+.0} st → C)",
+                                ch.root_pitch_offset
+                            ));
+                        }
+
+                        let timbre = controls
+                            .timbres
+                            .get(&ch.iid)
+                            .copied()
+                            .unwrap_or(ch.default_timbre);
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            const CHANNEL_BADGE_W: f32 = 128.0;
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            match &ch.source {
+                                ChannelSourceKind::Sample(path)
+                                | ChannelSourceKind::AudioClip(path) => {
+                                    let sample_id = CHANNEL_AUDITION_BASE_ID - i64::from(ch.iid);
+                                    if theme::draw_glass_capsule_button_sized(
+                                        ui,
+                                        Some(SfSymbol::PlayFill),
+                                        ch.source.badge(),
+                                        Some(CHANNEL_BADGE_W),
+                                        24.0,
+                                        false,
+                                        false,
+                                        palette,
+                                    )
+                                    .on_hover_text("Audition sample")
+                                    .clicked()
+                                    {
+                                        cx.audio.flp_player.pause();
+                                        cx.audio.player.play(sample_id, path, 0.0);
+                                    }
                                 }
-                                if matches!(ch.source, ChannelSourceKind::Synth(_)) {
-                                    let current = cx.audio.flp_player.timbre_for(ch.iid);
-                                    label_resp.context_menu(|ui| {
-                                        for t in SynthTimbre::ALL {
-                                            if ui.selectable_label(current == t, t.label()).clicked()
-                                            {
-                                                cx.audio.flp_player.set_timbre(ch.iid, t);
-                                                ui.close();
+                                ChannelSourceKind::Synth(_) => {
+                                    let synth_resp = theme::draw_glass_capsule_button_sized(
+                                        ui,
+                                        Some(SfSymbol::MusicNote),
+                                        &format!("Synth: {}", timbre.label()),
+                                        Some(CHANNEL_BADGE_W),
+                                        24.0,
+                                        false,
+                                        false,
+                                        palette,
+                                    )
+                                    .on_hover_text(
+                                        "Left-click: next synth · Right-click: previous synth",
+                                    );
+                                    if synth_resp.clicked() {
+                                        cx.audio.flp_player.cycle_timbre(ch.iid);
+                                    } else if synth_resp.secondary_clicked() {
+                                        cx.audio.flp_player.cycle_timbre_prev(ch.iid);
+                                    }
+                                }
+                                ChannelSourceKind::MissingSample => {
+                                    let mut miss_tip = ch.raw_sample_path.clone();
+                                    if let Some(ref fb) = ch.fallback_sample
+                                        && let Some(fname) = fb.file_name().and_then(|s| s.to_str())
+                                    {
+                                        miss_tip = format!("{miss_tip}\nPlayback fallback: {fname}");
+                                    }
+                                    let (mr, mresp) = ui.allocate_exact_size(
+                                        vec2(CHANNEL_BADGE_W, 24.0),
+                                        Sense::hover(),
+                                    );
+                                    let m_bg = Color32::from_rgba_unmultiplied(
+                                        palette.warning.r(),
+                                        palette.warning.g(),
+                                        palette.warning.b(),
+                                        if palette.dark { 34 } else { 26 },
+                                    );
+                                    let m_rim = palette.warning.gamma_multiply(0.5);
+                                    theme::paint_squircle_filled(ui.painter(), mr, 12.0, m_bg);
+                                    ui.painter().rect_stroke(
+                                        mr.shrink(0.5),
+                                        CornerRadius::same(12),
+                                        Stroke::new(0.75, m_rim),
+                                        StrokeKind::Middle,
+                                    );
+                                    ui.painter().text(
+                                        mr.center(),
+                                        Align2::CENTER_CENTER,
+                                        "Missing",
+                                        theme::strong(11.0),
+                                        palette.warning,
+                                    );
+                                    mresp.on_hover_text(miss_tip);
+                                }
+                                ChannelSourceKind::Automation => {}
+                            }
+
+                            // Strictly left-aligned channel name + library/preset detail
+                            let name_w = ui.available_width().max(60.0);
+                            ui.allocate_ui_with_layout(
+                                vec2(name_w, 24.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    let name_col = if muted { palette.muted } else { palette.text };
+                                    let mut label_resp = ui.add(ui_layout_text_with_detail(
+                                        &ch.display_name,
+                                        detail.as_deref(),
+                                        name_col,
+                                        palette.muted,
+                                    ));
+                                    if !tip_parts.is_empty() {
+                                        label_resp = label_resp.on_hover_text(tip_parts.join("\n"));
+                                    }
+                                    if matches!(ch.source, ChannelSourceKind::Synth(_)) {
+                                        let current = timbre;
+                                        label_resp.context_menu(|ui| {
+                                            for t in SynthTimbre::ALL {
+                                                if ui
+                                                    .selectable_label(current == t, t.label())
+                                                    .clicked()
+                                                {
+                                                    cx.audio.flp_player.set_timbre(ch.iid, t);
+                                                    ui.close();
+                                                }
                                             }
-                                        }
-                                    });
-                                }
-                            },
-                        );
+                                        });
+                                    }
+                                },
+                            );
+                        });
                     });
                 });
-            });
-        }
-    });
+            }
+        },
+    );
 }
 
 fn ui_layout_text_with_detail(
@@ -2785,11 +2877,11 @@ fn ui_layout_text_with_detail(
     name_col: Color32,
     muted_col: Color32,
 ) -> Label {
-    let mut job = eframe::egui::text::LayoutJob::default();
+    let mut job = egui::text::LayoutJob::default();
     job.append(
         name,
         0.0,
-        eframe::egui::TextFormat {
+        egui::TextFormat {
             font_id: FontId::proportional(13.0),
             color: name_col,
             ..Default::default()
@@ -2799,7 +2891,7 @@ fn ui_layout_text_with_detail(
         job.append(
             &format!("  ·  {d}"),
             0.0,
-            eframe::egui::TextFormat {
+            egui::TextFormat {
                 font_id: FontId::proportional(11.5),
                 color: muted_col,
                 ..Default::default()
@@ -2815,7 +2907,7 @@ fn draw_ms_pill(
     active: bool,
     active_col: Color32,
     palette: theme::Palette,
-) -> eframe::egui::Response {
+) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
     resp.widget_info(|| WidgetInfo::selected(Role::Button, true, active, label));
     if resp.hovered() {

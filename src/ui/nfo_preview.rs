@@ -15,7 +15,7 @@
 
 use std::{collections::HashSet, path::PathBuf};
 
-use eframe::egui::{
+use egui::{
     self, Align, Align2, Button, Color32, CursorIcon, FontId, Frame, Id, Key, Label, Layout,
     Margin, Painter, Panel, Rect, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, Ui,
     UiBuilder, Vec2, WidgetInfo, containers::menu::MenuButton, pos2, vec2,

@@ -1,7 +1,7 @@
 //! The window for choosing an icon: groups on the left, a search field, and the
 //! icons as they look in FL Studio.
 
-use eframe::egui::{
+use egui::{
     Align, Align2, Button, Context, FontId, Key, Layout, Margin, Rect, RichText, Role, ScrollArea,
     Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
 };

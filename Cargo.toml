@@ -1,6 +1,6 @@
 [package]
 name = "essentialkit"
-version = "0.4.6"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A native Windows toolkit for FL Studio producers to manage projects and build drumkits, written in Rust."
@@ -12,7 +12,10 @@ name = "EssentialKit"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "glow"] }
+egui = { version = "0.38.1", default-features = false }
+egui-winit = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "links"] }
+winit = "0.30.13"
+accesskit_winit = "0.34.3"
 egui_extras = "0.38.1"
 directories = "6.0"
 serde = { version = "1.0", features = ["derive"] }
@@ -43,6 +46,11 @@ windows = { version = "0.58", features = [
     "Foundation",
     "Media",
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
     "Win32_Security",

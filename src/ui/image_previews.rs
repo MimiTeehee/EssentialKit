@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{
+use egui::{
     Color32, ColorImage, Context, Rect, Stroke, StrokeKind, TextureFilter, TextureHandle,
     TextureOptions, Ui, Vec2, pos2, vec2,
 };
@@ -17,8 +17,9 @@ use super::theme::Palette;
 use crate::core::{image_engine, image_fit::Cut};
 
 /// Longest side in pixels of a thumbnail and of the large preview.
-const THUMBNAIL: u32 = 512;
+const THUMBNAIL: u32 = 256;
 const LARGE: u32 = 1024;
+const MAX_THUMBNAILS: usize = 64;
 const CHECK_EVERY: Duration = Duration::from_secs(2);
 
 /// The part of a texture to draw, and the size of the finished image.
@@ -85,7 +86,9 @@ enum Preview {
 pub struct Previews {
     requests: Sender<Request>,
     answers: Receiver<Answer>,
-    thumbnails: HashMap<Key, Preview>,
+    /// Bounded LRU thumbnail cache (`MAX_THUMBNAILS`).
+    thumbnails: HashMap<Key, (Preview, u64)>,
+    thumb_clock: u64,
     /// With the pass that last drew them. Only those on the screen are kept,
     /// because large textures take a lot of memory.
     large: HashMap<Key, (Preview, u64)>,
@@ -117,6 +120,7 @@ impl Previews {
             requests,
             answers,
             thumbnails: HashMap::new(),
+            thumb_clock: 0,
             large: HashMap::new(),
             pass: 0,
             problems: HashMap::new(),
@@ -145,7 +149,9 @@ impl Previews {
                         Err(reason) => Preview::Failed(reason),
                     };
                     if !large {
-                        self.thumbnails.insert(key, preview);
+                        self.thumb_clock = self.thumb_clock.wrapping_add(1);
+                        self.thumbnails.insert(key, (preview, self.thumb_clock));
+                        self.evict_thumbnails();
                     } else if let Some((slot, _)) = self.large.get_mut(&key) {
                         *slot = preview;
                     }
@@ -163,7 +169,20 @@ impl Previews {
             let _ = self.requests.send(Request::Check(images));
             self.checked = Some((Instant::now(), false));
         }
-        ctx.request_repaint_after(CHECK_EVERY);
+    }
+
+    fn evict_thumbnails(&mut self) {
+        while self.thumbnails.len() > MAX_THUMBNAILS {
+            let Some(oldest) = self
+                .thumbnails
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.thumbnails.remove(&oldest);
+        }
     }
 
     /// What is wrong with the file, as far as is known.
@@ -172,6 +191,7 @@ impl Previews {
         let preview = self
             .thumbnails
             .get(key)
+            .map(|(preview, _)| preview)
             .into_iter()
             .chain(large)
             .find(|preview| matches!(preview, Preview::Failed(_)));
@@ -190,7 +210,9 @@ impl Previews {
             if large {
                 self.large.insert(key.clone(), (Preview::Reading, self.pass));
             } else {
-                self.thumbnails.insert(key.clone(), Preview::Reading);
+                self.thumb_clock = self.thumb_clock.wrapping_add(1);
+                self.thumbnails.insert(key.clone(), (Preview::Reading, self.thumb_clock));
+                self.evict_thumbnails();
             }
         }
         let preview = if large {
@@ -199,7 +221,12 @@ impl Previews {
                 &*preview
             })
         } else {
-            self.thumbnails.get(key)
+            self.thumb_clock = self.thumb_clock.wrapping_add(1);
+            let tick = self.thumb_clock;
+            self.thumbnails.get_mut(key).map(|(preview, used)| {
+                *used = tick;
+                &*preview
+            })
         };
         match preview {
             Some(Preview::Ready(texture)) => Some(texture),

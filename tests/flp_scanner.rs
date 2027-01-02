@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{Event, Role};
+use egui::{Event, Role};
 use egui_kittest::{Harness, kittest::Queryable};
 use essentialkit::{
     app::RumbleApp,

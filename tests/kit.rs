@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::Role;
+use egui::Role;
 use egui_kittest::{Harness, kittest::Queryable};
 use essentialkit::{
     app::RumbleApp,
@@ -192,7 +192,7 @@ fn a_kit_template_carries_everything_to_another_project() {
     harness.run_steps(3);
     click(&mut harness, "Drumkits and images");
     click(&mut harness, "Save the open project…");
-    harness.event(eframe::egui::Event::Text("Fire".to_owned()));
+    harness.event(egui::Event::Text("Fire".to_owned()));
     harness.run_steps(3);
     click(&mut harness, "Save");
     assert!(root.join("data/templates/kits/Fire.toml").is_file());

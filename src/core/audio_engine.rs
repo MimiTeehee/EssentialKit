@@ -338,9 +338,9 @@ impl Player {
         self.current = Some((sample, voice));
     }
 
-    /// Stops the sound. The sample stays the current one.
+    /// Stops the sound and releases the voice reference so decoded PCM frees promptly.
     pub fn stop(&mut self) {
-        if let Some((_, voice)) = &self.current {
+        if let Some((_, voice)) = self.current.take() {
             voice.cancelled.store(true, Ordering::Relaxed);
         }
     }
@@ -348,7 +348,6 @@ impl Player {
     /// Stops the sound and forgets the sample.
     pub fn clear(&mut self) {
         self.stop();
-        self.current = None;
     }
 
     /// Holds the sound where it is, or goes on after that.
@@ -499,9 +498,12 @@ impl Engine {
                         }
                     } else if !current.as_ref().is_none_or(silent) {
                         last_active = Instant::now();
-                    } else if last_active.elapsed() > IDLE {
-                        self.device = None;
+                    } else {
+                        // Drop cancelled/silent voice immediately while keeping Device warm for IDLE.
                         current = None;
+                        if last_active.elapsed() > IDLE {
+                            self.device = None;
+                        }
                     }
                 }
             }
@@ -882,7 +884,7 @@ mod tests {
         player.play(9, tone, 0.0);
         wait_for(&player, Status::Playing);
         player.stop();
-        assert_eq!((player.status(), player.sample()), (Status::Stopped, Some(9)));
+        assert_eq!((player.status(), player.sample()), (Status::Stopped, None));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, Role};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, Role};
 use egui_kittest::{Harness, kittest::Queryable};
 use essentialkit::{
     app::RumbleApp,
@@ -279,7 +279,7 @@ fn dragging_preview_reframes_image_inline() {
     // (moving the crop window upward toward y = 0) without opening the Crop modal.
     let preview_rect = harness.get_by_label_contains("Frame for tall.png").rect();
     let from = preview_rect.center();
-    let to = from + eframe::egui::vec2(0.0, 24.0);
+    let to = from + egui::vec2(0.0, 24.0);
     let button = |pos: Pos2, pressed| Event::PointerButton {
         pos,
         button: PointerButton::Primary,

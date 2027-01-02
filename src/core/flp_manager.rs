@@ -8,9 +8,9 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, channel},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{Receiver, Sender, channel},
     },
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use super::{
-    audio_match, categorizer,
+    audio_match::{self, ExportMatcherCache},
+    categorizer,
     daw_files::{self, Metadata},
     flp_parser::{CHANNEL_TYPE_AUDIO_CLIP, CHANNEL_TYPE_AUTOMATION, CHANNEL_TYPE_GENERATOR, FlpProject, is_backup_flp},
     flp_sounds,
@@ -247,6 +248,12 @@ pub struct Project {
     /// Auto-matched exported audio file found by name or duration+BPM/key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_audio: Option<PathBuf>,
+    /// Cached existence flag for `linked_audio` (refreshed on load/scan/link/click).
+    #[serde(skip)]
+    pub linked_audio_exists: bool,
+    /// Cached existence flag for `linked_audio` or `matched_audio` (avoids `is_file()` in `rows()`).
+    #[serde(skip)]
+    pub audio_export_exists: bool,
     /// Estimated MIDI/playlist length in seconds (for smart export matching).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub midi_duration_secs: Option<f64>,
@@ -288,23 +295,26 @@ impl Project {
         self.own_key.as_deref().or(self.metadata.key.as_deref())
     }
 
-    /// Returns the user-linked final export if present on disk, otherwise the auto-matched export.
+    /// Refreshes cached `linked_audio_exists` / `audio_export_exists` flags from disk.
+    pub fn refresh_audio_cache(&mut self) {
+        self.linked_audio_exists = self.linked_audio.as_deref().is_some_and(Path::is_file);
+        self.audio_export_exists =
+            self.linked_audio_exists || self.matched_audio.as_deref().is_some_and(Path::is_file);
+    }
+
+    /// Returns the user-linked final export if cached as present, otherwise the auto-matched export.
     pub fn audio_export(&self) -> Option<&Path> {
-        if let Some(p) = self.linked_audio.as_deref()
-            && p.is_file()
-        {
-            return Some(p);
+        if self.linked_audio_exists {
+            return self.linked_audio.as_deref();
         }
-        if let Some(p) = self.matched_audio.as_deref()
-            && p.is_file()
-        {
-            return Some(p);
+        if self.audio_export_exists {
+            return self.matched_audio.as_deref();
         }
         None
     }
 
     pub fn has_linked_audio(&self) -> bool {
-        self.linked_audio.as_deref().is_some_and(Path::is_file)
+        self.linked_audio_exists
     }
 
     pub fn set_phase(&mut self, phase: Phase) {
@@ -353,6 +363,75 @@ struct Stored {
     projects: Vec<Project>,
 }
 
+enum WriteCmd {
+    Save { file: PathBuf, projects: Vec<Project> },
+    Flush(Sender<io::Result<()>>),
+}
+
+struct ProjectsWriter {
+    tx: Sender<WriteCmd>,
+    handle: Option<JoinHandle<()>>,
+    last_failed: Arc<AtomicBool>,
+}
+
+impl ProjectsWriter {
+    fn spawn() -> io::Result<Self> {
+        let (tx, rx) = channel::<WriteCmd>();
+        let last_failed = Arc::new(AtomicBool::new(false));
+        let failed_flag = Arc::clone(&last_failed);
+        let handle = std::thread::Builder::new().name("projects-writer".to_owned()).spawn(move || {
+            let mut last_err: Option<io::Error> = None;
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    WriteCmd::Save { file, projects } => {
+                        let res = write_projects_atomic(&file, &projects);
+                        if let Err(err) = res {
+                            tracing::error!(%err, path = %file.display(), "projects not saved");
+                            failed_flag.store(true, Ordering::Release);
+                            last_err = Some(err);
+                        } else {
+                            failed_flag.store(false, Ordering::Release);
+                            last_err = None;
+                        }
+                    }
+                    WriteCmd::Flush(ack) => {
+                        let reply = match last_err.take() {
+                            Some(err) => Err(err),
+                            None => Ok(()),
+                        };
+                        let _ = ack.send(reply);
+                    }
+                }
+            }
+        })?;
+        Ok(Self { tx, handle: Some(handle), last_failed })
+    }
+}
+
+impl std::fmt::Debug for ProjectsWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProjectsWriter").finish_non_exhaustive()
+    }
+}
+
+impl Drop for ProjectsWriter {
+    fn drop(&mut self) {
+        let (ack_tx, ack_rx) = channel();
+        if self.tx.send(WriteCmd::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+        // Replace sender? Handle joins cleanly after thread sees closed channel if dropped after.
+        // We can't drop `self.tx` before `join`, so wait for flush ack above and detach join.
+        let _ = self.handle.take();
+    }
+}
+
+fn write_projects_atomic(file: &Path, list: &[Project]) -> io::Result<()> {
+    let text = toml::to_string(&Stored { projects: list.to_vec() })
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    write_atomic(file, text.as_bytes())
+}
+
 /// All projects that are known, and the file they are kept in.
 #[derive(Debug, Default)]
 pub struct Projects {
@@ -362,8 +441,13 @@ pub struct Projects {
     /// Held as long as this is open, so that no other window writes the file.
     lock: Option<File>,
     list: Vec<Project>,
+    /// Lowercased path -> index in `list` for O(1) lookups.
+    path_index: HashMap<String, usize>,
     /// Since when there are changes that are not stored.
     changed: Option<Instant>,
+    /// Incremented whenever `list` changes (used to invalidate dashboard stats cache).
+    revision: u64,
+    writer: Option<ProjectsWriter>,
 }
 
 impl Projects {
@@ -401,6 +485,10 @@ impl Projects {
         match toml::from_str::<Stored>(&text) {
             Ok(stored) => {
                 projects.list = stored.projects;
+                for project in &mut projects.list {
+                    project.refresh_audio_cache();
+                }
+                projects.rebuild_path_index();
                 (projects, in_use)
             }
             Err(error) => {
@@ -427,13 +515,40 @@ impl Projects {
         &self.list
     }
 
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// O(1) lookup by lowercased path.
+    pub fn index_of(&self, path: &Path) -> Option<usize> {
+        self.path_index.get(&key(path)).copied()
+    }
+
+    fn rebuild_path_index(&mut self) {
+        self.path_index.clear();
+        self.path_index.reserve(self.list.len());
+        for (index, project) in self.list.iter().enumerate() {
+            self.path_index.insert(key(&project.path), index);
+        }
+    }
+
     /// Changes a project. It is stored a moment later, by [`store`](Self::store).
     pub fn change(&mut self, index: usize, change: impl FnOnce(&mut Project)) {
         if let Some(project) = self.list.get_mut(index) {
             let before = project.clone();
             change(project);
+            if project.linked_audio != before.linked_audio
+                || project.matched_audio != before.matched_audio
+            {
+                project.refresh_audio_cache();
+            }
+            if project.path != before.path {
+                self.path_index.remove(&key(&before.path));
+                self.path_index.insert(key(&project.path), index);
+            }
             if *project != before {
                 self.changed = Some(Instant::now());
+                self.revision = self.revision.wrapping_add(1);
             }
         }
     }
@@ -442,28 +557,80 @@ impl Projects {
     pub fn forget(&mut self, index: usize) {
         if index < self.list.len() {
             self.list.remove(index);
+            self.rebuild_path_index();
             self.changed = Some(Instant::now());
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
-    /// Writes what has changed, once that is a moment ago or right away. Returns
-    /// how long to wait for the next try.
+    /// Writes what has changed, once that is a moment ago or right away.
+    /// Background auto-saves (`right_away == false`) run on a writer thread so the GUI
+    /// thread never stalls on large TOML writes. Returns how long to wait for the next try.
     pub fn store(&mut self, right_away: bool) -> io::Result<Option<Duration>> {
-        let Some(since) = self.changed else { return Ok(None) };
+        if let Some(writer) = &self.writer
+            && writer.last_failed.swap(false, Ordering::AcqRel)
+            && self.changed.is_none()
+        {
+            self.changed = Some(Instant::now() + RETRY_DELAY);
+        }
+        let Some(since) = self.changed else {
+            if right_away && let Some(writer) = &self.writer {
+                let (ack_tx, ack_rx) = channel();
+                if writer.tx.send(WriteCmd::Flush(ack_tx)).is_ok()
+                    && let Ok(res) = ack_rx.recv()
+                {
+                    res?;
+                }
+            }
+            return Ok(None);
+        };
         let left = SAVE_DELAY.saturating_sub(since.elapsed());
         if !right_away && !left.is_zero() {
             return Ok(Some(left));
         }
         self.changed = None;
-        let Some(file) = &self.file else { return Ok(None) };
-        let written = toml::to_string(&Stored { projects: self.list.clone() })
-            .map_err(|error| io::Error::other(error.to_string()))
-            .and_then(|text| write_atomic(file, text.as_bytes()));
-        if written.is_err() {
-            // Tried again later, or sooner if there are more changes.
+        let Some(file) = self.file.clone() else { return Ok(None) };
+        let snapshot = self.list.clone();
+
+        if right_away {
+            if let Some(writer) = &self.writer {
+                let (ack_tx, ack_rx) = channel();
+                let _ = writer.tx.send(WriteCmd::Save { file, projects: snapshot });
+                let _ = writer.tx.send(WriteCmd::Flush(ack_tx));
+                let res = ack_rx
+                    .recv()
+                    .unwrap_or_else(|_| Err(io::Error::other("projects writer disconnected")));
+                if res.is_err() {
+                    self.changed = Some(Instant::now() + RETRY_DELAY);
+                }
+                return res.map(|()| None);
+            }
+            let written = write_projects_atomic(&file, &snapshot);
+            if written.is_err() {
+                self.changed = Some(Instant::now() + RETRY_DELAY);
+            }
+            return written.map(|()| None);
+        }
+
+        if self.writer.is_none() {
+            match ProjectsWriter::spawn() {
+                Ok(w) => self.writer = Some(w),
+                Err(err) => {
+                    tracing::warn!(%err, "falling back to sync projects save");
+                    let written = write_projects_atomic(&file, &snapshot);
+                    if written.is_err() {
+                        self.changed = Some(Instant::now() + RETRY_DELAY);
+                    }
+                    return written.map(|()| None);
+                }
+            }
+        }
+        if let Some(writer) = &self.writer
+            && writer.tx.send(WriteCmd::Save { file, projects: snapshot }).is_err()
+        {
             self.changed = Some(Instant::now() + RETRY_DELAY);
         }
-        written.map(|()| None)
+        Ok(None)
     }
 
     /// What a scan has to know about the projects that are there already.
@@ -540,7 +707,9 @@ impl Projects {
             project.update(new[at].clone());
             project
         }));
+        self.rebuild_path_index();
         self.changed = Some(Instant::now());
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 
@@ -569,6 +738,7 @@ impl Project {
             self.phase = auto_phase;
         }
         self.missing = false;
+        self.refresh_audio_cache();
     }
 }
 
@@ -736,12 +906,17 @@ fn scan(
 
     let known: HashMap<String, Known> = known.into_iter().map(|k| (key(&k.path), k)).collect();
     let total = files.len();
-    for (done, (path, daw)) in files.into_iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        progress(done, total, &path.file_name().unwrap_or_default().to_string_lossy());
-        let Ok(about) = std::fs::metadata(&path) else { continue };
+    let export_cache = Mutex::new(ExportMatcherCache::new());
+    let next_idx = AtomicUsize::new(0);
+    let done_count = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(total.max(1));
+
+    let process_one = |path: PathBuf, daw: String| -> Option<Found> {
+        let about = std::fs::metadata(&path).ok()?;
         let size = if about.is_dir() { size_of(&path) } else { about.len() };
         let modified = seconds(about.modified());
         // One that nothing is known of may just have been in use. Re-analyze once when
@@ -765,12 +940,16 @@ fn scan(
             } else if is_flp {
                 if let Some((meta, flp)) = daw_files::read_flp_full_safe(&path) {
                     let dur = flp_duration_secs(&flp);
-                    let matched = audio_match::find_matching_export(
-                        &path,
-                        meta.bpm,
-                        meta.key.as_deref(),
-                        dur,
-                    );
+                    let matched = {
+                        let mut cache = export_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        audio_match::find_matching_export_cached(
+                            &path,
+                            meta.bpm,
+                            meta.key.as_deref(),
+                            dur,
+                            &mut cache,
+                        )
+                    };
                     let auto_phase = infer_flp_phase(&flp, matched.is_some());
                     (meta, dur, matched, Some(auto_phase), ANALYSIS_VERSION)
                 } else {
@@ -778,15 +957,19 @@ fn scan(
                 }
             } else {
                 let meta = daw_files::read(&path);
-                let matched = audio_match::find_matching_export(
-                    &path,
-                    meta.bpm,
-                    meta.key.as_deref(),
-                    None,
-                );
+                let matched = {
+                    let mut cache = export_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    audio_match::find_matching_export_cached(
+                        &path,
+                        meta.bpm,
+                        meta.key.as_deref(),
+                        None,
+                        &mut cache,
+                    )
+                };
                 (meta, None, matched, None, ANALYSIS_VERSION)
             };
-        scan.found.push(Found {
+        Some(Found {
             path,
             daw,
             size,
@@ -796,8 +979,74 @@ fn scan(
             matched_audio,
             inferred_phase,
             analysis_version: ver,
-        });
+        })
+    };
+
+    let mut indexed_found: Vec<(usize, Found)> = if workers <= 1 || total <= 4 {
+        let mut out = Vec::with_capacity(total);
+        for (done, (path, daw)) in files.into_iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            progress(done, total, &path.file_name().unwrap_or_default().to_string_lossy());
+            if let Some(found) = process_one(path, daw) {
+                out.push((done, found));
+            }
+        }
+        out
+    } else {
+        let (prog_tx, prog_rx) = channel::<(usize, String)>();
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let files = &files;
+                    let next_idx = &next_idx;
+                    let done_count = &done_count;
+                    let prog_tx = prog_tx.clone();
+                    let process_one = &process_one;
+                    s.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= total {
+                                break;
+                            }
+                            let (ref path, ref daw) = files[idx];
+                            let found = process_one(path.clone(), daw.clone());
+                            let done = done_count.fetch_add(1, Ordering::Relaxed);
+                            let _ = prog_tx.send((
+                                done,
+                                path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                            ));
+                            if let Some(found) = found {
+                                local.push((idx, found));
+                            }
+                        }
+                        local
+                    })
+                })
+                .collect();
+            drop(prog_tx);
+            while let Ok((done, current)) = prog_rx.recv() {
+                progress(done, total, &current);
+            }
+            let mut combined = Vec::with_capacity(total);
+            for h in handles {
+                if let Ok(mut part) = h.join() {
+                    combined.append(&mut part);
+                }
+            }
+            combined
+        })
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return None;
     }
+    indexed_found.sort_by_key(|(idx, _)| *idx);
+    scan.found = indexed_found.into_iter().map(|(_, f)| f).collect();
     scan.gone = known
         .into_values()
         .filter(|known| !seen.contains(&key(&known.path)) && !known.path.exists())

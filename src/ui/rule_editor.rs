@@ -1,6 +1,6 @@
 //! The naming rules of a project: the list, and the form for one rule.
 
-use eframe::egui::{
+use egui::{
     Align, Align2, Button, CollapsingHeader, DragAndDrop, DragValue, FontId, Grid, Id, Layout,
     Margin, Rect, Response, RichText, Role, Sense, Stroke, TextEdit, Ui, WidgetInfo, pos2, vec2,
 };
@@ -192,7 +192,7 @@ fn list(
     }
     // While dragging, the pointer shows that something is held.
     if DragAndDrop::has_payload_of_type::<DraggedRule>(ui.ctx()) {
-        ui.ctx().set_cursor_icon(eframe::egui::CursorIcon::Grabbing);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
     delete
 }

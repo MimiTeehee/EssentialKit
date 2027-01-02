@@ -1,7 +1,7 @@
 //! Kit Studio: the folders, how they look, and FL Studio's view of them, side
 //! by side.
 
-use eframe::egui::{Margin, Rect, Ui, UiBuilder, pos2, vec2};
+use egui::{Margin, Rect, Ui, UiBuilder, pos2, vec2};
 
 use super::{
     Action, ImageUse, PageContext, PageState, export, folder_builder, glass,
@@ -116,7 +116,7 @@ pub fn show(state: &mut PageState, ui: &mut Ui, cx: &mut PageContext<'_>) {
         });
         area = ui.available_rect_before_wrap();
     }
-    ui.allocate_rect(area, eframe::egui::Sense::hover());
+    ui.allocate_rect(area, egui::Sense::hover());
     let widths = widths(area.width(), shown.len());
     let mut left = area.left();
     for (panel, width) in shown.into_iter().zip(widths) {

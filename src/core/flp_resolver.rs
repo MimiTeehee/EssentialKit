@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use walkdir::WalkDir;
 
@@ -343,13 +344,43 @@ pub fn discover_fl_studio_paths() -> FlStudioPaths {
     result
 }
 
-/// Thread-safe (`Sync`) read-only sample path resolver.
+/// Thread-safe (`Sync`) read-only sample path resolver with interned directory prefixes.
 #[derive(Debug)]
 pub struct SampleResolver {
     pub fl_paths: FlStudioPaths,
     pub search_dirs: Vec<PathBuf>,
-    by_filename: HashMap<String, Vec<PathBuf>>,
+    dirs: Vec<PathBuf>,
+    by_filename: HashMap<Box<str>, Vec<(u32, Box<str>)>>,
     indexed_file_count: usize,
+}
+
+type CachedResolver = (Vec<PathBuf>, bool, Arc<SampleResolver>);
+
+fn resolver_cache() -> &'static Mutex<Option<CachedResolver>> {
+    static CACHE: OnceLock<Mutex<Option<CachedResolver>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn invalidate_resolver_cache() {
+    *resolver_cache().lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// Returns a shared cached [`SampleResolver`] for `(search_dirs, auto_discover_fl)`,
+/// avoiding re-walking large sample libraries across Preview, Scanner, and Organizer.
+pub fn cached_sample_resolver(search_dirs: &[PathBuf], auto_discover_fl: bool) -> Arc<SampleResolver> {
+    {
+        let guard = resolver_cache().lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((ref dirs, auto, ref res)) = *guard
+            && dirs.as_slice() == search_dirs
+            && auto == auto_discover_fl
+        {
+            return Arc::clone(res);
+        }
+    }
+    let fresh = Arc::new(SampleResolver::new(search_dirs, auto_discover_fl));
+    let mut guard = resolver_cache().lock().unwrap_or_else(PoisonError::into_inner);
+    *guard = Some((search_dirs.to_vec(), auto_discover_fl, Arc::clone(&fresh)));
+    fresh
 }
 
 impl SampleResolver {
@@ -364,8 +395,13 @@ impl SampleResolver {
         combined.extend(fl_paths.search_dirs.iter().cloned());
         let search_dirs = dedupe_existing_dirs(combined);
 
-        let mut resolver =
-            Self { fl_paths, search_dirs, by_filename: HashMap::new(), indexed_file_count: 0 };
+        let mut resolver = Self {
+            fl_paths,
+            search_dirs,
+            dirs: Vec::new(),
+            by_filename: HashMap::new(),
+            indexed_file_count: 0,
+        };
         resolver.build_index();
         resolver
     }
@@ -374,8 +410,15 @@ impl SampleResolver {
         self.indexed_file_count
     }
 
+    #[inline]
+    fn entry_path(&self, dir_idx: u32, name: &str) -> PathBuf {
+        self.dirs[dir_idx as usize].join(name)
+    }
+
     fn build_index(&mut self) {
-        let mut seen_files: HashSet<String> = HashSet::new();
+        let mut dir_indices: HashMap<String, u32> = HashMap::new();
+        let mut last_dir: Option<(PathBuf, u32)> = None;
+        let mut seen_files: HashSet<(u32, Box<str>)> = HashSet::new();
 
         for root in &self.search_dirs {
             let walker = WalkDir::new(root).into_iter().filter_entry(|entry| {
@@ -397,18 +440,42 @@ impl SampleResolver {
                 if !is_audio {
                     continue;
                 }
+                let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let Some(parent) = path.parent() else {
+                    continue;
+                };
 
-                let norm = path.to_string_lossy().to_lowercase();
-                if !seen_files.insert(norm) {
+                let dir_idx = if let Some((ref prev_dir, idx)) = last_dir
+                    && prev_dir.as_path() == parent
+                {
+                    idx
+                } else {
+                    let parent_key = parent.to_string_lossy().to_lowercase();
+                    let idx = if let Some(&existing) = dir_indices.get(&parent_key) {
+                        existing
+                    } else {
+                        let Ok(new_idx) = u32::try_from(self.dirs.len()) else {
+                            continue;
+                        };
+                        self.dirs.push(parent.to_path_buf());
+                        dir_indices.insert(parent_key, new_idx);
+                        new_idx
+                    };
+                    last_dir = Some((parent.to_path_buf(), idx));
+                    idx
+                };
+
+                let lower_name: Box<str> = fname.to_lowercase().into_boxed_str();
+                if !seen_files.insert((dir_idx, lower_name.clone())) {
                     continue;
                 }
 
-                if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
-                    self.by_filename
-                        .entry(fname.to_lowercase())
-                        .or_default()
-                        .push(path.to_path_buf());
-                }
+                self.by_filename
+                    .entry(lower_name)
+                    .or_default()
+                    .push((dir_idx, fname.to_owned().into_boxed_str()));
             }
         }
 
@@ -449,11 +516,12 @@ impl SampleResolver {
         };
         let basename = basename.to_lowercase();
 
-        let Some(candidates) = self.by_filename.get(&basename) else {
+        let Some(candidates) = self.by_filename.get(basename.as_str()) else {
             return Resolved::Missing;
         };
         if candidates.len() == 1 {
-            return Resolved::Found(clean_abs_path(&candidates[0]));
+            let (dir_idx, ref name) = candidates[0];
+            return Resolved::Found(self.entry_path(dir_idx, name));
         }
 
         // Score every candidate by longest matching trailing path segments.
@@ -463,24 +531,33 @@ impl SampleResolver {
         let mut best_score: usize = 0;
         let mut best: Vec<PathBuf> = Vec::new();
 
-        for cand in candidates {
-            let cand_str = cand.to_string_lossy().replace('/', "\\");
-            let cand_parts: Vec<String> =
-                cand_str.split('\\').filter(|s| !s.is_empty()).map(str::to_lowercase).collect();
-
+        for (dir_idx, name) in candidates {
+            let dir_str = self.dirs[*dir_idx as usize].to_string_lossy();
             let score = raw_parts
                 .iter()
                 .rev()
-                .zip(cand_parts.iter().rev())
-                .take_while(|(a, b)| a == b)
+                .zip(
+                    std::iter::once(name.as_ref()).chain(
+                        dir_str
+                            .rsplit(['\\', '/'])
+                            .filter(|s| !s.is_empty()),
+                    ),
+                )
+                .take_while(|(a, b)| {
+                    if b.is_ascii() {
+                        a.eq_ignore_ascii_case(b)
+                    } else {
+                        a.as_str() == b.to_lowercase()
+                    }
+                })
                 .count();
 
             if score > best_score {
                 best_score = score;
                 best.clear();
-                best.push(clean_abs_path(cand));
+                best.push(self.entry_path(*dir_idx, name));
             } else if score == best_score {
-                best.push(clean_abs_path(cand));
+                best.push(self.entry_path(*dir_idx, name));
             }
         }
 

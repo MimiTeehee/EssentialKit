@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{
+use egui::{
     self, Align, Button, Event, Frame, Label, Layout, Margin, Modifiers, Panel, Response, RichText,
     Role, ScrollArea, Sense, TextEdit, Ui, UiBuilder, WidgetInfo, vec2,
 };

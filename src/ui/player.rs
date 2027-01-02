@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use eframe::egui::{
+use egui::{
     Align2, Color32, Context, CursorIcon, FontId, Mesh, Painter, Rect, Response, RichText, Role,
     Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2,
 };
@@ -76,8 +76,8 @@ impl Audio {
             }
         }
         if self.player.status() == Status::Playing || self.flp_player.status() == Status::Playing {
-            // The position moves, and the end has to be noticed.
-            ctx.request_repaint();
+            // The position moves, and the end has to be noticed (~30 FPS for smooth playhead/meter).
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
     }
 
@@ -253,8 +253,21 @@ pub fn clock(ui: &mut Ui, palette: Palette, audio: &Audio, sample: &Sample) {
     ui.label(RichText::new(text).font(FontId::proportional(12.5)).color(palette.muted));
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct BinCacheKey {
+    waveform_ptr: usize,
+    count: usize,
+    view_start_bits: u64,
+    view_end_bits: u64,
+}
+
+#[derive(Clone, Default)]
+struct WaveformBinCache(
+    std::sync::Arc<std::sync::Mutex<HashMap<BinCacheKey, std::sync::Arc<[(f32, f32)]>>>>,
+);
+
 /// One pixel wide bars from the lowest to the highest point. What was played
-/// already has another color.
+/// already has another color. Column bins are cached in egui context temp data.
 fn paint(
     painter: &Painter,
     rect: Rect,
@@ -265,16 +278,46 @@ fn paint(
 ) {
     let pixel = 1.0 / painter.pixels_per_point();
     let count = (rect.width() / pixel).floor().max(1.0) as usize;
-    let part = |index: usize| view.0 + (view.1 - view.0) * index as f64 / count as f64;
+    let key = BinCacheKey {
+        waveform_ptr: waveform as *const Waveform as usize,
+        count,
+        view_start_bits: view.0.to_bits(),
+        view_end_bits: view.1.to_bits(),
+    };
+    let cache_id = egui::Id::unique("essentialkit_waveform_bin_cache");
+    let cache = painter
+        .ctx()
+        .data_mut(|d| d.get_temp_mut_or_default::<WaveformBinCache>(cache_id).clone());
+    let bins = {
+        let mut guard = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.get(&key) {
+            std::sync::Arc::clone(hit)
+        } else {
+            let mut computed = Vec::with_capacity(count);
+            for index in 0..count {
+                let f0 = view.0 + (view.1 - view.0) * index as f64 / count as f64;
+                let f1 = view.0 + (view.1 - view.0) * (index + 1) as f64 / count as f64;
+                computed.push(waveform.range(f0, f1));
+            }
+            let arc: std::sync::Arc<[(f32, f32)]> = computed.into();
+            if guard.len() >= 256 {
+                guard.clear();
+            }
+            guard.insert(key, std::sync::Arc::clone(&arc));
+            arc
+        }
+    };
+
+    let half = rect.height() / 2.0;
+    let cy = rect.center().y;
     let mut mesh = Mesh::default();
-    for index in 0..count {
-        let (low, high) = waveform.range(part(index), part(index + 1));
-        let half = rect.height() / 2.0;
+    for (index, &(low, high)) in bins.iter().enumerate() {
+        let part = view.0 + (view.1 - view.0) * index as f64 / count as f64;
         let x = rect.left() + index as f32 * pixel;
         // Silence is still a line.
-        let top = (rect.center().y - high * half).min(rect.center().y - pixel / 2.0);
-        let bottom = (rect.center().y - low * half).max(rect.center().y + pixel / 2.0);
-        let color = if played.is_some_and(|to| part(index) < to) { colors.1 } else { colors.0 };
+        let top = (cy - high * half).min(cy - pixel / 2.0);
+        let bottom = (cy - low * half).max(cy + pixel / 2.0);
+        let color = if played.is_some_and(|to| part < to) { colors.1 } else { colors.0 };
         mesh.add_colored_rect(Rect::from_min_max(pos2(x, top), pos2(x + pixel, bottom)), color);
     }
     painter.add(Shape::mesh(mesh));

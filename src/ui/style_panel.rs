@@ -4,7 +4,7 @@
 //! The panel changes nothing itself. It returns an [`Ask`], so that the screen
 //! can keep one history for the folders and their looks.
 
-use eframe::egui::{
+use egui::{
     Align, Align2, Button, Color32, CornerRadius, CursorIcon, DragValue, FontId, Label, Layout,
     Margin, Mesh, Popup, PopupCloseBehavior, Rect, Response, RichText, Role, ScrollArea, Sense,
     Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, WidgetInfo,
@@ -174,7 +174,7 @@ pub fn show(
         } else {
             inside(ui, middle, Layout::top_down(Align::Min), |ui| {
                 ScrollArea::vertical().id_salt("style").auto_shrink(false).show(ui, |ui| {
-                    let frame = eframe::egui::Frame::new().inner_margin(Margin::symmetric(16, 14));
+                    let frame = egui::Frame::new().inner_margin(Margin::symmetric(16, 14));
                     frame.show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         let asked = [
@@ -801,7 +801,7 @@ fn fade_down(ui: &Ui, rect: Rect, gradient: Gradient) {
     let mut mesh = Mesh::default();
     for (at, color) in gradient.steps(PARTS + 1).into_iter().enumerate() {
         let along = at as f32 / PARTS as f32;
-        let y = eframe::egui::lerp(rect.top() + round..=rect.bottom() - round, along);
+        let y = egui::lerp(rect.top() + round..=rect.bottom() - round, along);
         mesh.colored_vertex(pos2(rect.left(), y), rgb(color));
         mesh.colored_vertex(pos2(rect.right(), y), rgb(color));
         if at > 0 {
@@ -1329,7 +1329,7 @@ fn choice(
 mod tests {
     use std::path::Path;
 
-    use eframe::egui::Key;
+    use egui::Key;
     use egui_kittest::{Harness, kittest::Queryable};
 
     use super::*;
@@ -1477,7 +1477,7 @@ mod tests {
 
         app.get_by_role_and_label(Role::TextInput, "Tooltip").click();
         app.run_steps(2);
-        app.event(eframe::egui::Event::Text("by me".to_owned()));
+        app.event(egui::Event::Text("by me".to_owned()));
         app.run_steps(2);
         let tip = |app: &Harness<'static, Host>, id| {
             app.state().library.nfo(Some(id))?.get(Field::Tip).map(str::to_owned)
@@ -1549,7 +1549,7 @@ mod tests {
         app.run_steps(3);
 
         // Only Windows has a font with the sign on the picker's copy button.
-        app.ctx.set_missing_glyph_policy(eframe::egui::MissingGlyphPolicy::Tofu);
+        app.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
         let row = |app: &Harness<'static, Host>, id| app.state().library.cover_row(Some(id));
         click(&mut app, "Picture row color: Folder's color");
         click(&mut app, "Teal picture row");

@@ -280,6 +280,8 @@ pub struct Waveforms {
     entries: HashMap<PathBuf, Entry>,
     queue: Shared,
     answers: Receiver<Answer>,
+    /// Spawns background workers lazily on the first `.get()` request.
+    starter: Option<Box<dyn FnOnce() + Send>>,
     /// Counts calls of [`poll`](Self::poll), one for each frame.
     clock: u64,
     bytes: usize,
@@ -288,33 +290,46 @@ pub struct Waveforms {
 const WORKERS: usize = 2;
 /// Requests past this are for rows that were scrolled away long ago.
 const MAX_WAITING: usize = 200;
-const MAX_MEMORY: usize = 64 * 1024 * 1024;
+const MAX_MEMORY: usize = 16 * 1024 * 1024;
 const MAX_CACHE: u64 = 512 * 1024 * 1024;
 
 impl Waveforms {
-    /// `wake` is called when a waveform is ready.
+    /// `wake` is called when a waveform is ready. Workers are spawned lazily on first `.get()`.
     pub fn new(cache: PathBuf, wake: impl Fn() + Clone + Send + 'static) -> Self {
         let queue = Shared::default();
         let (sender, answers) = channel();
-        for number in 0..WORKERS {
-            let (queue, sender) = (Arc::clone(&queue), sender.clone());
-            let (cache, wake) = (cache.clone(), wake.clone());
-            let spawned =
-                std::thread::Builder::new().name(format!("waveforms {number}")).spawn(move || {
-                    if number == 0 {
-                        prune(&cache, MAX_CACHE);
-                    }
-                    work(&queue, &sender, &cache, wake);
-                });
-            if let Err(error) = spawned {
-                tracing::error!(%error, "a waveform worker did not start");
+        let q_init = Arc::clone(&queue);
+        let starter: Box<dyn FnOnce() + Send> = Box::new(move || {
+            for number in 0..WORKERS {
+                let (queue, sender) = (Arc::clone(&q_init), sender.clone());
+                let (cache, wake) = (cache.clone(), wake.clone());
+                let spawned =
+                    std::thread::Builder::new().name(format!("waveforms {number}")).spawn(move || {
+                        if number == 0 {
+                            prune(&cache, MAX_CACHE);
+                        }
+                        work(&queue, &sender, &cache, wake);
+                    });
+                if let Err(error) = spawned {
+                    tracing::error!(%error, "a waveform worker did not start");
+                }
             }
+        });
+        Self {
+            entries: HashMap::new(),
+            queue,
+            answers,
+            starter: Some(starter),
+            clock: 0,
+            bytes: 0,
         }
-        Self { entries: HashMap::new(), queue, answers, clock: 0, bytes: 0 }
     }
 
     /// The waveform of a file, which is loaded if it was not asked for before.
     pub fn get(&mut self, path: &Path) -> Loaded {
+        if let Some(starter) = self.starter.take() {
+            starter();
+        }
         if let Some(entry) = self.entries.get_mut(path) {
             entry.last_used = self.clock;
             return entry.loaded.clone();

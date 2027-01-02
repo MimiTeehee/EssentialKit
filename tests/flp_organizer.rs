@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::Role;
+use egui::Role;
 use egui_kittest::{Harness, kittest::Queryable};
 use essentialkit::{
     app::RumbleApp,

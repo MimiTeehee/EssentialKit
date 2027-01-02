@@ -1,7 +1,7 @@
 //! The player: a large waveform, transport, and the samples the library shows.
 //! What can be trimmed there is in `audio_trim.rs`.
 
-use eframe::egui::{
+use egui::{
     Align, Align2, FontId, Label, Layout, Margin, Rect, RichText, Role, ScrollArea, Sense, Stroke,
     Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
@@ -308,7 +308,7 @@ fn transport(
         let vol_w = if ui.max_rect().width() < 560.0 { 104.0 } else { 142.0 };
         let vr = theme::draw_tahoe_volume_pill(
             ui,
-            eframe::egui::Id::unique("audio_preview_vol"),
+            egui::Id::unique("audio_preview_vol"),
             &mut volume,
             &mut muted,
             vol_w,

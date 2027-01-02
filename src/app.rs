@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{
+use egui::{
     self, Align2, CentralPanel, Context, Frame, Id, LayerId, Order, Panel, Stroke, StrokeKind, Ui,
 };
 
@@ -121,8 +121,21 @@ pub struct RumbleApp {
     sf_font_status: fonts::SfFontDownloadStatus,
     onboarding_open: bool,
     applied_glass: Option<(bool, bool, u8)>,
-    base_wallpaper: Option<Arc<win_glass::DecodedWallpaper>>,
-    wallpaper_rx: Option<Receiver<Arc<win_glass::DecodedWallpaper>>>,
+    /// Uncomposed desktop wallpaper (never overwritten by behind-window composed frames).
+    clean_wallpaper: Option<Arc<win_glass::DecodedWallpaper>>,
+    /// Signature of `clean_wallpaper` currently uploaded directly (when `has_behind == false`).
+    clean_wp_uploaded_sig: Option<(String, u64)>,
+    /// Last backdrop composition key `(wp_sig, mon_rect_i32, behind_sig)`.
+    last_backdrop_key: Option<((String, u64), [i32; 4], u64)>,
+    last_window_geom: Option<([i32; 2], [i32; 4])>,
+    last_focused: Option<bool>,
+    wallpaper_rx: Option<
+        Receiver<(
+            Arc<win_glass::DecodedWallpaper>,
+            Option<Arc<win_glass::DecodedWallpaper>>,
+            ((String, u64), [i32; 4], u64),
+        )>,
+    >,
     last_wp_check: Option<Instant>,
 }
 
@@ -263,7 +276,11 @@ impl RumbleApp {
             smtc: crate::utils::smtc::SmtcController::new(),
             updater: crate::utils::updater::UpdaterState::default(),
             applied_glass: None,
-            base_wallpaper: None,
+            clean_wallpaper: None,
+            clean_wp_uploaded_sig: None,
+            last_backdrop_key: None,
+            last_window_geom: None,
+            last_focused: None,
             wallpaper_rx: None,
             last_wp_check: None,
         };
@@ -474,7 +491,7 @@ impl RumbleApp {
         }
     }
 
-    fn sync_native_glass(&mut self, ctx: &Context, frame: &eframe::Frame) {
+    fn sync_native_glass(&mut self, ctx: &Context, frame: &crate::ui::d3d11_backend::D3d11Frame<'_>) {
         if self.native_hwnd.is_none() {
             #[cfg(windows)]
             {
@@ -535,9 +552,17 @@ impl RumbleApp {
 
         if let Some(rx) = &self.wallpaper_rx {
             match rx.try_recv() {
-                Ok(wp) => {
-                    self.base_wallpaper = Some(Arc::clone(&wp));
-                    liquid_glass_gl::set_wallpaper(wp);
+                Ok((clean_wp, composed_opt, key)) => {
+                    let clean_sig = clean_wp.signature.clone();
+                    self.clean_wallpaper = Some(Arc::clone(&clean_wp));
+                    if let Some(composed) = composed_opt {
+                        liquid_glass_gl::set_wallpaper(composed);
+                        self.clean_wp_uploaded_sig = None;
+                    } else {
+                        liquid_glass_gl::set_wallpaper(clean_wp);
+                        self.clean_wp_uploaded_sig = Some(clean_sig);
+                    }
+                    self.last_backdrop_key = Some(key);
                     self.wallpaper_rx = None;
                 }
                 Err(TryRecvError::Disconnected) => self.wallpaper_rx = None,
@@ -546,33 +571,93 @@ impl RumbleApp {
         }
 
         let dirty = win_glass::take_wallpaper_dirty();
-        let due = self.last_wp_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
-        if self.settings.liquid_glass && self.wallpaper_rx.is_none() && (dirty || due) {
-            self.last_wp_check = Some(Instant::now());
-            let prev_sig = self.base_wallpaper.as_ref().map(|w| w.signature.clone());
-            let prev_base = self.base_wallpaper.clone();
-            let mon_rect = geom.monitor_rect;
-            let wake_ctx = ctx.clone();
-            let (tx, rx) = channel();
-            self.wallpaper_rx = Some(rx);
-            let _ =
-                std::thread::Builder::new().name("tahoe-backdrop".to_owned()).spawn(move || {
-                    let base = if let Some(sig) = win_glass::current_wallpaper_signature() {
-                        if prev_sig.as_ref() == Some(&sig) {
-                            prev_base
-                        } else {
-                            win_glass::load_wallpaper_rgba(sig).map(Arc::new)
-                        }
-                    } else {
-                        prev_base
-                    };
-                    if let Some(base_wp) = base {
-                        let composed =
-                            win_glass::compose_behind_window_backdrop(hwnd, mon_rect, &base_wp);
-                        let _ = tx.send(Arc::new(composed));
-                        wake_ctx.request_repaint();
+        let mon_rect_i32 = [
+            geom.monitor_rect[0].round() as i32,
+            geom.monitor_rect[1].round() as i32,
+            geom.monitor_rect[2].round() as i32,
+            geom.monitor_rect[3].round() as i32,
+        ];
+        let geom_i32 = (
+            [geom.client_origin[0].round() as i32, geom.client_origin[1].round() as i32],
+            mon_rect_i32,
+        );
+        let focused = ctx.input(|i| i.focused);
+        let geom_changed = self.last_window_geom != Some(geom_i32);
+        let focus_changed = self.last_focused != Some(focused);
+
+        if self.settings.liquid_glass && self.wallpaper_rx.is_none() {
+            let need_probe = dirty
+                || geom_changed
+                || focus_changed
+                || self.last_backdrop_key.is_none()
+                || self.clean_wallpaper.is_none()
+                || self.last_wp_check.is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
+
+            if need_probe {
+                self.last_wp_check = Some(Instant::now());
+                self.last_window_geom = Some(geom_i32);
+                self.last_focused = Some(focused);
+
+                let (has_behind, behind_sig) =
+                    win_glass::behind_windows_signature(hwnd, geom.monitor_rect);
+
+                let clean_sig = self.clean_wallpaper.as_ref().map(|w| w.signature.clone());
+                let key_unchanged = clean_sig
+                    .as_ref()
+                    .is_some_and(|sig| {
+                        self.last_backdrop_key.as_ref()
+                            == Some(&(sig.clone(), mon_rect_i32, behind_sig))
+                    });
+
+                if !dirty && !has_behind && clean_sig.is_some() {
+                    if self.clean_wp_uploaded_sig.as_ref() != clean_sig.as_ref()
+                        && let Some(clean_wp) = self.clean_wallpaper.as_ref()
+                    {
+                        liquid_glass_gl::set_wallpaper(Arc::clone(clean_wp));
+                        self.clean_wp_uploaded_sig = clean_sig.clone();
                     }
-                });
+                    if let Some(sig) = clean_sig {
+                        self.last_backdrop_key = Some((sig, mon_rect_i32, 0));
+                    }
+                } else if dirty
+                    || self.clean_wallpaper.is_none()
+                    || !key_unchanged
+                    || geom_changed
+                    || focus_changed
+                {
+                    let prev_clean = self.clean_wallpaper.clone();
+                    let prev_sig = clean_sig;
+                    let mon_rect = geom.monitor_rect;
+                    let wake_ctx = ctx.clone();
+                    let (tx, rx) = channel();
+                    self.wallpaper_rx = Some(rx);
+                    let _ = std::thread::Builder::new()
+                        .name("tahoe-backdrop".to_owned())
+                        .spawn(move || {
+                            let base = if let Some(sig) = win_glass::current_wallpaper_signature() {
+                                if prev_sig.as_ref() == Some(&sig) {
+                                    prev_clean
+                                } else {
+                                    win_glass::load_wallpaper_rgba(sig).map(Arc::new)
+                                }
+                            } else {
+                                prev_clean
+                            };
+                            if let Some(clean_wp) = base {
+                                let key = (clean_wp.signature.clone(), mon_rect_i32, behind_sig);
+                                let composed = if has_behind {
+                                    Some(Arc::new(win_glass::compose_behind_window_backdrop(
+                                        hwnd, mon_rect, &clean_wp,
+                                    )))
+                                } else {
+                                    None
+                                };
+                                let _ = tx.send((clean_wp, composed, key));
+                                wake_ctx.request_repaint();
+                            }
+                        });
+                }
+            }
         }
     }
 
@@ -2401,7 +2486,7 @@ impl RumbleApp {
         }
     }
 
-    /// Draws one frame. Separate from [`eframe::App`] so tests can run it
+    /// Draws one frame. Separate from [`crate::ui::d3d11_backend::D3d11App`] so tests can run it
     /// without a window.
     pub fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
@@ -2566,7 +2651,7 @@ impl RumbleApp {
     }
 }
 
-impl eframe::App for RumbleApp {
+impl crate::ui::d3d11_backend::D3d11App for RumbleApp {
     fn raw_input_hook(&mut self, ctx: &Context, input: &mut egui::RawInput) {
         let typing = ctx.text_edit_focused();
         if clipboard::translate(&mut input.events, &mut self.clipboard, typing) {
@@ -2574,7 +2659,7 @@ impl eframe::App for RumbleApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut crate::ui::d3d11_backend::D3d11Frame<'_>) {
         self.sync_native_glass(ui.ctx(), frame);
         self.draw(ui);
         if let Some(pick) = self.pick.take() {
@@ -2582,7 +2667,7 @@ impl eframe::App for RumbleApp {
         }
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         self.pages.flp_scanner.stop();
         self.pages.flp_organizer.stop();
         self.pages.flp_manager.stop();

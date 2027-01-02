@@ -3,7 +3,7 @@
 
 use std::{fmt::Debug, hash::Hash};
 
-use eframe::egui::{Context, Id, lerp};
+use egui::{Context, Id, lerp};
 
 /// How long a page takes to arrive.
 const PAGE: f32 = 0.26;
@@ -99,7 +99,7 @@ pub fn since_page(ctx: &Context, seconds: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::egui::RawInput;
+    use egui::RawInput;
 
     fn at(ctx: &Context, time: f64, run: impl Fn(&Context) -> f32) -> f32 {
         let mut value = 0.0;

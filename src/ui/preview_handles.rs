@@ -4,7 +4,7 @@
 //!
 //! The size itself belongs to [`FitEditor`], as everywhere else.
 
-use eframe::egui::{
+use egui::{
     Align2, Color32, CursorIcon, FontId, Pos2, Rect, Role, Sense, Stroke, StrokeKind, Ui, Vec2,
     WidgetInfo, pos2, vec2,
 };

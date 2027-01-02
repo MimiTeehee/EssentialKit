@@ -6,7 +6,7 @@
 //! OS-DPI-locked traffic lights, GPU desktop wallpaper refraction, and native Win32
 //! `HTCAPTION` window-drag hit zones.
 
-use eframe::egui::{
+use egui::{
     self, Align2, CursorIcon, FontId, Frame, Id, Margin, Panel, Rect, Response, Role, Sense, Shape,
     Stroke, Ui, WidgetInfo, pos2, vec2,
 };

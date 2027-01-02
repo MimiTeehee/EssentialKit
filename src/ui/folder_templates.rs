@@ -1,6 +1,6 @@
 //! Saved folder structures, on the Templates page.
 
-use eframe::egui::{RichText, ScrollArea, Ui};
+use egui::{RichText, ScrollArea, Ui};
 
 use super::{
     Action, PageContext, folder_builder, glass,

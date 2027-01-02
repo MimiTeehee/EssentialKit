@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, PoisonError, RwLock,
-        atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
         mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel},
     },
     thread::JoinHandle,
@@ -41,10 +41,11 @@ use super::{
         CHANNEL_TYPE_AUDIO_CLIP, CHANNEL_TYPE_AUTOMATION, CHANNEL_TYPE_GENERATOR,
         CHANNEL_TYPE_SAMPLER, FlpChannel, FlpProject, PlaylistClipKind, parse_flp_full,
     },
-    flp_resolver::{AUDIO_EXTENSIONS, Resolved, SampleResolver},
+    flp_resolver::{AUDIO_EXTENSIONS, Resolved, SampleResolver, cached_sample_resolver},
     flp_sounds,
     flp_voices::{self, MAX_SYNTH_VOICES, SynthTrigger, SynthVoice},
 };
+pub use super::flp_resolver::invalidate_resolver_cache;
 use crate::database::models::CategoryKind;
 
 /// Internal sample-locked stereo mix rate (Hz).
@@ -326,17 +327,25 @@ pub fn detect_808_root_offset(interleaved_stereo: &[f32], sample_rate: u32, path
             lp2 += alpha * (lp1 - lp2);
             *s = lp2;
         }
-        let min_lag = (f64::from(sample_rate) / 140.0).floor() as usize;
-        let max_lag = (f64::from(sample_rate) / 28.0).ceil() as usize;
-        let win = max_lag.min(mono.len() / 2);
-        if win > min_lag + 2 && mono.len() > win + max_lag {
-            let max_tau = max_lag.min(mono.len() - win - 1);
+        // Downsample ~4x (~11,025 Hz) after the 220 Hz LPF for ~16x faster YIN autocorrelation.
+        let decim = (sample_rate / 11_025).max(1) as usize;
+        let (yin_buf, eff_sr) = if decim > 1 {
+            let ds: Vec<f32> = mono.iter().copied().step_by(decim).collect();
+            (ds, f64::from(sample_rate) / decim as f64)
+        } else {
+            (mono, f64::from(sample_rate))
+        };
+        let min_lag = (eff_sr / 140.0).floor() as usize;
+        let max_lag = (eff_sr / 28.0).ceil() as usize;
+        let win = max_lag.min(yin_buf.len() / 2);
+        if win > min_lag + 2 && yin_buf.len() > win + max_lag {
+            let max_tau = max_lag.min(yin_buf.len() - win - 1);
             let mut cmnd = vec![1.0f64; max_tau + 1];
             let mut running = 0.0f64;
             for tau in 1..=max_tau {
                 let mut diff = 0.0f64;
                 for i in 0..win {
-                    let d = f64::from(mono[i] - mono[i + tau]);
+                    let d = f64::from(yin_buf[i] - yin_buf[i + tau]);
                     diff += d * d;
                 }
                 running += diff;
@@ -367,7 +376,7 @@ pub fn detect_808_root_offset(interleaved_stereo: &[f32], sample_rate: u32, path
                     t as f64
                 };
                 if t_f > 1.0 {
-                    let f0 = f64::from(sample_rate) / t_f;
+                    let f0 = eff_sr / t_f;
                     let midi = 69.0 + 12.0 * (f0 / 440.0).log2();
                     let nearest = midi.round();
                     let cents = (midi - nearest).abs() * 100.0;
@@ -400,11 +409,13 @@ pub fn detect_808_root_offset(interleaved_stereo: &[f32], sample_rate: u32, path
 }
 
 fn read_wav_smpl_unity_note(path: &Path) -> Option<u32> {
+    use std::io::Read;
     if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
         return None;
     }
-    let data = std::fs::read(path).ok()?;
-    let head = data.get(..256 * 1024).unwrap_or(&data);
+    let file = std::fs::File::open(path).ok()?;
+    let mut head = Vec::new();
+    file.take(256 * 1024).read_to_end(&mut head).ok()?;
     let pos = head.windows(4).position(|w| w == b"smpl")?;
     let bytes = head.get(pos + 20..pos + 24)?;
     let unity = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
@@ -443,33 +454,6 @@ fn parse_filename_root_note(stem: &str) -> Option<i32> {
         return Some((pc + adj).rem_euclid(12));
     }
     None
-}
-
-type CachedResolver = (Vec<PathBuf>, bool, Arc<SampleResolver>);
-
-fn resolver_cache() -> &'static Mutex<Option<CachedResolver>> {
-    static CACHE: OnceLock<Mutex<Option<CachedResolver>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
-}
-
-pub fn invalidate_resolver_cache() {
-    *resolver_cache().lock().unwrap_or_else(PoisonError::into_inner) = None;
-}
-
-fn cached_sample_resolver(search_dirs: &[PathBuf], auto_discover_fl: bool) -> Arc<SampleResolver> {
-    {
-        let guard = resolver_cache().lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((ref dirs, auto, ref res)) = *guard
-            && dirs.as_slice() == search_dirs
-            && auto == auto_discover_fl
-        {
-            return Arc::clone(res);
-        }
-    }
-    let fresh = Arc::new(SampleResolver::new(search_dirs, auto_discover_fl));
-    let mut guard = resolver_cache().lock().unwrap_or_else(PoisonError::into_inner);
-    *guard = Some((search_dirs.to_vec(), auto_discover_fl, Arc::clone(&fresh)));
-    fresh
 }
 
 /// Song (full playlist arrangement) vs. single-pattern audition mode.
@@ -519,17 +503,58 @@ impl ChannelSourceKind {
     }
 }
 
-/// Pre-decoded stereo 44.1 kHz PCM buffer (`[L0, R0, L1, R1, ...]`).
+/// Compact 16-bit PCM storage cutting sample RAM 2-4x compared to interleaved stereo `f32`.
+#[derive(Debug, Clone)]
+pub enum PcmData {
+    Mono16(Arc<[i16]>),
+    Stereo16(Arc<[i16]>),
+}
+
+impl PcmData {
+    const INV_I16: f32 = 1.0 / 32768.0;
+
+    #[inline]
+    pub fn frames(&self) -> usize {
+        match self {
+            Self::Mono16(s) => s.len(),
+            Self::Stereo16(s) => s.len() / 2,
+        }
+    }
+
+    #[inline]
+    pub fn sample_count(&self) -> usize {
+        match self {
+            Self::Mono16(s) => s.len(),
+            Self::Stereo16(s) => s.len(),
+        }
+    }
+
+    #[inline]
+    pub fn sample_lr(&self, frame: usize) -> (f32, f32) {
+        match self {
+            Self::Mono16(s) => {
+                let v = f32::from(s[frame]) * Self::INV_I16;
+                (v, v)
+            }
+            Self::Stereo16(s) => {
+                let i = frame * 2;
+                (f32::from(s[i]) * Self::INV_I16, f32::from(s[i + 1]) * Self::INV_I16)
+            }
+        }
+    }
+}
+
+/// Pre-decoded 44.1 kHz 16-bit PCM buffer.
 #[derive(Debug, Clone)]
 pub struct DecodedSample {
     pub path: PathBuf,
-    /// Interleaved stereo samples at [`MIX_RATE`].
-    pub pcm: Arc<[f32]>,
+    /// Mono or interleaved stereo 16-bit samples at [`MIX_RATE`].
+    pub pcm: PcmData,
 }
 
 impl DecodedSample {
     pub fn frames(&self) -> usize {
-        self.pcm.len() / 2
+        self.pcm.frames()
     }
 }
 
@@ -691,14 +716,55 @@ pub fn resolve_project_sample(
     None
 }
 
-/// Decode any supported audio file into interleaved stereo `f32` PCM at [`MIX_RATE`].
-pub fn decode_stereo_44k(path: &Path, max_frames: usize) -> Option<Arc<[f32]>> {
+#[inline]
+fn f32_to_i16(s: f32) -> i16 {
+    (s.clamp(-1.0, 1.0) * 32767.0).round() as i16
+}
+
+fn pack_pcm(interleaved_stereo: Vec<f32>, force_mono: bool) -> PcmData {
+    let frames = interleaved_stereo.len() / 2;
+    let is_mono = force_mono
+        || interleaved_stereo
+            .chunks_exact(2)
+            .all(|f| (f[0] - f[1]).abs() <= 1.0e-4);
+    if is_mono {
+        let mut mono = Vec::with_capacity(frames);
+        for f in interleaved_stereo.chunks_exact(2) {
+            mono.push(f32_to_i16((f[0] + f[1]) * 0.5));
+        }
+        PcmData::Mono16(mono.into())
+    } else {
+        let mut stereo = Vec::with_capacity(frames * 2);
+        for f in interleaved_stereo.chunks_exact(2) {
+            stereo.push(f32_to_i16(f[0]));
+            stereo.push(f32_to_i16(f[1]));
+        }
+        PcmData::Stereo16(stereo.into())
+    }
+}
+
+fn detect_808_root_offset_pcm(pcm: &PcmData, sample_rate: u32, path: &Path) -> f32 {
+    // Only the first ~0.55s is inspected by YIN pitch detection.
+    let cap_frames = (sample_rate as usize * 600 / 1000).min(pcm.frames());
+    let mut stereo = Vec::with_capacity(cap_frames * 2);
+    for i in 0..cap_frames {
+        let (l, r) = pcm.sample_lr(i);
+        stereo.push(l);
+        stereo.push(r);
+    }
+    detect_808_root_offset(&stereo, sample_rate, path)
+}
+
+/// Decode any supported audio file into compact `i16` mono/stereo PCM at [`MIX_RATE`].
+pub fn decode_stereo_44k(path: &Path, max_frames: usize) -> Option<PcmData> {
     let mut raw_stereo: Vec<f32> = Vec::new();
     let mut src_rate: Option<u32> = None;
+    let mut src_mono = false;
 
     let res = audio_file::decode(path, |spec, samples| {
         if src_rate.is_none() {
             src_rate = Some(spec.rate);
+            src_mono = spec.channels == 1;
         }
         let ch = usize::from(spec.channels).max(1);
         let frames_cap = if spec.rate == MIX_RATE {
@@ -737,7 +803,7 @@ pub fn decode_stereo_44k(path: &Path, max_frames: usize) -> Option<Arc<[f32]>> {
         return None;
     }
     if rate == MIX_RATE {
-        return Some(raw_stereo.into());
+        return Some(pack_pcm(raw_stereo, src_mono));
     }
 
     let src_frames = raw_stereo.len() / 2;
@@ -756,7 +822,7 @@ pub fn decode_stereo_44k(path: &Path, max_frames: usize) -> Option<Arc<[f32]>> {
         out.push(l0 + (l1 - l0) * frac);
         out.push(r0 + (r1 - r0) * frac);
     }
-    Some(out.into())
+    Some(pack_pcm(out, src_mono))
 }
 
 fn classify_channel_role(ch: &FlpChannel) -> ChannelRole {
@@ -805,7 +871,7 @@ pub fn prepare_flp(path: &Path, resolver: &SampleResolver) -> Result<PreparedFlp
         return Err(err.clone());
     }
 
-    let mut pcm_cache: HashMap<String, Arc<[f32]>> = HashMap::new();
+    let mut pcm_cache: HashMap<String, PcmData> = HashMap::new();
     let mut pcm_budget = MAX_PROJECT_PCM_SAMPLES;
     let mut channels = Vec::with_capacity(project.channels.len());
     let mut channel_by_iid = HashMap::with_capacity(project.channels.len());
@@ -815,6 +881,7 @@ pub fn prepare_flp(path: &Path, resolver: &SampleResolver) -> Result<PreparedFlp
     let sounds = flp_sounds::pick(&project);
     let fb_bank = fallback_sample_bank();
     for ch in &project.channels {
+        let ch_used = ch.is_used();
         let mut default_timbre = sounds.get(&ch.iid).copied().unwrap_or(SynthTimbre::Piano);
         let role = if default_timbre == SynthTimbre::Drumkit {
             ChannelRole::Drums
@@ -828,7 +895,11 @@ pub fn prepare_flp(path: &Path, resolver: &SampleResolver) -> Result<PreparedFlp
             Some(CHANNEL_TYPE_GENERATOR) => (ChannelSourceKind::Synth(default_timbre), None),
             Some(CHANNEL_TYPE_AUDIO_CLIP) => {
                 if let Some(found) = resolve_project_sample(&project, &ch.sample_path, resolver) {
-                    let dec = load_cached_pcm(&found, &mut pcm_cache, &mut pcm_budget);
+                    let dec = if ch_used {
+                        load_cached_pcm(&found, &mut pcm_cache, &mut pcm_budget)
+                    } else {
+                        None
+                    };
                     if dec.is_some() {
                         resolved_sample_count += 1;
                     }
@@ -845,7 +916,11 @@ pub fn prepare_flp(path: &Path, resolver: &SampleResolver) -> Result<PreparedFlp
                 if !ch.sample_path.is_empty() {
                     if let Some(found) = resolve_project_sample(&project, &ch.sample_path, resolver)
                     {
-                        let dec = load_cached_pcm(&found, &mut pcm_cache, &mut pcm_budget);
+                        let dec = if ch_used {
+                            load_cached_pcm(&found, &mut pcm_cache, &mut pcm_budget)
+                        } else {
+                            None
+                        };
                         if dec.is_some() {
                             resolved_sample_count += 1;
                         }
@@ -860,13 +935,17 @@ pub fn prepare_flp(path: &Path, resolver: &SampleResolver) -> Result<PreparedFlp
                                 })
                             })
                             .map(Path::to_path_buf);
-                        let dec = fb_path.as_ref().and_then(|p| {
-                            let d = load_cached_pcm(p, &mut pcm_cache, &mut pcm_budget);
-                            if d.is_some() {
-                                fallback_sample = Some(p.clone());
-                            }
-                            d
-                        });
+                        let dec = if ch_used {
+                            fb_path.as_ref().and_then(|p| {
+                                let d = load_cached_pcm(p, &mut pcm_cache, &mut pcm_budget);
+                                if d.is_some() {
+                                    fallback_sample = Some(p.clone());
+                                }
+                                d
+                            })
+                        } else {
+                            None
+                        };
                         if dec.is_none() {
                             if cat_key == Some("bass808") {
                                 default_timbre = SynthTimbre::Sub808;
@@ -884,7 +963,7 @@ pub fn prepare_flp(path: &Path, resolver: &SampleResolver) -> Result<PreparedFlp
 
         let root_pitch_offset = if let Some(ref dec) = decoded {
             if is_808_sample(ch, &dec.path) {
-                detect_808_root_offset(&dec.pcm, MIX_RATE, &dec.path)
+                detect_808_root_offset_pcm(&dec.pcm, MIX_RATE, &dec.path)
             } else {
                 0.0
             }
@@ -969,20 +1048,20 @@ pub fn prepare_flp(path: &Path, resolver: &SampleResolver) -> Result<PreparedFlp
 
 fn load_cached_pcm(
     path: &Path,
-    cache: &mut HashMap<String, Arc<[f32]>>,
+    cache: &mut HashMap<String, PcmData>,
     budget: &mut usize,
 ) -> Option<DecodedSample> {
     let key = path.to_string_lossy().to_lowercase();
     if let Some(pcm) = cache.get(&key) {
-        return Some(DecodedSample { path: path.to_path_buf(), pcm: Arc::clone(pcm) });
+        return Some(DecodedSample { path: path.to_path_buf(), pcm: pcm.clone() });
     }
     if *budget < 4096 {
         return None;
     }
     let max_frames = (*budget / 2).min(MAX_SAMPLE_FRAMES);
     let pcm = decode_stereo_44k(path, max_frames)?;
-    *budget = budget.saturating_sub(pcm.len());
-    cache.insert(key, Arc::clone(&pcm));
+    *budget = budget.saturating_sub(pcm.sample_count());
+    cache.insert(key, pcm.clone());
     Some(DecodedSample { path: path.to_path_buf(), pcm })
 }
 
@@ -1155,6 +1234,27 @@ impl MixerControls {
     }
 }
 
+fn rebuild_audible_mask(ctrl: &MixerControls) -> [bool; 256] {
+    let has_solo = !ctrl.soloed.is_empty();
+    let mut mask = [!has_solo; 256];
+    if has_solo {
+        for &iid in &ctrl.soloed {
+            let idx = usize::from(iid);
+            if idx < 256 {
+                mask[idx] = true;
+            }
+        }
+    } else {
+        for &iid in &ctrl.muted {
+            let idx = usize::from(iid);
+            if idx < 256 {
+                mask[idx] = false;
+            }
+        }
+    }
+    mask
+}
+
 /// Shared lock-free + try-lock transport control block between GUI and `FlpMixSource`.
 pub struct Transport {
     playing: AtomicBool,
@@ -1165,6 +1265,7 @@ pub struct Transport {
     seek_tick: AtomicI64,
     gain_bits: Arc<AtomicU32>,
     controls: Arc<Mutex<MixerControls>>,
+    controls_gen: Arc<AtomicU64>,
     /// Per-channel (`iid % 128`) last triggered tick + 1 (`0` = never triggered).
     last_trigger_tick: Box<[AtomicU32; ACTIVITY_SLOTS]>,
 }
@@ -1176,6 +1277,7 @@ impl Transport {
         start_tick: u32,
         gain_bits: Arc<AtomicU32>,
         controls: Arc<Mutex<MixerControls>>,
+        controls_gen: Arc<AtomicU64>,
     ) -> Self {
         let slots: Vec<AtomicU32> = (0..ACTIVITY_SLOTS).map(|_| AtomicU32::new(0)).collect();
         let last_trigger_tick: Box<[AtomicU32; ACTIVITY_SLOTS]> =
@@ -1189,6 +1291,7 @@ impl Transport {
             seek_tick: AtomicI64::new(NO_SEEK),
             gain_bits,
             controls,
+            controls_gen,
             last_trigger_tick,
         }
     }
@@ -1212,7 +1315,7 @@ impl Transport {
 /// Active decoded sample playback voice (pitch-shifted sampler or playlist audio clip).
 struct SampleVoice {
     channel_iid: u16,
-    pcm: Arc<[f32]>,
+    pcm: PcmData,
     pos: f64,
     step: f64,
     end_frame: usize,
@@ -1224,7 +1327,7 @@ struct SampleVoice {
 impl SampleVoice {
     fn trigger_sampler(
         channel_iid: u16,
-        pcm: Arc<[f32]>,
+        pcm: PcmData,
         key: u16,
         fine_pitch: u8,
         pan: u8,
@@ -1232,7 +1335,7 @@ impl SampleVoice {
         root_pitch_offset: f32,
         max_frames: Option<usize>,
     ) -> Self {
-        let total = pcm.len() / 2;
+        let total = pcm.frames();
         let semitones = f64::from(key)
             - 60.0
             - f64::from(root_pitch_offset)
@@ -1256,11 +1359,11 @@ impl SampleVoice {
 
     fn trigger_audio_clip(
         channel_iid: u16,
-        pcm: Arc<[f32]>,
+        pcm: PcmData,
         start_frame: usize,
         length_frames: usize,
     ) -> Self {
-        let total = pcm.len() / 2;
+        let total = pcm.frames();
         let start = start_frame.min(total);
         let end =
             if length_frames == 0 { total } else { start.saturating_add(length_frames).min(total) };
@@ -1287,10 +1390,8 @@ impl SampleVoice {
         }
         let next = (idx + 1).min(self.end_frame.saturating_sub(1));
         let frac = (self.pos - idx as f64) as f32;
-        let l0 = self.pcm[idx * 2];
-        let r0 = self.pcm[idx * 2 + 1];
-        let l1 = self.pcm[next * 2];
-        let r1 = self.pcm[next * 2 + 1];
+        let (l0, r0) = self.pcm.sample_lr(idx);
+        let (l1, r1) = self.pcm.sample_lr(next);
         let mut env = 1.0f32;
         let rem = self.end_frame.saturating_sub(idx);
         if rem < self.fade_out_frames {
@@ -1313,6 +1414,8 @@ pub struct FlpMixSource {
     samples_per_tick: f64,
     transport: Arc<Transport>,
     controls_cache: MixerControls,
+    audible_mask: [bool; 256],
+    last_controls_gen: u64,
     frame: u64,
     next_event: usize,
     synth_voices: Vec<SynthVoice>,
@@ -1337,8 +1440,10 @@ impl FlpMixSource {
         let clamped_start = start_tick.min(total_ticks.saturating_sub(1));
         let start_frame = (f64::from(clamped_start) * samples_per_tick) as u64;
         let next_event = schedule.partition_point(|e| e.start_tick() < clamped_start);
+        let last_controls_gen = transport.controls_gen.load(Ordering::Acquire);
         let controls_cache =
             transport.controls.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let audible_mask = rebuild_audible_mask(&controls_cache);
         let gain = if transport.playing.load(Ordering::Relaxed) {
             f32::from_bits(transport.gain_bits.load(Ordering::Relaxed))
         } else {
@@ -1353,6 +1458,8 @@ impl FlpMixSource {
             samples_per_tick,
             transport,
             controls_cache,
+            audible_mask,
+            last_controls_gen,
             frame: start_frame,
             next_event,
             synth_voices: Vec::with_capacity(MAX_SYNTH_VOICES),
@@ -1364,6 +1471,16 @@ impl FlpMixSource {
         };
         source.trigger_overlapping_audio_clips(clamped_start);
         source
+    }
+
+    #[inline]
+    fn is_audible(&self, iid: u16) -> bool {
+        let idx = usize::from(iid);
+        if idx < 256 {
+            self.audible_mask[idx]
+        } else {
+            self.controls_cache.is_audible(iid)
+        }
     }
 
     fn trigger_overlapping_audio_clips(&mut self, tick: u32) {
@@ -1387,7 +1504,7 @@ impl FlpMixSource {
                 if self.sample_voices.len() < MAX_SAMPLE_VOICES {
                     self.sample_voices.push(SampleVoice::trigger_audio_clip(
                         *channel_iid,
-                        Arc::clone(&decoded.pcm),
+                        decoded.pcm.clone(),
                         start_frame,
                         rem_frames,
                     ));
@@ -1437,7 +1554,7 @@ impl FlpMixSource {
                     }
                     self.sample_voices.push(SampleVoice::trigger_sampler(
                         *channel_iid,
-                        Arc::clone(&decoded.pcm),
+                        decoded.pcm.clone(),
                         *key,
                         *fine_pitch,
                         *pan,
@@ -1489,7 +1606,7 @@ impl FlpMixSource {
                 }
                 self.sample_voices.push(SampleVoice::trigger_audio_clip(
                     *channel_iid,
-                    Arc::clone(&decoded.pcm),
+                    decoded.pcm.clone(),
                     start_frame,
                     len_frames,
                 ));
@@ -1503,8 +1620,13 @@ impl FlpMixSource {
 
         if self.control_countdown == 0 {
             self.control_countdown = CONTROL_BLOCK_FRAMES;
-            if let Ok(guard) = self.transport.controls.try_lock() {
+            let ctrl_gen = self.transport.controls_gen.load(Ordering::Acquire);
+            if ctrl_gen != self.last_controls_gen
+                && let Ok(guard) = self.transport.controls.try_lock()
+            {
                 self.controls_cache = guard.clone();
+                self.audible_mask = rebuild_audible_mask(&self.controls_cache);
+                self.last_controls_gen = ctrl_gen;
             }
             let tick = ((self.frame as f64 / self.samples_per_tick) as u32).min(self.total_ticks);
             self.transport.playhead_tick.store(tick, Ordering::Relaxed);
@@ -1560,13 +1682,16 @@ impl FlpMixSource {
 
         let mut i = 0;
         while i < self.synth_voices.len() {
-            let v = &mut self.synth_voices[i];
-            let (l, r) = v.next_stereo();
-            if self.controls_cache.is_audible(v.channel_iid) {
+            let (l, r, iid, done) = {
+                let v = &mut self.synth_voices[i];
+                let (l, r) = v.next_stereo();
+                (l, r, v.channel_iid, v.is_done())
+            };
+            if self.is_audible(iid) {
                 sum_l += l;
                 sum_r += r;
             }
-            if v.is_done() {
+            if done {
                 self.synth_voices.swap_remove(i);
             } else {
                 i += 1;
@@ -1575,13 +1700,16 @@ impl FlpMixSource {
 
         let mut j = 0;
         while j < self.sample_voices.len() {
-            let v = &mut self.sample_voices[j];
-            let (l, r) = v.next_stereo();
-            if self.controls_cache.is_audible(v.channel_iid) {
+            let (l, r, iid, done) = {
+                let v = &mut self.sample_voices[j];
+                let (l, r) = v.next_stereo();
+                (l, r, v.channel_iid, v.is_done())
+            };
+            if self.is_audible(iid) {
                 sum_l += l;
                 sum_r += r;
             }
-            if v.is_done() {
+            if done {
                 self.sample_voices.swap_remove(j);
             } else {
                 j += 1;
@@ -1763,6 +1891,7 @@ pub struct FlpPlayer {
     volume: u8,
     looping: bool,
     controls: Arc<Mutex<MixerControls>>,
+    controls_gen: Arc<AtomicU64>,
     prepared: Option<Arc<PreparedFlp>>,
     mode: PreviewMode,
     current: Option<Arc<Transport>>,
@@ -1786,6 +1915,7 @@ impl FlpPlayer {
             volume,
             looping: true,
             controls: Arc::new(Mutex::new(MixerControls::default())),
+            controls_gen: Arc::new(AtomicU64::new(0)),
             prepared: None,
             mode: PreviewMode::Song,
             current: None,
@@ -1811,6 +1941,7 @@ impl FlpPlayer {
                 ctrl.timbres.insert(ch.iid, ch.default_timbre);
             }
         }
+        self.controls_gen.fetch_add(1, Ordering::Release);
         self.mode = mode;
         self.prepared = Some(prepared);
         if autoplay {
@@ -1846,6 +1977,7 @@ impl FlpPlayer {
             start_tick,
             Arc::clone(&self.gain_bits),
             Arc::clone(&self.controls),
+            Arc::clone(&self.controls_gen),
         ));
         if let Some(tx) = &self.requests {
             let _ = tx.send(StartRequest {
@@ -1981,11 +2113,17 @@ impl FlpPlayer {
         self.controls.lock().unwrap_or_else(PoisonError::into_inner).soloed.contains(&iid)
     }
 
+    /// Snapshots the current mixer state once so UI lists avoid locking per row.
+    pub fn controls_snapshot(&self) -> MixerControls {
+        self.controls.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     pub fn toggle_mute(&mut self, iid: u16) {
         let mut ctrl = self.controls.lock().unwrap_or_else(PoisonError::into_inner);
         if !ctrl.muted.remove(&iid) {
             ctrl.muted.insert(iid);
         }
+        self.controls_gen.fetch_add(1, Ordering::Release);
     }
 
     pub fn toggle_solo(&mut self, iid: u16) {
@@ -1993,6 +2131,7 @@ impl FlpPlayer {
         if !ctrl.soloed.remove(&iid) {
             ctrl.soloed.insert(iid);
         }
+        self.controls_gen.fetch_add(1, Ordering::Release);
     }
 
     pub fn timbre_for(&self, iid: u16) -> SynthTimbre {
@@ -2017,6 +2156,7 @@ impl FlpPlayer {
         });
         let next = current.next();
         ctrl.timbres.insert(iid, next);
+        self.controls_gen.fetch_add(1, Ordering::Release);
         next
     }
 
@@ -2030,11 +2170,13 @@ impl FlpPlayer {
         });
         let prev = current.prev();
         ctrl.timbres.insert(iid, prev);
+        self.controls_gen.fetch_add(1, Ordering::Release);
         prev
     }
 
     pub fn set_timbre(&mut self, iid: u16, timbre: SynthTimbre) {
         self.controls.lock().unwrap_or_else(PoisonError::into_inner).timbres.insert(iid, timbre);
+        self.controls_gen.fetch_add(1, Ordering::Release);
     }
 
     pub fn apply_stem_macro(&mut self, macro_kind: StemMacro) {
@@ -2068,6 +2210,7 @@ impl FlpPlayer {
                 }
             }
         }
+        self.controls_gen.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -2273,6 +2416,7 @@ mod tests {
             0,
             Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             Arc::new(Mutex::new(MixerControls::default())),
+            Arc::new(AtomicU64::new(0)),
         ));
         let src = FlpMixSource::new(prepared, PreviewMode::Song, 0, Arc::clone(&transport));
         let samples: Vec<f32> = src.take(MIX_RATE as usize * 2).collect();
@@ -2294,6 +2438,7 @@ mod tests {
             0,
             Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             Arc::new(Mutex::new(ctrl)),
+            Arc::new(AtomicU64::new(0)),
         ));
         let src = FlpMixSource::new(Arc::clone(&prepared), PreviewMode::Pattern(1), 0, transport);
         let peak = src.take(8_000).fold(0.0f32, |a, b| a.max(b.abs()));
@@ -2308,6 +2453,7 @@ mod tests {
             0,
             Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             Arc::new(Mutex::new(solo_ctrl)),
+            Arc::new(AtomicU64::new(0)),
         ));
         let src2 = FlpMixSource::new(prepared, PreviewMode::Pattern(1), 0, t2);
         let peak2 = src2.take(16_000).fold(0.0f32, |a, b| a.max(b.abs()));
@@ -2317,12 +2463,14 @@ mod tests {
     #[test]
     fn the_sound_of_a_channel_can_change_in_the_middle_of_a_note() {
         let controls = Arc::new(Mutex::new(MixerControls::default()));
+        let controls_gen = Arc::new(AtomicU64::new(0));
         let transport = Arc::new(Transport::new(
             true,
             true,
             0,
             Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             Arc::clone(&controls),
+            Arc::clone(&controls_gen),
         ));
         let mut src =
             FlpMixSource::new(synthetic_prepared(None), PreviewMode::Pattern(1), 0, transport);
@@ -2330,12 +2478,14 @@ mod tests {
         // Shorter than a note, so that each sound starts while another one still plays.
         for _ in 0..40 {
             controls.lock().unwrap().timbres.insert(0, timbre);
+            controls_gen.fetch_add(1, Ordering::Release);
             timbre = timbre.next();
             assert!(src.by_ref().take(30_000).all(|x| x.abs() < 1.0));
         }
 
         // From here on it is a lead, also where the pattern starts again.
         controls.lock().unwrap().timbres.insert(0, SynthTimbre::Lead);
+        controls_gen.fetch_add(1, Ordering::Release);
         src.by_ref().take(400_000).for_each(drop);
         for _ in 0..400_000 {
             src.next();
@@ -2391,7 +2541,7 @@ mod tests {
         assert_eq!(detect_808_root_offset(&make_808(49.000), MIX_RATE, dummy), -5.0); // G1
         assert_eq!(detect_808_root_offset(&make_808(55.000), MIX_RATE, dummy), -3.0); // A1
 
-        let f1_pcm: Arc<[f32]> = make_808(43.654).into();
+        let f1_pcm = pack_pcm(make_808(43.654), false);
         let v = SampleVoice::trigger_sampler(0, f1_pcm, 60, 120, 64, 100, 5.0, None);
         let expected_step = 2.0_f64.powf(-5.0 / 12.0);
         assert!((v.step - expected_step).abs() < 1e-6);

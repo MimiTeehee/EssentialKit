@@ -4,7 +4,7 @@
 //! Only the settings of the project change, never an audio file. They are stored
 //! once a handle or number is let go. Times are in milliseconds here, as shown.
 
-use eframe::egui::{
+use egui::{
     Button, CornerRadius, CursorIcon, DragValue, EventFilter, Key, Label, Modifiers, Rect,
     Response, RichText, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
 };

@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{
+use egui::{
     Align, Align2, CentralPanel, Frame, Label, Layout as Direction, Margin, Panel, RichText, Role,
     ScrollArea, Sense, Shape, Spinner, Stroke, TextEdit, TextStyle, Ui, WidgetInfo, pos2, vec2,
 };

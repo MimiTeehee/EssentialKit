@@ -16,7 +16,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
     thread::JoinHandle,
@@ -34,7 +34,7 @@ use super::{
         CHANNEL_TYPE_AUDIO_CLIP, CHANNEL_TYPE_SAMPLER, FlpProject, ParseMode, is_backup_flp,
         parse_flp_with_mode,
     },
-    flp_resolver::{AUDIO_EXTENSIONS, SampleResolver},
+    flp_resolver::{AUDIO_EXTENSIONS, SampleResolver, cached_sample_resolver},
     flp_synth::resolve_project_sample,
 };
 use crate::{
@@ -1278,24 +1278,90 @@ pub fn analyze_library(
         root_flps.clone()
     };
 
-    let resolver = SampleResolver::new(&options.search_dirs, options.auto_discover_fl);
+    let resolver = cached_sample_resolver(&options.search_dirs, options.auto_discover_fl);
     let total = target_flps.len();
 
-    // 3. Parse every target `.flp` in Full mode so we get active_playlist_count, data_path,
-    //    ev=237 creation timestamp, tempo, and fx_plugins!
-    let mut parsed_projects: Vec<FlpProject> = Vec::with_capacity(total);
+    // 3. Parse every target `.flp` in parallel in Summary mode (which includes
+    //    active_playlist_count, data_path, ev=237 creation timestamp, tempo_bpm, and fx_plugins
+    //    without loading notes/clips or heavy VST wrapper state).
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(total.max(1));
+    let mut indexed_projects: Vec<(usize, FlpProject)> = if workers <= 1 || total <= 4 {
+        let mut out = Vec::with_capacity(total);
+        for (idx, flp_path) in target_flps.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return cancelled_result(root, options.inbox_dir.clone());
+            }
+            let name = flp_path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_owned();
+            if idx % 5 == 0 || idx + 1 == total {
+                let _ = tx.send(AnalyzeEvent::Progress { done: idx + 1, total, current: name });
+                wake();
+            }
+            out.push((idx, parse_flp_with_mode(flp_path, ParseMode::Summary)));
+        }
+        out
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let done_count = AtomicUsize::new(0);
+        let (prog_tx, prog_rx) = channel::<(usize, String)>();
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let target_flps = &target_flps;
+                    let next_idx = &next_idx;
+                    let done_count = &done_count;
+                    let prog_tx = prog_tx.clone();
+                    s.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= total {
+                                break;
+                            }
+                            let flp_path = &target_flps[idx];
+                            let project = parse_flp_with_mode(flp_path, ParseMode::Summary);
+                            let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                            if done % 5 == 0 || done == 1 || done == total {
+                                let name = flp_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("")
+                                    .to_owned();
+                                let _ = prog_tx.send((done, name));
+                            }
+                            local.push((idx, project));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            drop(prog_tx);
+            while let Ok((done, current)) = prog_rx.recv() {
+                let _ = tx.send(AnalyzeEvent::Progress { done, total, current });
+                wake();
+            }
+            let mut combined = Vec::with_capacity(total);
+            for h in handles {
+                if let Ok(mut part) = h.join() {
+                    combined.append(&mut part);
+                }
+            }
+            combined
+        })
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return cancelled_result(root, options.inbox_dir.clone());
+    }
+    indexed_projects.sort_by_key(|(idx, _)| *idx);
+    let parsed_projects: Vec<FlpProject> = indexed_projects.into_iter().map(|(_, p)| p).collect();
     let mut corpus_counts: HashMap<String, usize> = HashMap::new();
-
-    for (idx, flp_path) in target_flps.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return cancelled_result(root, options.inbox_dir.clone());
-        }
-        let name = flp_path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_owned();
-        if idx % 5 == 0 || idx + 1 == total {
-            let _ = tx.send(AnalyzeEvent::Progress { done: idx + 1, total, current: name });
-            wake();
-        }
-        let project = parse_flp_with_mode(flp_path, ParseMode::Full);
+    for project in &parsed_projects {
         let mut seen_in_proj: HashSet<String> = HashSet::new();
         for ch in &project.channels {
             if !ch.sample_path.trim().is_empty() {
@@ -1307,7 +1373,6 @@ pub fn analyze_library(
                 }
             }
         }
-        parsed_projects.push(project);
     }
 
     // 4. Detect atomic units for root FLPs (for accurate convention inference!) and target FLPs.
@@ -1326,20 +1391,72 @@ pub fn analyze_library(
             })
             .collect()
     } else {
-        root_flps
-            .iter()
-            .map(|p| {
-                let stub = parse_flp_with_mode(p, ParseMode::Summary);
-                detect_unit(
-                    p,
-                    &root,
-                    &stub,
-                    options.preserve_project_folders,
-                    &options.extra_recording_keywords,
-                )
-                .0
-            })
-            .collect()
+        let rtotal = root_flps.len();
+        let rworkers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+            .min(rtotal.max(1));
+        if rworkers <= 1 || rtotal <= 4 {
+            root_flps
+                .iter()
+                .map(|p| {
+                    let stub = parse_flp_with_mode(p, ParseMode::Summary);
+                    detect_unit(
+                        p,
+                        &root,
+                        &stub,
+                        options.preserve_project_folders,
+                        &options.extra_recording_keywords,
+                    )
+                    .0
+                })
+                .collect()
+        } else {
+            let next_idx = AtomicUsize::new(0);
+            let mut units: Vec<(usize, PathBuf)> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..rworkers)
+                    .map(|_| {
+                        let root_flps = &root_flps;
+                        let root = &root;
+                        let next_idx = &next_idx;
+                        s.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                if cancel.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if idx >= rtotal {
+                                    break;
+                                }
+                                let p = &root_flps[idx];
+                                let stub = parse_flp_with_mode(p, ParseMode::Summary);
+                                let unit = detect_unit(
+                                    p,
+                                    root,
+                                    &stub,
+                                    options.preserve_project_folders,
+                                    &options.extra_recording_keywords,
+                                )
+                                .0;
+                                local.push((idx, unit));
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                let mut combined = Vec::with_capacity(rtotal);
+                for h in handles {
+                    if let Ok(mut part) = h.join() {
+                        combined.append(&mut part);
+                    }
+                }
+                combined
+            });
+            units.sort_by_key(|(idx, _)| *idx);
+            units.into_iter().map(|(_, u)| u).collect()
+        }
     };
 
     let convention = infer_hierarchy(&root, &root_units, &options.extra_recording_keywords);

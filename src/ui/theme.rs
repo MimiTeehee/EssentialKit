@@ -2,7 +2,7 @@
 //! Dark & Light color tokens, Apple HIG continuous squircles, OS-DPI-locked
 //! macOS traffic lights, OpenExplorer live theme sync, and egui visuals.
 
-use eframe::egui::{
+use egui::{
     self, Align2, Color32, Context, CornerRadius, CursorIcon, FontFamily, FontId, Id, Painter,
     Pos2, Rect, Response, Role, Sense, Shadow, Shape, Stroke, StrokeKind, TextEdit, TextStyle,
     Theme, Ui, Vec2, Visuals, WidgetInfo, vec2,
@@ -341,6 +341,21 @@ fn visuals(p: &Palette) -> Visuals {
     v
 }
 
+/// Precomputed unit-quadrant `(cos(θ)^(2/4.6), sin(θ)^(2/4.6))` points for θ ∈ [π/2, 0].
+const SQUIRCLE_QUADRANT: [(f32, f32); 11] = [
+    (0.0, 1.0),
+    (0.44638517, 0.99462836),
+    (0.60014087, 0.97841813),
+    (0.70939790, 0.95106255),
+    (0.79370716, 0.91197217),
+    (0.86011931, 0.86011931),
+    (0.91197217, 0.79370716),
+    (0.95106255, 0.70939790),
+    (0.97841813, 0.60014087),
+    (0.99462836, 0.44638517),
+    (1.0, 0.0),
+];
+
 /// Apple continuous-curvature squircle polygon (`STYLE.md` Section 4).
 pub fn squircle_points(rect: Rect, radius: f32) -> Vec<Pos2> {
     if !rect.is_positive() {
@@ -354,55 +369,22 @@ pub fn squircle_points(rect: Rect, radius: f32) -> Vec<Pos2> {
     }
     let rx = (r * 1.24).min(hw);
     let ry = (r * 1.24).min(hh);
-    const SEG: usize = 10;
-    const INV_N: f32 = 2.0 / 4.6;
-    let mut pts = Vec::with_capacity((SEG + 1) * 4);
-    let push_corner =
-        |pts: &mut Vec<Pos2>, cx: f32, cy: f32, sx: f32, sy: f32, a0: f32, a1: f32| {
-            for i in 0..=SEG {
-                let t = i as f32 / SEG as f32;
-                let theta = a0 + (a1 - a0) * t;
-                let x = cx + sx * rx * theta.cos().abs().powf(INV_N);
-                let y = cy + sy * ry * theta.sin().abs().powf(INV_N);
-                pts.push(Pos2::new(x, y));
+    let mut pts = Vec::with_capacity(SQUIRCLE_QUADRANT.len() * 4);
+    let push_corner = |pts: &mut Vec<Pos2>, cx: f32, cy: f32, sx: f32, sy: f32, rev: bool| {
+        if rev {
+            for &(ux, uy) in SQUIRCLE_QUADRANT.iter().rev() {
+                pts.push(Pos2::new(cx + sx * rx * ux, cy + sy * ry * uy));
             }
-        };
-    push_corner(
-        &mut pts,
-        rect.right() - rx,
-        rect.top() + ry,
-        1.0,
-        -1.0,
-        std::f32::consts::FRAC_PI_2,
-        0.0,
-    );
-    push_corner(
-        &mut pts,
-        rect.right() - rx,
-        rect.bottom() - ry,
-        1.0,
-        1.0,
-        0.0,
-        std::f32::consts::FRAC_PI_2,
-    );
-    push_corner(
-        &mut pts,
-        rect.left() + rx,
-        rect.bottom() - ry,
-        -1.0,
-        1.0,
-        std::f32::consts::FRAC_PI_2,
-        0.0,
-    );
-    push_corner(
-        &mut pts,
-        rect.left() + rx,
-        rect.top() + ry,
-        -1.0,
-        -1.0,
-        0.0,
-        std::f32::consts::FRAC_PI_2,
-    );
+        } else {
+            for &(ux, uy) in &SQUIRCLE_QUADRANT {
+                pts.push(Pos2::new(cx + sx * rx * ux, cy + sy * ry * uy));
+            }
+        }
+    };
+    push_corner(&mut pts, rect.right() - rx, rect.top() + ry, 1.0, -1.0, false);
+    push_corner(&mut pts, rect.right() - rx, rect.bottom() - ry, 1.0, 1.0, true);
+    push_corner(&mut pts, rect.left() + rx, rect.bottom() - ry, -1.0, 1.0, false);
+    push_corner(&mut pts, rect.left() + rx, rect.top() + ry, -1.0, -1.0, true);
     pts
 }
 
@@ -580,11 +562,12 @@ pub fn paint_tahoe_glass_capsule(
     }
 
     if liquid_glass_gl::is_gpu_enabled() {
-        let params = GlassDrawParams::pill(
+        let params = GlassDrawParams::pill_uniform(
             r,
             palette.dark,
             liquid_glass_gl::glass_opacity(),
             palette.glass_tint,
+            palette.surface,
         );
         liquid_glass_gl::paint_gpu_liquid_glass_panel(p, rect, params);
     } else {

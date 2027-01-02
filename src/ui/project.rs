@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{
+use egui::{
     Context, Key, Label, Margin, Panel, ProgressBar, RichText, ScrollArea, Spinner, TextEdit, Ui,
     vec2,
 };

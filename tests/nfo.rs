@@ -3,7 +3,7 @@
 
 use std::{fs, path::Path};
 
-use eframe::egui::{Event, Key, Modifiers, PointerButton, Role};
+use egui::{Event, Key, Modifiers, PointerButton, Role};
 use egui_kittest::{Harness, kittest::Queryable};
 use essentialkit::{
     app::RumbleApp,

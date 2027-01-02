@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use eframe::egui::{
+use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Label, Layout, Rect, RichText,
     Role, Sense, Shadow, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, WidgetInfo, WidgetText,
     pos2, vec2,
@@ -47,9 +47,21 @@ impl DashboardTab {
     }
 }
 
+struct CachedProjectStats {
+    revision: u64,
+    today: String,
+    total_count: usize,
+    in_progress_count: usize,
+    finished_count: usize,
+    overdue_count: usize,
+    counts: [usize; Phase::ALL.len()],
+    recent: Vec<(String, String, Option<String>, std::path::PathBuf, Phase)>,
+}
+
 #[derive(Default)]
 pub struct State {
     pub tab: DashboardTab,
+    project_stats: Option<CachedProjectStats>,
 }
 
 pub fn show(
@@ -76,12 +88,12 @@ pub fn show(
     ui.add_space(10.0);
 
     page_scroll(ui, "dashboard", |ui| {
-        ui.spacing_mut().item_spacing = eframe::egui::Vec2::splat(f32::from(glass::GAP));
+        ui.spacing_mut().item_spacing = egui::Vec2::splat(f32::from(glass::GAP));
         let show_projects = matches!(state.tab, DashboardTab::All | DashboardTab::Projects);
         let show_kit = matches!(state.tab, DashboardTab::All | DashboardTab::KitMaker);
 
         if show_projects {
-            projects_dashboard(manager, ui, cx);
+            projects_dashboard(&mut state.project_stats, manager, ui, cx);
         }
 
         if show_kit {
@@ -138,23 +150,64 @@ pub fn show(
     });
 }
 
-fn projects_dashboard(manager: &flp_manager::State, ui: &mut Ui, cx: &mut PageContext<'_>) {
+fn projects_dashboard(
+    cache: &mut Option<CachedProjectStats>,
+    manager: &flp_manager::State,
+    ui: &mut Ui,
+    cx: &mut PageContext<'_>,
+) {
     let palette = cx.palette;
-    let all = manager.projects();
-    let visible: Vec<&Project> = all.iter().filter(|p| !p.hidden).collect();
-    let total_count = visible.len();
-    let finished_count = visible.iter().filter(|p| p.phase == Phase::Finished).count();
-    let in_progress_count = total_count.saturating_sub(finished_count);
+    let rev = manager.projects_revision();
     let today = SimpleDate::today_utc().to_string();
-    let overdue_count = visible
-        .iter()
-        .filter(|p| {
-            p.phase != Phase::Finished
-                && p.deadline.as_deref().is_some_and(|d| d < today.as_str())
-        })
-        .count();
+    let needs_rebuild = cache
+        .as_ref()
+        .is_none_or(|c| c.revision != rev || c.today != today);
+    if needs_rebuild {
+        let all = manager.projects();
+        let visible: Vec<&Project> = all.iter().filter(|p| !p.hidden).collect();
+        let total_count = visible.len();
+        let finished_count = visible.iter().filter(|p| p.phase == Phase::Finished).count();
+        let in_progress_count = total_count.saturating_sub(finished_count);
+        let overdue_count = visible
+            .iter()
+            .filter(|p| {
+                p.phase != Phase::Finished
+                    && p.deadline.as_deref().is_some_and(|d| d < today.as_str())
+            })
+            .count();
+        let mut counts = [0usize; Phase::ALL.len()];
+        for p in &visible {
+            counts[p.phase as usize] += 1;
+        }
+        let mut recent_refs = visible;
+        recent_refs.sort_by_key(|p| std::cmp::Reverse(p.modified));
+        let recent = recent_refs
+            .into_iter()
+            .take(RECENT_DAW_PROJECTS)
+            .map(|p| {
+                let meta = match (p.bpm(), p.key()) {
+                    (Some(b), Some(k)) => Some(format!("{b:.0} BPM · {k}")),
+                    (Some(b), None) => Some(format!("{b:.0} BPM")),
+                    (None, Some(k)) => Some(k.to_owned()),
+                    (None, None) => None,
+                };
+                (p.name(), p.phase.label().to_owned(), meta, p.path.clone(), p.phase)
+            })
+            .collect();
+        *cache = Some(CachedProjectStats {
+            revision: rev,
+            today,
+            total_count,
+            in_progress_count,
+            finished_count,
+            overdue_count,
+            counts,
+            recent,
+        });
+    }
+    let stats = cache.as_ref().expect("just populated");
 
-    if visible.is_empty() {
+    if stats.total_count == 0 {
         card(ui, palette, |ui| {
             ui.horizontal(|ui| {
                 section_title(ui, palette, "Projects");
@@ -182,35 +235,18 @@ fn projects_dashboard(manager: &flp_manager::State, ui: &mut Ui, cx: &mut PageCo
 
     ui.columns(4, |columns| {
         for (col, (num, lbl)) in columns.iter_mut().zip([
-            (total_count, "projects"),
-            (in_progress_count, "in progress"),
-            (finished_count, "finished"),
-            (overdue_count, "overdue"),
+            (stats.total_count, "projects"),
+            (stats.in_progress_count, "in progress"),
+            (stats.finished_count, "finished"),
+            (stats.overdue_count, "overdue"),
         ]) {
             card(col, palette, |ui| total(ui, palette, num, lbl));
         }
     });
 
-    let mut counts = [0usize; Phase::ALL.len()];
-    for p in &visible {
-        counts[p.phase as usize] += 1;
-    }
+    let counts = stats.counts;
     let most = counts.iter().copied().max().unwrap_or(1).max(1) as f32;
-    let mut recent = visible;
-    recent.sort_by_key(|p| std::cmp::Reverse(p.modified));
-    let recent_paths: Vec<(String, String, Option<String>, std::path::PathBuf, Phase)> = recent
-        .into_iter()
-        .take(RECENT_DAW_PROJECTS)
-        .map(|p| {
-            let meta = match (p.bpm(), p.key()) {
-                (Some(b), Some(k)) => Some(format!("{b:.0} BPM · {k}")),
-                (Some(b), None) => Some(format!("{b:.0} BPM")),
-                (None, Some(k)) => Some(k.to_owned()),
-                (None, None) => None,
-            };
-            (p.name(), p.phase.label().to_owned(), meta, p.path.clone(), p.phase)
-        })
-        .collect();
+    let recent_paths = stats.recent.clone();
 
     let mut open_manager = false;
     let mut open_organizer = false;

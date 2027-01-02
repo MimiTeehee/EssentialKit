@@ -10,10 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::{
-    App as _,
-    egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Role, pos2, vec2},
-};
+use egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Role, pos2, vec2};
+use essentialkit::ui::d3d11_backend::D3d11App as _;
 use egui_kittest::{
     Harness, Node,
     kittest::{NodeT, Queryable},
@@ -464,7 +462,7 @@ fn projects_are_noted_on_and_stepped_through_while_they_play() {
     click(&mut harness, "Preview");
     wait_for_project(&mut harness, "Dune");
 
-    harness.state_mut().on_exit(None);
+    harness.state_mut().on_exit();
     drop(harness);
     let harness = launch(&data);
     let amber = project(&harness, "Amber");
@@ -575,7 +573,7 @@ fn a_project_from_elsewhere_goes_on_with_those_beside_it() {
     assert_ne!(harness.state().audio().flp_player.status(), Status::Playing);
 
     // The page comes back after a restart.
-    harness.state_mut().on_exit(None);
+    harness.state_mut().on_exit();
     drop(harness);
     let mut harness = launch(&data);
     harness.run_steps(3);

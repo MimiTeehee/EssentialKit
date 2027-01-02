@@ -268,6 +268,9 @@ impl Store {
         self.db.busy_timeout(std::time::Duration::from_millis(250))?;
         self.db.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
         self.db.pragma_update(None, "foreign_keys", true)?;
+        self.db.execute_batch(
+            "PRAGMA cache_size = -1024; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;",
+        )?;
         // In exclusive mode the lock taken here is kept until the file closes.
         self.db.execute_batch("BEGIN EXCLUSIVE; COMMIT;")?;
         Ok(())

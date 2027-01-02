@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use eframe::egui::{
+use egui::{
     Align, ComboBox, Context, CornerRadius, CursorIcon, FontId, Frame, Id, Label, Layout, Margin,
     RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, vec2,
 };
@@ -115,6 +115,8 @@ pub struct State {
     bucket_overrides: HashMap<usize, ProjectBucket>,
     year_overrides: HashMap<usize, u16>,
     enabled_overrides: HashMap<usize, bool>,
+    cached_plan: Vec<PlannedMove>,
+    plan_dirty: bool,
     preview_filter: PreviewFilter,
     hide_in_place: bool,
     preview_search: String,
@@ -154,6 +156,8 @@ impl Default for State {
             bucket_overrides: HashMap::new(),
             year_overrides: HashMap::new(),
             enabled_overrides: HashMap::new(),
+            cached_plan: Vec::new(),
+            plan_dirty: true,
             preview_filter: PreviewFilter::All,
             hide_in_place: true,
             preview_search: String::new(),
@@ -341,16 +345,22 @@ impl State {
                 self.bucket_overrides.clear();
                 self.year_overrides.clear();
                 self.enabled_overrides.clear();
+                self.plan_dirty = true;
                 self.step = Step::Convention;
             }
         }
     }
 
-    fn current_plan(&self) -> Vec<PlannedMove> {
+    fn ensure_plan(&mut self) {
+        if !self.plan_dirty {
+            return;
+        }
+        self.plan_dirty = false;
         let (Some(analysis), Some(conv)) = (&self.analysis, &self.convention) else {
-            return Vec::new();
+            self.cached_plan.clear();
+            return;
         };
-        build_move_plan(
+        self.cached_plan = build_move_plan(
             &analysis.root_dir,
             &analysis.projects,
             conv,
@@ -358,7 +368,7 @@ impl State {
             &self.bucket_overrides,
             &self.year_overrides,
             &self.enabled_overrides,
-        )
+        );
     }
 
     fn refresh_history(&mut self, history_dir: &Path) {
@@ -733,14 +743,17 @@ fn step_folder(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
 
 fn step_convention(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     let palette = cx.palette;
-    let Some(analysis) = state.analysis.clone() else {
+    let Some(analysis) = state.analysis.as_ref() else {
         state.step = Step::Folder;
         return;
     };
-    let Some(mut conv) = state.convention.clone() else {
+    let Some(conv) = state.convention.as_mut() else {
         state.step = Step::Folder;
         return;
     };
+    let prev_beats = conv.beats_pattern.clone();
+    let prev_recs = conv.recordings_pattern.clone();
+    let prev_year_source = state.year_source;
     let mut reanalyze = false;
 
     ScrollArea::vertical().id_salt("flp_org_step2").auto_shrink(false).show(ui, |ui| {
@@ -880,7 +893,7 @@ fn step_convention(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             )
             .on_hover_text("Add keyword")
             .clicked()
-                || (resp.lost_focus() && ui.input(|i| i.key_pressed(eframe::egui::Key::Enter)))
+                || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
             {
                 let kw = state.keyword_draft.trim().to_owned();
                 if !kw.is_empty()
@@ -947,7 +960,12 @@ fn step_convention(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
         });
     });
 
-    state.convention = Some(conv);
+    if conv.beats_pattern != prev_beats
+        || conv.recordings_pattern != prev_recs
+        || state.year_source != prev_year_source
+    {
+        state.plan_dirty = true;
+    }
     if reanalyze {
         state.start_analysis(&cx.settings.flp_scanner, ui.ctx());
     }
@@ -955,11 +973,15 @@ fn step_convention(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
 
 fn step_preview(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     let palette = cx.palette;
-    let Some(analysis) = state.analysis.clone() else {
+    if state.analysis.is_none() {
         state.step = Step::Folder;
         return;
+    }
+    state.ensure_plan();
+    let Some(analysis) = state.analysis.as_ref() else {
+        return;
     };
-    let plan = state.current_plan();
+    let plan = &state.cached_plan;
 
     let ready_enabled = plan.iter().filter(|m| m.enabled && m.status == PlanStatus::Ready).count();
     let to_beats = plan
@@ -1045,6 +1067,7 @@ fn step_preview(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                     state.enabled_overrides.insert(plan[idx].project_idx, true);
                 }
             }
+            state.plan_dirty = true;
         }
         if theme::draw_glass_capsule_button(ui, None, "Clear", 24.0, false, false, palette)
             .clicked()
@@ -1052,6 +1075,7 @@ fn step_preview(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             for &idx in &visible {
                 state.enabled_overrides.insert(plan[idx].project_idx, false);
             }
+            state.plan_dirty = true;
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1121,7 +1145,7 @@ fn step_preview(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                 glass::row(ui.painter(), palette, rect.shrink2(vec2(0.0, 1.5)), &resp, false);
 
                 ui.scope_builder(
-                    eframe::egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 4.0))),
+                    egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 4.0))),
                     |ui| {
                         ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = 7.0;
@@ -1133,6 +1157,7 @@ fn step_preview(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                                 .changed()
                             {
                                 state.enabled_overrides.insert(m.project_idx, enabled);
+                                state.plan_dirty = true;
                             }
 
                             let (play_rect, play_resp) =
@@ -1219,6 +1244,7 @@ fn step_preview(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                                     state
                                         .year_overrides
                                         .insert(m.project_idx, m.year.saturating_add(1).min(2099));
+                                    state.plan_dirty = true;
                                 }
                                 ui.label(
                                     RichText::new(format!("{}", m.year))
@@ -1239,6 +1265,7 @@ fn step_preview(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                                     state
                                         .year_overrides
                                         .insert(m.project_idx, m.year.saturating_sub(1).max(2000));
+                                    state.plan_dirty = true;
                                 }
 
                                 ui.add_space(4.0);
@@ -1270,6 +1297,7 @@ fn step_preview(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                                     if m.status == PlanStatus::Ready {
                                         state.enabled_overrides.insert(m.project_idx, true);
                                     }
+                                    state.plan_dirty = true;
                                 }
                             });
                         });
@@ -1282,12 +1310,19 @@ fn step_preview(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
 
 fn step_apply(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     let palette = cx.palette;
-    let Some(analysis) = state.analysis.clone() else {
+    if state.analysis.is_none() {
         state.step = Step::Folder;
         return;
+    }
+    state.ensure_plan();
+    let Some(analysis) = state.analysis.as_ref() else {
+        return;
     };
-    let plan = state.current_plan();
+    let plan = &state.cached_plan;
     let ready_count = plan.iter().filter(|m| m.enabled && m.status == PlanStatus::Ready).count();
+    let mut do_reanalyze = false;
+    let mut do_refresh_history = false;
+    let mut scroll_done = false;
 
     ScrollArea::vertical().id_salt("flp_org_step4").auto_shrink(false).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 10.0;
@@ -1361,7 +1396,7 @@ fn step_apply(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                             match undo_batch(&applied.journal_path) {
                                 Ok(res) => {
                                     state.last_undo = Some(res);
-                                    state.refresh_history(&cx.paths.history_dir);
+                                    do_refresh_history = true;
                                 }
                                 Err(err) => {
                                     state.error = Some(format!("Undo failed: {err}"));
@@ -1392,10 +1427,11 @@ fn step_apply(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                         )
                         .clicked()
                         {
-                            state.start_analysis(&cx.settings.flp_scanner, ui.ctx());
+                            do_reanalyze = true;
                         }
                     });
                 });
+            scroll_done = true;
             return;
         }
 
@@ -1466,7 +1502,7 @@ fn step_apply(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                     match execute_plan(
                         &analysis.root_dir,
                         &analysis.projects,
-                        &plan,
+                        plan,
                         state.apply_mode,
                         &cx.paths.history_dir,
                         backup_dir.as_deref(),
@@ -1475,7 +1511,7 @@ fn step_apply(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                             state.last_apply = Some(res);
                             state.last_undo = None;
                             state.error = None;
-                            state.refresh_history(&cx.paths.history_dir);
+                            do_refresh_history = true;
                         }
                         Err(err) => {
                             state.error = Some(format!("Organize failed: {err}"));
@@ -1485,6 +1521,18 @@ fn step_apply(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
             });
         });
     });
+    if scroll_done {
+        if do_refresh_history {
+            state.refresh_history(&cx.paths.history_dir);
+        }
+        if do_reanalyze {
+            state.start_analysis(&cx.settings.flp_scanner, ui.ctx());
+        }
+        return;
+    }
+    if do_refresh_history {
+        state.refresh_history(&cx.paths.history_dir);
+    }
 }
 
 fn history_view(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {

@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, Role};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, Role};
 use egui_kittest::{Harness, kittest::Queryable};
 use essentialkit::{
     app::RumbleApp,
@@ -114,7 +114,7 @@ fn press(harness: &mut App, modifiers: Modifiers, key: Key) {
 }
 
 fn drag(harness: &mut App, from: &str, to: &str, down: f32) {
-    let (from, to) = (row(harness, from), row(harness, to) + eframe::egui::vec2(0.0, down));
+    let (from, to) = (row(harness, from), row(harness, to) + egui::vec2(0.0, down));
     harness.event(Event::PointerMoved(from));
     harness.event(pointer(from, PointerButton::Primary, true, Modifiers::NONE));
     harness.run_steps(2);
@@ -314,7 +314,7 @@ fn the_header_selects_collapses_and_deletes() {
 
     // From the empty space below, up over two folders.
     let last = row(&harness, "FX");
-    let from = last + eframe::egui::vec2(20.0, 90.0);
+    let from = last + egui::vec2(20.0, 90.0);
     let to = row(&harness, "Closed");
     harness.event(Event::PointerMoved(from));
     harness.event(pointer(from, PointerButton::Primary, true, Modifiers::NONE));

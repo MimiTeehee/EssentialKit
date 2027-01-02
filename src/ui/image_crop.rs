@@ -1,7 +1,7 @@
 //! The window that crops and resizes the image of a folder, and the size fields
 //! that the Image Manager shows as well.
 
-use eframe::egui::{
+use egui::{
     Align, Button, Color32, CursorIcon, DragValue, Key, Label, Layout, Mesh, Painter, Pos2, Rect,
     Response, RichText, Role, Sense, Shape, Stroke, StrokeKind, TextureHandle, Ui, Vec2,
     WidgetInfo, pos2, vec2,
@@ -191,7 +191,7 @@ impl CropWindow {
 
         let Some(texture) = texture else {
             let middle = Rect::from_center_size(well.center(), vec2(24.0, 24.0));
-            eframe::egui::Spinner::new().paint_at(ui, middle);
+            egui::Spinner::new().paint_at(ui, middle);
             return;
         };
         let painter = ui.painter();

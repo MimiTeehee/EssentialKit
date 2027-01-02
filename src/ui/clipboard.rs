@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use eframe::egui::{Event, Key, Modifiers};
+use egui::{Event, Key, Modifiers};
 
 /// Where copied things are kept.
 pub enum Clipboard {

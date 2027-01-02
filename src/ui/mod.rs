@@ -28,6 +28,7 @@ mod audio_preview;
 mod audio_trim;
 mod bulk_folders;
 pub mod cover;
+pub mod d3d11_backend;
 mod dashboard;
 pub mod drop_spots;
 mod duplicates;
@@ -57,7 +58,7 @@ mod templates;
 
 use std::{collections::HashSet, path::PathBuf};
 
-use eframe::egui::Ui;
+use egui::Ui;
 
 use crate::{
     config::{AppPaths, Settings},

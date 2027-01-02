@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{Role, accesskit::Toggled};
+use egui::{Role, accesskit::Toggled};
 use egui_kittest::{Harness, kittest::NodeT, kittest::Queryable};
 use essentialkit::{
     app::RumbleApp,

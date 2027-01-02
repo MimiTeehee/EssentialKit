@@ -2,7 +2,7 @@
 //! Shortcuts & Data), each keeping everyday producer controls up front and tucking
 //! rarely changed plumbing into an `Advanced` disclosure.
 
-use eframe::egui::{CollapsingHeader, ComboBox, Grid, Id, Label, Margin, RichText, TextEdit, Ui};
+use egui::{CollapsingHeader, ComboBox, Grid, Id, Label, Margin, RichText, TextEdit, Ui};
 
 use super::{
     Action, PageContext, glass,
@@ -54,10 +54,23 @@ pub struct State {
     templates: Names,
     nfo_templates: Names,
     shortcuts: shortcuts::Editor,
+    // Cached system probes so Settings never walks C:\Windows\Fonts or Registry every frame.
+    fl_hint: Option<String>,
+    oe_hint: Option<String>,
+    sf_installed: Option<bool>,
+    installed_fonts: Option<Vec<String>>,
+    last_sf_running: bool,
 }
 
 pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     page_header(ui, cx.palette, Module::Settings);
+    // Invalidate font cache when an SF Pro install finishes.
+    if state.last_sf_running && !cx.sf_font_status.running {
+        state.sf_installed = None;
+        state.installed_fonts = None;
+    }
+    state.last_sf_running = cx.sf_font_status.running;
+
     let previous = state.tab;
     tabs(ui, cx.palette, &mut state.tab);
     if state.tab != previous && state.tab != Tab::KitDefaults {
@@ -68,7 +81,7 @@ pub fn show(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     page_scroll(ui, "settings", |ui| {
         ui.spacing_mut().item_spacing.y = f32::from(glass::GAP);
         match state.tab {
-            Tab::General => general_tab(ui, cx),
+            Tab::General => general_tab(state, ui, cx),
             Tab::KitDefaults => kit_defaults_tab(state, ui, cx),
             Tab::ShortcutsData => shortcuts_data_tab(state, ui, cx),
         }
@@ -96,8 +109,8 @@ fn tabs(ui: &mut Ui, palette: Palette, current: &mut Tab) {
     }
 }
 
-fn general_tab(ui: &mut Ui, cx: &mut PageContext<'_>) {
-    appearance_and_startup(ui, cx);
+fn general_tab(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
+    appearance_and_startup(state, ui, cx);
     updates_section(ui, cx);
     global_folders(ui, cx);
     audio(ui, cx);
@@ -123,7 +136,7 @@ fn shortcuts_data_tab(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) 
     shortcuts::show(&mut state.shortcuts, ui, cx);
     backups_and_reset(state, ui, cx);
     advanced_disclosure(ui, cx.palette, "settings_data_advanced", |ui| {
-        font_section(ui, cx);
+        font_section(state, ui, cx);
         storage(ui, cx);
     });
 }
@@ -137,7 +150,7 @@ fn advanced_disclosure(ui: &mut Ui, palette: Palette, id: &str, contents: impl F
     });
 }
 
-fn appearance_and_startup(ui: &mut Ui, cx: &mut PageContext<'_>) {
+fn appearance_and_startup(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     card(ui, cx.palette, |ui| {
         section_title(ui, cx.palette, "Appearance & Startup");
         Grid::new("appearance_essentials").num_columns(2).spacing([24.0, 10.0]).show(ui, |ui| {
@@ -171,12 +184,16 @@ fn appearance_and_startup(ui: &mut Ui, cx: &mut PageContext<'_>) {
             ui.end_row();
 
             let font_label = ui.label("UI Font");
-            let font_places = crate::ui::fonts::places(&cx.paths.fonts_dir);
             let cur_font = if cx.settings.ui_font.trim().is_empty() {
                 "Auto (System)".to_owned()
             } else {
                 cx.settings.ui_font.clone()
             };
+            let mut rescan_fonts = false;
+            let installed_fonts = state.installed_fonts.get_or_insert_with(|| {
+                let font_places = crate::ui::fonts::places(&cx.paths.fonts_dir);
+                crate::ui::fonts::list_installed_system_fonts(&font_places)
+            });
             ui.horizontal(|ui| {
                 ComboBox::from_id_salt("settings_ui_font_combo")
                     .width(220.0)
@@ -187,21 +204,39 @@ fn appearance_and_startup(ui: &mut Ui, cx: &mut PageContext<'_>) {
                             cx.settings.ui_font.clear();
                             cx.actions.push(Action::ReloadFonts);
                         }
-                        for fname in crate::ui::fonts::list_installed_system_fonts(&font_places) {
-                            let is_sel = cx.settings.ui_font.eq_ignore_ascii_case(&fname);
-                            if ui.selectable_label(is_sel, &fname).clicked() && !is_sel {
-                                cx.settings.ui_font = fname;
+                        for fname in installed_fonts.iter() {
+                            let is_sel = cx.settings.ui_font.eq_ignore_ascii_case(fname);
+                            if ui.selectable_label(is_sel, fname).clicked() && !is_sel {
+                                cx.settings.ui_font = fname.clone();
                                 cx.actions.push(Action::ReloadFonts);
                             }
                         }
                     })
                     .response
                     .labelled_by(font_label.id);
+                if theme::draw_glass_icon_circle(
+                    ui,
+                    SfSymbol::ArrowCounterclockwise,
+                    "Refresh fonts",
+                    24.0,
+                    false,
+                    false,
+                    cx.palette,
+                )
+                .on_hover_text("Rescan installed fonts")
+                .clicked()
+                {
+                    rescan_fonts = true;
+                }
                 if !cx.settings.ui_font.trim().is_empty() && ui.button("Reset").clicked() {
                     cx.settings.ui_font.clear();
                     cx.actions.push(Action::ReloadFonts);
                 }
             });
+            if rescan_fonts {
+                state.installed_fonts = None;
+                state.sf_installed = None;
+            }
             ui.end_row();
         });
         ui.add_space(4.0);
@@ -221,10 +256,12 @@ fn appearance_and_startup(ui: &mut Ui, cx: &mut PageContext<'_>) {
         )
         .on_hover_text("When off, EssentialKit opens on the Dashboard.");
 
-        let fl_hint = fl_startup::detect_fl_studio_exe().map_or_else(
-            || "FL Studio not detected — checks automatically once installed.".to_owned(),
-            |p| format!("Detected: {}", p.display()),
-        );
+        let fl_hint = state.fl_hint.get_or_insert_with(|| {
+            fl_startup::detect_fl_studio_exe().map_or_else(
+                || "FL Studio not detected — checks automatically once installed.".to_owned(),
+                |p| format!("Detected: {}", p.display()),
+            )
+        });
         theme::draw_pill_toggle(
             ui,
             Id::unique("set_launch_fl"),
@@ -236,10 +273,12 @@ fn appearance_and_startup(ui: &mut Ui, cx: &mut PageContext<'_>) {
             "Opt-in background watcher that opens EssentialKit whenever FL Studio launches. {fl_hint}"
         ));
 
-        let oe_hint = filesystem::find_open_explorer_exe().map_or_else(
-            || "OpenExplorer not found (falls back to Windows Explorer).".to_owned(),
-            |p| format!("Detected: {}", p.display()),
-        );
+        let oe_hint = state.oe_hint.get_or_insert_with(|| {
+            filesystem::find_open_explorer_exe().map_or_else(
+                || "OpenExplorer not found (falls back to Windows Explorer).".to_owned(),
+                |p| format!("Detected: {}", p.display()),
+            )
+        });
         theme::draw_pill_toggle(
             ui,
             Id::unique("set_use_oe"),
@@ -247,7 +286,7 @@ fn appearance_and_startup(ui: &mut Ui, cx: &mut PageContext<'_>) {
             &mut cx.settings.use_open_explorer,
             cx.palette,
         )
-        .on_hover_text(oe_hint);
+        .on_hover_text(oe_hint.as_str());
     });
 }
 
@@ -306,7 +345,7 @@ fn updates_section(ui: &mut Ui, cx: &mut PageContext<'_>) {
             UpdateStatus::UpToDate { checked_version } => {
                 ui.horizontal_wrapped(|ui| {
                     let (icon_rect, _) =
-                        ui.allocate_exact_size(eframe::egui::vec2(16.0, 16.0), eframe::egui::Sense::hover());
+                        ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
                     theme::draw_sf(
                         ui.painter(),
                         SfSymbol::CheckmarkCircleFill,
@@ -338,17 +377,17 @@ fn updates_section(ui: &mut Ui, cx: &mut PageContext<'_>) {
                 );
                 if !info.notes.trim().is_empty() {
                     let box_fill = if palette.dark {
-                        eframe::egui::Color32::from_white_alpha(10)
+                        egui::Color32::from_white_alpha(10)
                     } else {
-                        eframe::egui::Color32::from_black_alpha(8)
+                        egui::Color32::from_black_alpha(8)
                     };
-                    eframe::egui::Frame::new()
+                    egui::Frame::new()
                         .fill(box_fill)
-                        .corner_radius(eframe::egui::CornerRadius::same(8))
+                        .corner_radius(egui::CornerRadius::same(8))
                         .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            eframe::egui::ScrollArea::vertical()
+                            egui::ScrollArea::vertical()
                                 .id_salt("update_release_notes")
                                 .max_height(110.0)
                                 .show(ui, |ui| {
@@ -411,19 +450,19 @@ fn updates_section(ui: &mut Ui, cx: &mut PageContext<'_>) {
                     .map(|t| (*downloaded as f32 / t as f32).clamp(0.0, 1.0))
                     .unwrap_or(0.0);
                 let (bar_rect, _) = ui.allocate_exact_size(
-                    eframe::egui::vec2(ui.available_width().min(420.0), 8.0),
-                    eframe::egui::Sense::hover(),
+                    egui::vec2(ui.available_width().min(420.0), 8.0),
+                    egui::Sense::hover(),
                 );
                 let track = if palette.dark {
-                    eframe::egui::Color32::from_white_alpha(26)
+                    egui::Color32::from_white_alpha(26)
                 } else {
-                    eframe::egui::Color32::from_black_alpha(22)
+                    egui::Color32::from_black_alpha(22)
                 };
                 ui.painter().rect_filled(bar_rect, 4.0, track);
                 if frac > 0.0 {
-                    let fill_rect = eframe::egui::Rect::from_min_size(
+                    let fill_rect = egui::Rect::from_min_size(
                         bar_rect.min,
-                        eframe::egui::vec2(bar_rect.width() * frac, bar_rect.height()),
+                        egui::vec2(bar_rect.width() * frac, bar_rect.height()),
                     );
                     ui.painter().rect_filled(fill_rect, 4.0, palette.accent);
                 }
@@ -907,7 +946,7 @@ fn backups_and_reset(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     });
 }
 
-fn font_section(ui: &mut Ui, cx: &mut PageContext<'_>) {
+fn font_section(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
     card(ui, cx.palette, |ui| {
         section_title(ui, cx.palette, "Font");
         ui.horizontal_wrapped(|ui| {
@@ -926,9 +965,9 @@ fn font_section(ui: &mut Ui, cx: &mut PageContext<'_>) {
             }
         });
         ui.add_space(6.0);
-        let sf_installed = crate::ui::fonts::is_sf_pro_installed(
-            &crate::ui::fonts::places(&cx.paths.fonts_dir),
-        );
+        let sf_installed = *state.sf_installed.get_or_insert_with(|| {
+            crate::ui::fonts::is_sf_pro_installed(&crate::ui::fonts::places(&cx.paths.fonts_dir))
+        });
         let sf = cx.sf_font_status;
         ui.horizontal_wrapped(|ui| {
             let btn_label = if sf.running {
@@ -938,7 +977,7 @@ fn font_section(ui: &mut Ui, cx: &mut PageContext<'_>) {
             } else {
                 "Download SF Pro"
             };
-            if ui.add_enabled(!sf.running, eframe::egui::Button::new(btn_label)).clicked() {
+            if ui.add_enabled(!sf.running, egui::Button::new(btn_label)).clicked() {
                 cx.actions.push(Action::DownloadSfProFonts);
             }
             if ui.button("Onboarding…").clicked() {

@@ -1,7 +1,7 @@
 //! Templates of whole kits, on the Templates page: naming rules, folders, NFO
 //! settings and images together, or only some of them.
 
-use eframe::egui::{RichText, ScrollArea, Ui};
+use egui::{RichText, ScrollArea, Ui};
 
 use super::{
     Action, PageContext, Uses, folder_builder, glass, nfo_editor,

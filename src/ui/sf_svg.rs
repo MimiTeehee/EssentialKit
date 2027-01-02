@@ -3,14 +3,14 @@
 //!
 //! Embeds official SF Symbol `.svg` glyph paths into the binary at compile time, rasterizes each
 //! symbol once on demand via `resvg` into a crisp 64×64 anti-aliased white-on-transparent GPU
-//! texture, and paints it dynamically tinted to any `eframe::egui::Color32` (with optional rotation for
+//! texture, and paints it dynamically tinted to any `egui::Color32` (with optional rotation for
 //! animated disclosure chevrons).
 
-use eframe::egui::{
+use egui::{
     Color32, ColorImage, Mesh, Painter, Pos2, Rect, Shape, TextureHandle, TextureOptions, Vec2,
 };
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SfSymbol {
@@ -406,44 +406,26 @@ pub fn rasterize_sf_symbol(sym: SfSymbol) -> Option<ColorImage> {
     rasterize_sf_symbol_px(sym, 36)
 }
 
-fn image_cache() -> &'static Mutex<HashMap<(SfSymbol, u32), ColorImage>> {
-    static CACHE: OnceLock<Mutex<HashMap<(SfSymbol, u32), ColorImage>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn cached_rasterize(sym: SfSymbol, tex_px: u32) -> Option<ColorImage> {
-    if let Ok(guard) = image_cache().lock()
-        && let Some(img) = guard.get(&(sym, tex_px))
-    {
-        return Some(img.clone());
-    }
-    let img = rasterize_sf_symbol_px(sym, tex_px)?;
-    if let Ok(mut guard) = image_cache().lock() {
-        guard.insert((sym, tex_px), img.clone());
-    }
-    Some(img)
-}
-
 #[derive(Clone, Default)]
 struct CtxTexCache(std::sync::Arc<Mutex<HashMap<(SfSymbol, u32), TextureHandle>>>);
 
-fn target_tex_px(ctx: &eframe::egui::Context, logical_side: f32) -> u32 {
+fn target_tex_px(ctx: &egui::Context, logical_side: f32) -> u32 {
     let phys = (logical_side * ctx.pixels_per_point()).round().clamp(10.0, 96.0) as u32;
     if phys <= 24 { phys } else { ((phys + 1) / 2) * 2 }
 }
 
 fn get_or_upload_texture(
-    ctx: &eframe::egui::Context,
+    ctx: &egui::Context,
     sym: SfSymbol,
     tex_px: u32,
-) -> Option<eframe::egui::TextureId> {
-    let cache_id = eframe::egui::Id::unique("essentialkit_sf_svg_cache");
+) -> Option<egui::TextureId> {
+    let cache_id = egui::Id::unique("essentialkit_sf_svg_cache");
     let cache = ctx.data_mut(|d| d.get_temp_mut_or_default::<CtxTexCache>(cache_id).clone());
     let mut guard = cache.0.lock().ok()?;
     if let Some(handle) = guard.get(&(sym, tex_px)) {
         return Some(handle.id());
     }
-    let img = cached_rasterize(sym, tex_px)?;
+    let img = rasterize_sf_symbol_px(sym, tex_px)?;
     let handle =
         ctx.load_texture(format!("sf_svg_{:?}_{}", sym, tex_px), img, TextureOptions::LINEAR);
     let id = handle.id();
@@ -485,7 +467,7 @@ pub fn paint_sf_rotated(p: &Painter, sym: SfSymbol, rect: Rect, color: Color32, 
         (rot(-half, half), Pos2::new(0.0, 1.0)),
     ];
     for (pos, uv) in corners {
-        mesh.vertices.push(eframe::egui::epaint::Vertex { pos, uv, color });
+        mesh.vertices.push(egui::epaint::Vertex { pos, uv, color });
     }
     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
     p.add(Shape::mesh(mesh));

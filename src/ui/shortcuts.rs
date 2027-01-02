@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use eframe::egui::{Context, Event, Grid, Id, Key, RichText, Ui};
+use egui::{Context, Event, Grid, Id, Key, RichText, Ui};
 
 use super::{
     PageContext,

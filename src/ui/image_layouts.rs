@@ -1,7 +1,7 @@
 //! The row of ready-made layouts for a folder's image, on every page that shows
 //! one and in the crop window.
 
-use eframe::egui::{
+use egui::{
     Align2, CursorIcon, FontId, Rect, RichText, Role, Sense, Stroke, StrokeKind, Ui, Vec2,
     WidgetInfo, vec2,
 };

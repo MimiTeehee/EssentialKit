@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
 };
 
-use eframe::egui::{
+use egui::{
     self, Align, Align2, Button, ComboBox, DragAndDrop, Event, FontId, Frame, Grid, Id, Key, Label,
     Layout, Margin, Modifiers, Panel, Rect, Response, RichText, Role, ScrollArea, Sense, Stroke,
     StrokeKind, TextEdit, Ui, WidgetInfo, pos2, vec2,

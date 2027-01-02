@@ -5,7 +5,7 @@
 //! a slightly different filename (via duration + BPM/Key cross-checking).
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     f64::consts::PI,
     ops::ControlFlow,
     path::{Path, PathBuf},
@@ -31,6 +31,106 @@ pub struct AudioAnalysis {
     pub key: Option<String>,
 }
 
+/// Reusable per-scan cache so each folder, audio header probe, mtime, and BPM/Key decode
+/// is performed at most once across an entire library scan.
+#[derive(Debug, Default)]
+pub struct ExportMatcherCache {
+    dir_audio: HashMap<String, Vec<(usize, PathBuf)>>,
+    dir_export_subdirs: HashMap<String, Vec<PathBuf>>,
+    mtimes: HashMap<String, i64>,
+    durations: HashMap<String, Option<u64>>,
+    analyses: HashMap<String, AudioAnalysis>,
+}
+
+impl ExportMatcherCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn dir_audio_files(&mut self, dir: &Path) -> Vec<(usize, PathBuf)> {
+        let key = path_key(dir);
+        if let Some(cached) = self.dir_audio.get(&key) {
+            return cached.clone();
+        }
+        let mut out = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(ext) = p.extension().and_then(|x| x.to_str()) else {
+                    continue;
+                };
+                if let Some(rank) =
+                    AUDIO_EXTS.iter().position(|allowed| ext.eq_ignore_ascii_case(allowed))
+                {
+                    out.push((rank, p));
+                }
+            }
+        }
+        self.dir_audio.insert(key, out.clone());
+        out
+    }
+
+    fn export_subdirs(&mut self, dir: &Path, skip_blocked: bool) -> Vec<PathBuf> {
+        let key = format!("{}:{skip_blocked}", path_key(dir));
+        if let Some(cached) = self.dir_export_subdirs.get(&key) {
+            return cached.clone();
+        }
+        let mut out = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                    if (!skip_blocked || !SKIP_DIRS.contains(&name.as_str()))
+                        && EXPORT_SUBDIRS.contains(&name.as_str())
+                    {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        self.dir_export_subdirs.insert(key, out.clone());
+        out
+    }
+
+    fn mtime_secs(&mut self, path: &Path) -> i64 {
+        let key = path_key(path);
+        if let Some(&cached) = self.mtimes.get(&key) {
+            return cached;
+        }
+        let mtime = file_mtime_secs(path);
+        self.mtimes.insert(key, mtime);
+        mtime
+    }
+
+    pub fn probe_duration_ms(&mut self, path: &Path) -> Option<u64> {
+        let key = path_key(path);
+        if let Some(&cached) = self.durations.get(&key) {
+            return cached;
+        }
+        let dur = audio_file::probe(path).ok().and_then(|info| info.duration_ms);
+        self.durations.insert(key, dur);
+        dur
+    }
+
+    pub fn analyze_audio(&mut self, path: &Path) -> AudioAnalysis {
+        let key = path_key(path);
+        if let Some(cached) = self.analyses.get(&key) {
+            return cached.clone();
+        }
+        let analysis = analyze_audio_file(path);
+        self.analyses.insert(key, analysis.clone());
+        analysis
+    }
+}
+
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
 /// Finds the best matching exported audio file for `project_path`.
 ///
 /// Tier 1: Exact or normalized filename stem match across the project folder,
@@ -45,10 +145,22 @@ pub fn find_matching_export(
     key: Option<&str>,
     midi_duration_secs: Option<f64>,
 ) -> Option<PathBuf> {
+    let mut cache = ExportMatcherCache::default();
+    find_matching_export_cached(project_path, bpm, key, midi_duration_secs, &mut cache)
+}
+
+/// Cached variant of [`find_matching_export`] backed by [`ExportMatcherCache`].
+pub fn find_matching_export_cached(
+    project_path: &Path,
+    bpm: Option<f64>,
+    key: Option<&str>,
+    midi_duration_secs: Option<f64>,
+    cache: &mut ExportMatcherCache,
+) -> Option<PathBuf> {
     let proj_stem = project_path.file_stem()?.to_str()?;
     let norm_proj = normalize_stem(proj_stem);
-    let proj_mtime = file_mtime_secs(project_path);
-    let candidates = collect_candidate_audio_files(project_path);
+    let proj_mtime = cache.mtime_secs(project_path);
+    let candidates = collect_candidate_audio_files(project_path, cache);
     if candidates.is_empty() {
         return None;
     }
@@ -67,7 +179,7 @@ pub fn find_matching_export(
             && normalize_stem(stem) == norm_proj
         {
             let same_dir = path.parent() == proj_parent;
-            let close_month = (file_mtime_secs(path) - proj_mtime).abs() <= 30 * 86_400;
+            let close_month = (cache.mtime_secs(path) - proj_mtime).abs() <= 30 * 86_400;
             if same_dir || norm_proj.len() >= 6 || close_month {
                 stem_matches.push((*rank + 10, path.clone()));
             }
@@ -84,15 +196,12 @@ pub fn find_matching_export(
 
     let mut dur_candidates: Vec<(f64, i64, usize, PathBuf)> = Vec::new();
     for (rank, path) in candidates {
-        let signed_dt = file_mtime_secs(&path) - proj_mtime;
+        let signed_dt = cache.mtime_secs(&path) - proj_mtime;
         // Reject audio exports edited more than 7 days away from the project file.
         if proj_mtime > 0 && signed_dt.abs() > 7 * 86_400 {
             continue;
         }
-        let Ok(info) = audio_file::probe(&path) else {
-            continue;
-        };
-        let Some(dur_ms) = info.duration_ms else {
+        let Some(dur_ms) = cache.probe_duration_ms(&path) else {
             continue;
         };
         let audio_dur = dur_ms as f64 / 1000.0;
@@ -147,7 +256,7 @@ pub fn find_matching_export(
 
         // Decode audio only if we still need BPM or Key confirmation
         if (!strict_bpm_matched && bpm.is_some()) || (!key_matched && key.is_some()) {
-            let analysis = analyze_audio_file(&path);
+            let analysis = cache.analyze_audio(&path);
             if !strict_bpm_matched
                 && let (Some(want), Some(got)) = (bpm, analysis.bpm)
             {
@@ -223,12 +332,15 @@ fn significant_tokens(stem: &str) -> HashSet<String> {
         .collect()
 }
 
-fn collect_candidate_audio_files(project_path: &Path) -> Vec<(usize, PathBuf)> {
+fn collect_candidate_audio_files(
+    project_path: &Path,
+    cache: &mut ExportMatcherCache,
+) -> Vec<(usize, PathBuf)> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut seen_dirs = HashSet::new();
     let mut push_dir = |d: PathBuf| {
         if d.is_dir() {
-            let k = d.to_string_lossy().to_lowercase();
+            let k = path_key(&d);
             if seen_dirs.insert(k) {
                 dirs.push(d);
             }
@@ -237,53 +349,21 @@ fn collect_candidate_audio_files(project_path: &Path) -> Vec<(usize, PathBuf)> {
 
     if let Some(parent) = project_path.parent() {
         push_dir(parent.to_path_buf());
-        if let Ok(entries) = std::fs::read_dir(parent) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-                    if EXPORT_SUBDIRS.contains(&name.as_str()) {
-                        push_dir(p);
-                    }
-                }
-            }
+        for sub in cache.export_subdirs(parent, false) {
+            push_dir(sub);
         }
         // Check grandparent layout (e.g. `2026/FLP/beat.flp` <-> `2026/beat.mp3` or `2026/MP3/`)
         if let Some(grand) = parent.parent() {
             push_dir(grand.to_path_buf());
-            if let Ok(entries) = std::fs::read_dir(grand) {
-                for e in entries.flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-                        if !SKIP_DIRS.contains(&name.as_str())
-                            && EXPORT_SUBDIRS.contains(&name.as_str())
-                        {
-                            push_dir(p);
-                        }
-                    }
-                }
+            for sub in cache.export_subdirs(grand, true) {
+                push_dir(sub);
             }
         }
     }
 
     let mut out = Vec::new();
     for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            let p = e.path();
-            if !p.is_file() {
-                continue;
-            }
-            let Some(ext) = p.extension().and_then(|x| x.to_str()) else {
-                continue;
-            };
-            if let Some(rank) = AUDIO_EXTS.iter().position(|allowed| ext.eq_ignore_ascii_case(allowed)) {
-                out.push((rank, p));
-            }
-        }
+        out.extend(cache.dir_audio_files(&dir));
     }
     out
 }

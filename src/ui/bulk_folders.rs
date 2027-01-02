@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use eframe::egui::{
+use egui::{
     Button, FontId, Label, Rect, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, Ui,
     WidgetInfo, pos2, vec2,
 };
@@ -139,7 +139,7 @@ fn mixed(
     });
 }
 
-const TILE: eframe::egui::Vec2 = vec2(104.0, 84.0);
+const TILE: egui::Vec2 = vec2(104.0, 84.0);
 
 fn images(
     ui: &mut Ui,
@@ -198,7 +198,7 @@ fn images(
             let clip = rect.shrink2(vec2(8.0, 0.0)).intersect(ui.clip_rect());
             ui.painter().with_clip_rect(clip).text(
                 pos2(rect.left() + 8.0, rect.bottom() - 14.0),
-                eframe::egui::Align2::LEFT_CENTER,
+                egui::Align2::LEFT_CENTER,
                 &image.name,
                 FontId::proportional(12.0),
                 color,

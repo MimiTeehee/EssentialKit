@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui;
+use egui;
 use serde_json::Value;
 
 pub const RELEASES_API_URL: &str =

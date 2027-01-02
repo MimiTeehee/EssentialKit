@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use eframe::egui::{
+use egui::{
     Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Id, Painter, Rect, pos2,
 };
 

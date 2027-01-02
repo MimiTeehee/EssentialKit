@@ -276,44 +276,78 @@ struct Plain {
     phase: f32,
     phase2: f32,
     filtered: f32,
+    env: f32,
+    env_mul: f32,
+    mod_env: f32,
+    mod_mul: f32,
+    bright: f32,
+    ctrl_countdown: u8,
 }
 
 impl Plain {
     fn new(wave: Wave, freq: f32) -> Self {
-        Self { wave, freq, phase: 0.0, phase2: 0.0, filtered: 0.0 }
+        let (env_mul, mod_mul) = match wave {
+            Wave::Click => (fade(38.0), fade(65.0)),
+            Wave::Pluck => (fade(3.4), fade(11.0)),
+            Wave::Bass => (fade(0.8), 1.0),
+            Wave::Bell => (fade(1.8), fade(5.0)),
+        };
+        Self {
+            wave,
+            freq,
+            phase: 0.0,
+            phase2: 0.0,
+            filtered: 0.0,
+            env: 1.0,
+            env_mul,
+            mod_env: 1.0,
+            mod_mul,
+            bright: 0.70,
+            ctrl_countdown: 0,
+        }
     }
 
-    fn next(&mut self, t: f32) -> f32 {
+    fn next(&mut self, _t: f32) -> f32 {
+        let env = self.env;
+        let mod_env = self.mod_env;
+        self.env = (self.env * self.env_mul).max(SILENCE);
+        self.mod_env = (self.mod_env * self.mod_mul).max(SILENCE);
+
         if matches!(self.wave, Wave::Click) {
             // Short woody tick for missing sampler files so rhythm stays audible.
-            let freq = self.freq * (1.0 + 2.2 * (-t * 65.0).exp());
+            let freq = self.freq * (1.0 + 2.2 * mod_env);
             advance(&mut self.phase, freq * SAMPLE_SECS);
-            return (self.phase * TAU).sin() * (-t * 38.0).exp() * 0.75;
+            return (self.phase * TAU).sin() * env * 0.75;
         }
         advance(&mut self.phase, self.freq * SAMPLE_SECS);
         let triangle = 4.0 * (self.phase - 0.5).abs() - 1.0;
         match self.wave {
             Wave::Pluck => {
                 // Bright plucked triangle + filtered sawtooth with snappy filter envelope
+                if self.ctrl_countdown == 0 {
+                    self.ctrl_countdown = 15;
+                    self.bright = 0.08 + 0.62 * mod_env;
+                } else {
+                    self.ctrl_countdown -= 1;
+                }
                 let raw = (2.0 * self.phase - 1.0) * 0.55 + triangle * 0.45;
-                let bright = 0.08 + 0.62 * (-t * 11.0).exp();
-                self.filtered += bright * (raw - self.filtered);
-                self.filtered * ((-t * 3.4).exp() * 0.8 + 0.2)
+                self.filtered += self.bright * (raw - self.filtered);
+                self.filtered * (env * 0.8 + 0.2)
             }
             Wave::Bass => {
                 // Punchy warm sub + soft saturated 2nd harmonic
                 let raw = ((self.phase * TAU).sin() * 0.85 + triangle * 0.35) * 1.35;
                 self.filtered += 0.22 * (raw - self.filtered);
-                (self.filtered * 1.25).tanh() * ((-t * 0.8).exp() * 0.35 + 0.65)
+                (self.filtered * 1.25).tanh() * (env * 0.35 + 0.65)
             }
             Wave::Bell | Wave::Click => {
                 // Shimmering FM bell
                 advance(&mut self.phase2, self.freq * 2.005 * SAMPLE_SECS);
-                let mod_index = 1.6 * (-t * 5.0).exp() + 0.15;
+                let mod_index = 1.6 * mod_env + 0.15;
                 let carrier = (self.phase * TAU + mod_index * (self.phase2 * TAU).sin()).sin();
                 // Half a sine for each turn is never negative: without its mean it has no offset.
                 let shimmer = ((self.phase * TAU * 0.5).sin() - FRAC_2_PI) * 0.25;
-                (carrier * 0.72 + shimmer) * ((-t * 1.8).exp() * 0.7 + 0.3)
+                (carrier * 0.72 + shimmer) * (env * 0.7 + 0.3)
             }
         }
     }
@@ -488,27 +522,44 @@ struct Keys {
     phase: f32,
     tine_phase: f32,
     tine_amt: f32,
+    tine_env: f32,
+    tine_mul: f32,
+    decay_env: f32,
+    decay_mul: f32,
 }
 
 impl Keys {
     fn new(freq: f32, velocity: f32) -> Self {
-        Self { freq, phase: 0.0, tine_phase: 0.0, tine_amt: 0.55 + 0.65 * velocity }
+        Self {
+            freq,
+            phase: 0.0,
+            tine_phase: 0.0,
+            tine_amt: 0.55 + 0.65 * velocity,
+            tine_env: 1.0,
+            tine_mul: fade(14.0),
+            decay_env: 1.0,
+            decay_mul: fade(1.15),
+        }
     }
 
     fn next(&mut self, t: f32) -> (f32, f32) {
         let step = self.freq * SAMPLE_SECS;
         advance(&mut self.phase, step);
         advance(&mut self.tine_phase, (self.freq * 7.0).min(12_000.0) * SAMPLE_SECS);
-        let body = (self.phase * TAU).sin() * 0.72 + (self.phase * TAU * 2.0).sin() * 0.22;
-        let tine = (self.tine_phase * TAU).sin() * (-t * 14.0).exp() * 0.16 * self.tine_amt;
-        let decay = (-t * 1.15).exp() * 0.55 + 0.45;
+        let (s1, c1) = (self.phase * TAU).sin_cos();
+        let body = s1 * 0.72 + (2.0 * s1 * c1) * 0.22;
+        let tine = (self.tine_phase * TAU).sin() * self.tine_env * 0.16 * self.tine_amt;
+        let decay = self.decay_env * 0.55 + 0.45;
+        self.tine_env = (self.tine_env * self.tine_mul).max(SILENCE);
+        self.decay_env = (self.decay_env * self.decay_mul).max(SILENCE);
         let pan_lfo = (t * 4.2 * TAU).sin() * 0.16;
         let sig = (body + tine) * decay * 0.85;
         (sig * (1.0 - pan_lfo), sig * (1.0 + pan_lfo))
     }
 }
 
-/// Hammond-style tonewheel organ: drawbars 1, 2, 3, 4, 6, 8 + subtle stereo rotary shimmer.
+/// Hammond-style tonewheel organ: drawbars 1, 2, 3, 4, 6, 8 computed via Chebyshev
+/// recurrence from a single `sin_cos()` + subtle stereo rotary shimmer.
 struct Organ {
     freq: f32,
     phase: f32,
@@ -521,14 +572,16 @@ impl Organ {
 
     fn next(&mut self, t: f32) -> (f32, f32) {
         advance(&mut self.phase, self.freq * SAMPLE_SECS);
-        let p = self.phase * TAU;
-        let s = (p.sin() * 0.42
-            + (p * 2.0).sin() * 0.26
-            + (p * 3.0).sin() * 0.18
-            + (p * 4.0).sin() * 0.10
-            + (p * 6.0).sin() * 0.06
-            + (p * 8.0).sin() * 0.04)
-            * 1.12;
+        let (s1, c1) = (self.phase * TAU).sin_cos();
+        let s2 = 2.0 * s1 * c1;
+        let c2 = 2.0 * c1 * c1 - 1.0;
+        let s3 = 2.0 * s2 * c1 - s1;
+        let c3 = 2.0 * c2 * c1 - c1;
+        let s4 = 2.0 * s2 * c2;
+        let c4 = 2.0 * c2 * c2 - 1.0;
+        let s6 = 2.0 * s3 * c3;
+        let s8 = 2.0 * s4 * c4;
+        let s = (s1 * 0.42 + s2 * 0.26 + s3 * 0.18 + s4 * 0.10 + s6 * 0.06 + s8 * 0.04) * 1.12;
         let rot = (t * 5.8 * TAU).sin() * 0.14;
         (s * (1.0 - rot), s * (1.0 + rot))
     }
@@ -540,52 +593,88 @@ struct Mallet {
     phase: f32,
     over_phase: f32,
     bright: f32,
+    body_env: f32,
+    body_mul: f32,
+    bar_env: f32,
+    bar_mul: f32,
+    knock_env: f32,
+    knock_mul: f32,
     noise: Noise,
 }
 
 impl Mallet {
     fn new(freq: f32, velocity: f32) -> Self {
-        Self { freq, phase: 0.0, over_phase: 0.0, bright: 0.4 + 0.5 * velocity, noise: Noise::new() }
+        Self {
+            freq,
+            phase: 0.0,
+            over_phase: 0.0,
+            bright: 0.4 + 0.5 * velocity,
+            body_env: 1.0,
+            body_mul: fade(3.6),
+            bar_env: 1.0,
+            bar_mul: fade(16.0),
+            knock_env: 1.0,
+            knock_mul: fade(95.0),
+            noise: Noise::new(),
+        }
     }
 
-    fn next(&mut self, t: f32) -> f32 {
+    fn next(&mut self, _t: f32) -> f32 {
         advance(&mut self.phase, self.freq * SAMPLE_SECS);
         advance(&mut self.over_phase, (self.freq * 3.98).min(13_000.0) * SAMPLE_SECS);
-        let body = (self.phase * TAU).sin() * (-t * 3.6).exp();
-        let bar = (self.over_phase * TAU).sin() * (-t * 16.0).exp() * 0.34 * self.bright;
-        let knock = self.noise.next() * (-t * 95.0).exp() * 0.12;
+        let body = (self.phase * TAU).sin() * self.body_env;
+        let bar = (self.over_phase * TAU).sin() * self.bar_env * 0.34 * self.bright;
+        let knock = self.noise.next() * self.knock_env * 0.12;
+        self.body_env = (self.body_env * self.body_mul).max(SILENCE);
+        self.bar_env = (self.bar_env * self.bar_mul).max(SILENCE);
+        self.knock_env = (self.knock_env * self.knock_mul).max(SILENCE);
         (body * 0.86 + bar + knock) * 1.05
     }
 }
 
-/// Warm brass / horns: detuned saw+pulse with swelling low-pass filter envelope.
+/// Warm brass / horns: detuned saw+pulse with swelling low-pass filter envelope (control-rate cutoff).
 struct Brass {
     left: Saw,
     right: Saw,
     filtered: [f32; 2],
     base_lp: f32,
     open_amt: f32,
+    lp_a: f32,
+    env: f32,
+    env_mul: f32,
+    ctrl_countdown: u8,
 }
 
 impl Brass {
     fn new(freq: f32, velocity: f32) -> Self {
         let step = freq * SAMPLE_SECS;
+        let base_lp = (freq * 1.8).clamp(450.0, 2600.0);
         Self {
             left: Saw { phase: 0.0, step: step * 0.9975 },
             right: Saw { phase: 0.41, step: step * 1.0025 },
             filtered: [0.0; 2],
-            base_lp: (freq * 1.8).clamp(450.0, 2600.0),
+            base_lp,
             open_amt: 0.55 + 0.45 * velocity,
+            lp_a: low_pass(base_lp),
+            env: 1.0,
+            env_mul: fade(1.4),
+            ctrl_countdown: 0,
         }
     }
 
     fn next(&mut self, t: f32) -> f32 {
+        if self.ctrl_countdown == 0 {
+            self.ctrl_countdown = 31;
+            let swell = (t / 0.065).min(1.0) * (self.env * 0.65 + 0.35);
+            let cutoff = (self.base_lp + 3600.0 * swell * self.open_amt).min(9500.0);
+            self.lp_a = low_pass(cutoff);
+        } else {
+            self.ctrl_countdown -= 1;
+        }
+        self.env = (self.env * self.env_mul).max(SILENCE);
         let raw = (self.left.next() + self.right.next()) * 0.48;
-        let swell = ((t / 0.065).min(1.0)) * ((-t * 1.4).exp() * 0.65 + 0.35);
-        let cutoff = (self.base_lp + 3600.0 * swell * self.open_amt).min(9500.0);
-        let a = low_pass(cutoff);
-        self.filtered[0] += a * (raw - self.filtered[0]);
-        self.filtered[1] += a * (self.filtered[0] - self.filtered[1]);
+        self.filtered[0] += self.lp_a * (raw - self.filtered[0]);
+        self.filtered[1] += self.lp_a * (self.filtered[0] - self.filtered[1]);
         self.filtered[1] * 1.65
     }
 }
@@ -595,12 +684,21 @@ struct Flute {
     freq: f32,
     phase: f32,
     breath_lp: f32,
+    chiff_env: f32,
+    chiff_mul: f32,
     noise: Noise,
 }
 
 impl Flute {
     fn new(freq: f32) -> Self {
-        Self { freq, phase: 0.0, breath_lp: 0.0, noise: Noise::new() }
+        Self {
+            freq,
+            phase: 0.0,
+            breath_lp: 0.0,
+            chiff_env: 1.0,
+            chiff_mul: fade(18.0),
+            noise: Noise::new(),
+        }
     }
 
     fn next(&mut self, t: f32) -> f32 {
@@ -610,10 +708,13 @@ impl Flute {
             0.0
         };
         advance(&mut self.phase, self.freq * (1.0 + vib) * SAMPLE_SECS);
-        let p = self.phase * TAU;
-        let tone = p.sin() * 0.78 + (p * 2.0).sin() * 0.18 + (p * 3.0).sin() * 0.06;
+        let (s1, c1) = (self.phase * TAU).sin_cos();
+        let s2 = 2.0 * s1 * c1;
+        let s3 = 2.0 * s2 * c1 - s1;
+        let tone = s1 * 0.78 + s2 * 0.18 + s3 * 0.06;
         self.breath_lp += 0.18 * (self.noise.next() - self.breath_lp);
-        let chiff = self.breath_lp * ((-t * 18.0).exp() * 0.16 + 0.03);
+        let chiff = self.breath_lp * (self.chiff_env * 0.16 + 0.03);
+        self.chiff_env = (self.chiff_env * self.chiff_mul).max(SILENCE);
         (tone + chiff) * 0.92
     }
 }
@@ -654,32 +755,43 @@ impl Choir {
     }
 }
 
-/// Lush detuned ambient stereo pad with gentle low-pass movement.
+/// Lush detuned ambient stereo pad with gentle low-pass movement (control-rate cutoff).
 struct Pad {
     a: Saw,
     b: Saw,
     c: Saw,
     lp: [f32; 4],
     base_hz: f32,
+    lp_a: f32,
+    ctrl_countdown: u8,
 }
 
 impl Pad {
     fn new(freq: f32) -> Self {
         let step = freq * SAMPLE_SECS;
+        let base_hz = (950.0 + freq * 1.4).min(3800.0);
         Self {
             a: Saw { phase: 0.0, step: step * 0.994 },
             b: Saw { phase: 0.33, step },
             c: Saw { phase: 0.67, step: step * 1.006 },
             lp: [0.0; 4],
-            base_hz: (950.0 + freq * 1.4).min(3800.0),
+            base_hz,
+            lp_a: low_pass(base_hz),
+            ctrl_countdown: 0,
         }
     }
 
     fn next(&mut self, t: f32) -> (f32, f32) {
+        if self.ctrl_countdown == 0 {
+            self.ctrl_countdown = 31;
+            self.lp_a = low_pass((self.base_hz + 600.0 * (t * 0.7 * TAU).sin()).max(320.0));
+        } else {
+            self.ctrl_countdown -= 1;
+        }
         let mid = self.b.next() * 0.55;
         let l = self.a.next() * 0.45 + mid;
         let r = self.c.next() * 0.45 + mid;
-        let a = low_pass((self.base_hz + 600.0 * (t * 0.7 * TAU).sin()).max(320.0));
+        let a = self.lp_a;
         self.lp[0] += a * (l - self.lp[0]);
         self.lp[1] += a * (self.lp[0] - self.lp[1]);
         self.lp[2] += a * (r - self.lp[2]);
@@ -692,18 +804,32 @@ impl Pad {
 struct Sub808 {
     freq: f32,
     phase: f32,
+    pitch_env: f32,
+    pitch_mul: f32,
+    amp_env: f32,
+    amp_mul: f32,
 }
 
 impl Sub808 {
     fn new(freq: f32) -> Self {
-        Self { freq: freq.clamp(28.0, 140.0), phase: 0.0 }
+        Self {
+            freq: freq.clamp(28.0, 140.0),
+            phase: 0.0,
+            pitch_env: 1.0,
+            pitch_mul: fade(36.0),
+            amp_env: 1.0,
+            amp_mul: fade(0.75),
+        }
     }
 
-    fn next(&mut self, t: f32) -> f32 {
-        let pitch_env = 1.0 + 1.85 * (-t * 36.0).exp();
-        advance(&mut self.phase, self.freq * pitch_env * SAMPLE_SECS);
+    fn next(&mut self, _t: f32) -> f32 {
+        let pitch = 1.0 + 1.85 * self.pitch_env;
+        let amp = self.amp_env * 0.3 + 0.7;
+        self.pitch_env = (self.pitch_env * self.pitch_mul).max(SILENCE);
+        self.amp_env = (self.amp_env * self.amp_mul).max(SILENCE);
+        advance(&mut self.phase, self.freq * pitch * SAMPLE_SECS);
         let raw = (self.phase * TAU).sin() * 1.32;
-        raw.tanh() * ((-t * 0.75).exp() * 0.3 + 0.7) * 0.9
+        raw.tanh() * amp * 0.9
     }
 }
 
@@ -943,6 +1069,10 @@ struct DrumHit {
     phases: [f32; 2],
     tone: f32,
     tone_fade: f32,
+    drop_env: f32,
+    drop_mul: f32,
+    noise_env: f32,
+    noise_mul: f32,
     rumble: f32,
     rumble_step: f32,
     filtered: f32,
@@ -961,6 +1091,10 @@ impl DrumHit {
             phases: [0.0; 2],
             tone: drum.tone.level,
             tone_fade: fade(drum.tone.fade),
+            drop_env: 1.0,
+            drop_mul: fade(drum.tone.drop_fade),
+            noise_env: 1.0,
+            noise_mul: fade(drum.noise.fade),
             rumble: 0.0,
             rumble_step: low_pass(drum.noise.from),
             filtered: 0.0,
@@ -973,7 +1107,8 @@ impl DrumHit {
         let Drum { tone, noise, .. } = &self.drum;
         let mut out = 0.0;
         if tone.level > 0.0 {
-            let hz = tone.hz * (1.0 + tone.drop * (-t * tone.drop_fade).exp());
+            let hz = tone.hz * (1.0 + tone.drop * self.drop_env);
+            self.drop_env = (self.drop_env * self.drop_mul).max(SILENCE);
             advance(&mut self.phases[0], hz * SAMPLE_SECS);
             advance(&mut self.phases[1], hz * tone.overtone * SAMPLE_SECS);
             let [low, high] = self.phases.map(|phase| (phase * TAU).sin());
@@ -984,8 +1119,14 @@ impl DrumHit {
             self.filtered += self.filter_step * (self.noise.next() - self.filtered);
             self.rumble += self.rumble_step * (self.filtered - self.rumble);
             // Three quick hits, and the last of them rings.
-            let since_hit = if noise.scattered && t < 0.03 { t % 0.01 * 8.0 } else { t };
-            out += (self.filtered - self.rumble) * noise.level * (-since_hit * noise.fade).exp();
+            let env = if noise.scattered && t < 0.03 {
+                (-(t % 0.01 * 8.0) * noise.fade).exp()
+            } else {
+                let e = self.noise_env;
+                self.noise_env = (self.noise_env * self.noise_mul).max(SILENCE);
+                e
+            };
+            out += (self.filtered - self.rumble) * noise.level * env;
         }
         out
     }

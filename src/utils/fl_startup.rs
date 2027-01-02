@@ -314,6 +314,17 @@ fn signal_stop_event() {
 }
 
 #[cfg(windows)]
+fn eq_utf16_ascii_ci(wide: &[u16], ascii_lower: &str) -> bool {
+    let bytes = ascii_lower.as_bytes();
+    if wide.len() != bytes.len() {
+        return false;
+    }
+    wide.iter()
+        .zip(bytes.iter())
+        .all(|(&w, &b)| w <= 0x7F && (w as u8).to_ascii_lowercase() == b)
+}
+
+#[cfg(windows)]
 fn is_fl_studio_running() -> bool {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
@@ -321,9 +332,19 @@ fn is_fl_studio_running() -> bool {
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
             TH32CS_SNAPPROCESS,
         },
+        UI::WindowsAndMessaging::FindWindowW,
     };
 
+    // Fast path: check FL Studio's main window class without taking a ToolHelp snapshot.
+    const FL_CLASS: &[u16] = &[
+        b'T' as u16, b'F' as u16, b'r' as u16, b'u' as u16, b'i' as u16, b't' as u16, b'y' as u16,
+        b'L' as u16, b'o' as u16, b'o' as u16, b'p' as u16, b's' as u16, b'M' as u16, b'a' as u16,
+        b'i' as u16, b'n' as u16, b'F' as u16, b'o' as u16, b'r' as u16, b'm' as u16, 0,
+    ];
     unsafe {
+        if !FindWindowW(FL_CLASS.as_ptr(), std::ptr::null()).is_null() {
+            return true;
+        }
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
             return false;
@@ -334,8 +355,11 @@ fn is_fl_studio_running() -> bool {
         if Process32FirstW(snap, &mut entry) != 0 {
             loop {
                 let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-                let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
-                if matches!(name.as_str(), "fl64.exe" | "fl.exe" | "fl64 (scaled).exe") {
+                let name = &entry.szExeFile[..len];
+                if eq_utf16_ascii_ci(name, "fl64.exe")
+                    || eq_utf16_ascii_ci(name, "fl.exe")
+                    || eq_utf16_ascii_ci(name, "fl64 (scaled).exe")
+                {
                     found = true;
                     break;
                 }

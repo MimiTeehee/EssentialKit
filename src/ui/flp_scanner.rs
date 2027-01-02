@@ -6,7 +6,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{
+use egui::{
     Align, ComboBox, Frame, Label, Layout, Margin, Panel, RichText, ScrollArea, Sense, TextEdit,
     Ui, vec2,
 };
@@ -52,11 +52,30 @@ impl StatusFilter {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FilterCacheKey {
+    result_rev: u64,
+    override_rev: u64,
+    min_projects: usize,
+    drums_only: bool,
+    split_edm_trap: bool,
+    style_filter: Option<DrumStyle>,
+    status_filter: StatusFilter,
+    category_filter: Option<String>,
+    query: String,
+}
+
 pub struct State {
     job: Option<ScanJob>,
     phase: String,
     progress: Option<(usize, usize)>,
     result: Option<AnalysisResult>,
+    result_rev: u64,
+    override_rev: u64,
+    cached_categories: BTreeSet<String>,
+    cached_summary_text: String,
+    cached_filter_key: Option<FilterCacheKey>,
+    cached_visible_indices: Vec<usize>,
     selected: HashSet<String>,
     focused: Option<String>,
     style_overrides: HashMap<String, DrumStyle>,
@@ -78,6 +97,12 @@ impl Default for State {
             phase: String::new(),
             progress: None,
             result: None,
+            result_rev: 0,
+            override_rev: 0,
+            cached_categories: BTreeSet::new(),
+            cached_summary_text: String::new(),
+            cached_filter_key: None,
+            cached_visible_indices: Vec::new(),
             selected: HashSet::new(),
             focused: None,
             style_overrides: HashMap::new(),
@@ -121,7 +146,7 @@ impl State {
     pub fn start_scan_with_settings(
         &mut self,
         settings: &crate::config::Settings,
-        ctx: &eframe::egui::Context,
+        ctx: &egui::Context,
     ) {
         let mut merged = settings.flp_scanner.clone();
         merged.flp_dirs = settings.effective_scanner_flp_dirs();
@@ -129,7 +154,7 @@ impl State {
         self.start_scan(&merged, ctx);
     }
 
-    pub fn start_scan(&mut self, cfg: &FlpScannerSettings, ctx: &eframe::egui::Context) {
+    pub fn start_scan(&mut self, cfg: &FlpScannerSettings, ctx: &egui::Context) {
         self.error = None;
         if cfg.flp_dirs.is_empty() {
             self.error = Some("Add at least one folder containing .flp projects first.".to_owned());
@@ -227,6 +252,26 @@ impl State {
                 {
                     self.focused = result.samples.first().map(|s| s.key.clone());
                 }
+                let mut cats: BTreeSet<String> = BTreeSet::new();
+                for s in &result.samples {
+                    cats.insert(s.category.clone());
+                }
+                let date_span = match (result.oldest_flp_date, result.newest_flp_date) {
+                    (Some(a), Some(b)) => format!(" · {a} – {b}"),
+                    _ => String::new(),
+                };
+                let skipped = if result.skipped_by_date > 0 {
+                    format!(" ({} outside date range)", result.skipped_by_date)
+                } else {
+                    String::new()
+                };
+                self.cached_summary_text = format!(
+                    "{}/{} projects parsed{skipped}{date_span} · {} indexed audio files",
+                    result.parsed_flps, result.total_flps_found, result.indexed_audio_files
+                );
+                self.cached_categories = cats;
+                self.result_rev = self.result_rev.wrapping_add(1);
+                self.cached_filter_key = None;
                 self.result = Some(result);
                 return true;
             }
@@ -621,7 +666,7 @@ fn advanced_options(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>) {
                     .desired_width(150.0),
             );
             let add_clicked = ui.button("Add").clicked()
-                || (resp.lost_focus() && ui.input(|i| i.key_pressed(eframe::egui::Key::Enter)));
+                || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
             if add_clicked {
                 let kw = state.edm_keyword_draft.trim().to_owned();
                 if !kw.is_empty()
@@ -647,33 +692,14 @@ fn results_panel(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, split
     let palette = cx.palette;
     let min_projects = cx.settings.flp_scanner.min_projects;
 
-    // Summary line
-    let (summary_text, failed_count, categories) = {
-        let Some(result) = &state.result else {
-            return;
-        };
-        let mut cats: BTreeSet<String> = BTreeSet::new();
-        for s in &result.samples {
-            cats.insert(s.category.clone());
-        }
-        let date_span = match (result.oldest_flp_date, result.newest_flp_date) {
-            (Some(a), Some(b)) => format!(" · {a} – {b}"),
-            _ => String::new(),
-        };
-        let skipped = if result.skipped_by_date > 0 {
-            format!(" ({} outside date range)", result.skipped_by_date)
-        } else {
-            String::new()
-        };
-        let text = format!(
-            "{}/{} projects parsed{skipped}{date_span} · {} indexed audio files",
-            result.parsed_flps, result.total_flps_found, result.indexed_audio_files
-        );
-        (text, result.failed_flps.len(), cats)
+    // Cached summary line & categories
+    let failed_count = match &state.result {
+        Some(result) => result.failed_flps.len(),
+        None => return,
     };
 
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(summary_text).small().color(palette.muted));
+        ui.label(RichText::new(&state.cached_summary_text).small().color(palette.muted));
         if failed_count > 0 {
             ui.label(
                 RichText::new(format!("· {failed_count} unreadable .flp skipped"))
@@ -690,7 +716,7 @@ fn results_panel(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, split
         ui.spacing_mut().item_spacing.x = 6.0;
         theme::draw_search_pill(
             ui,
-            eframe::egui::Id::unique("flp_scanner_search"),
+            egui::Id::unique("flp_scanner_search"),
             &mut state.search,
             "Filter samples or projects",
             185.0,
@@ -707,7 +733,7 @@ fn results_panel(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, split
             };
             if let Some(clicked) = theme::draw_segmented_glass_tabs(
                 ui,
-                eframe::egui::Id::unique("flp_scanner_style_tabs"),
+                egui::Id::unique("flp_scanner_style_tabs"),
                 &["All", "Trap", "EDM"],
                 st_idx,
                 160.0,
@@ -736,20 +762,32 @@ fn results_panel(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, split
             ui,
             |ui| {
                 choice(ui, &mut state.category_filter, None, "All categories");
-                for cat in &categories {
+                for cat in &state.cached_categories {
                     choice(ui, &mut state.category_filter, Some(cat.clone()), cat);
                 }
             },
         );
     });
 
-    // Compute visible indices without cloning SampleStats
+    // Compute visible indices only when result, overrides, or filters change
     let query = state.search.trim().to_lowercase();
-    let visible_indices: Vec<usize> = {
+    let filter_key = FilterCacheKey {
+        result_rev: state.result_rev,
+        override_rev: state.override_rev,
+        min_projects,
+        drums_only: state.drums_only,
+        split_edm_trap,
+        style_filter: state.style_filter,
+        status_filter: state.status_filter,
+        category_filter: state.category_filter.clone(),
+        query,
+    };
+    if state.cached_filter_key.as_ref() != Some(&filter_key) {
         let Some(result) = &state.result else {
             return;
         };
-        result
+        let q = filter_key.query.as_str();
+        let next_visible: Vec<usize> = result
             .samples
             .iter()
             .enumerate()
@@ -780,10 +818,10 @@ fn results_panel(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, split
                 if !status_ok {
                     return false;
                 }
-                if !query.is_empty() {
-                    let hit_name = s.filename.to_lowercase().contains(&query);
-                    let hit_cat = s.category.to_lowercase().contains(&query);
-                    let hit_proj = s.projects.iter().any(|p| p.to_lowercase().contains(&query));
+                if !q.is_empty() {
+                    let hit_name = s.filename.to_lowercase().contains(q);
+                    let hit_cat = s.category.to_lowercase().contains(q);
+                    let hit_proj = s.projects.iter().any(|p| p.to_lowercase().contains(q));
                     if !hit_name && !hit_cat && !hit_proj {
                         return false;
                     }
@@ -791,19 +829,21 @@ fn results_panel(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, split
                 true
             })
             .map(|(i, _)| i)
-            .collect()
-    };
+            .collect();
+        state.cached_visible_indices = next_visible;
+        state.cached_filter_key = Some(filter_key);
+    }
 
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(format!("Showing {} sample(s)", visible_indices.len()))
+            RichText::new(format!("Showing {} sample(s)", state.cached_visible_indices.len()))
                 .small()
                 .color(palette.muted),
         );
         if ui.small_button("Select all found").clicked()
             && let Some(result) = &state.result
         {
-            for &idx in &visible_indices {
+            for &idx in &state.cached_visible_indices {
                 let s = &result.samples[idx];
                 if state.effective_path(s).is_some() {
                     state.selected.insert(s.key.clone());
@@ -818,7 +858,7 @@ fn results_panel(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, split
     ui.separator();
 
     let row_height = 36.0;
-    let total_rows = visible_indices.len();
+    let total_rows = state.cached_visible_indices.len();
     ScrollArea::vertical().id_salt("flp_ranked_rows").auto_shrink(false).show_rows(
         ui,
         row_height,
@@ -828,7 +868,7 @@ fn results_panel(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, split
                 return;
             };
             for row_pos in range {
-                let sample_idx = visible_indices[row_pos];
+                let sample_idx = state.cached_visible_indices[row_pos];
                 let sample = &result.samples[sample_idx];
                 let preview_id = -(sample_idx as i64 + 1);
                 let focused = state.focused.as_deref() == Some(sample.key.as_str());
@@ -848,7 +888,7 @@ fn results_panel(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, split
                 }
 
                 ui.scope_builder(
-                    eframe::egui::UiBuilder::new().max_rect(row_rect.shrink2(vec2(8.0, 2.0))),
+                    egui::UiBuilder::new().max_rect(row_rect.shrink2(vec2(8.0, 2.0))),
                     |ui| {
                         ui.horizontal_centered(|ui| {
                             // Selection checkbox
@@ -1024,6 +1064,7 @@ fn inspector_panel(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, spl
                 let target = style.toggled();
                 if ui.button(format!("Move to {}", target.as_str())).clicked() {
                     state.style_overrides.insert(sample.key.clone(), target);
+                    state.override_rev = state.override_rev.wrapping_add(1);
                 }
             });
         }
@@ -1049,6 +1090,7 @@ fn inspector_panel(state: &mut State, ui: &mut Ui, cx: &mut PageContext<'_>, spl
                     if ui.radio(is_chosen, cand.display().to_string()).clicked() {
                         state.ambiguity_picks.insert(sample.key.clone(), cand.clone());
                         state.selected.insert(sample.key.clone());
+                        state.override_rev = state.override_rev.wrapping_add(1);
                     }
                 });
             }

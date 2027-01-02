@@ -1,7 +1,7 @@
 //! Places on a page where an image file from File Explorer can be dropped on a
 //! folder. Pages mark them while they draw, and the shell looks them up.
 
-use eframe::egui::{Context, Id, Pos2, Rect, Ui};
+use egui::{Context, Id, Pos2, Rect, Ui};
 
 use crate::utils::pointer;
 

@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::{Align, Button, Context, Label, Layout, RichText, ScrollArea};
+use egui::{Align, Button, Context, Label, Layout, RichText, ScrollArea};
 
 use super::{
     Action,

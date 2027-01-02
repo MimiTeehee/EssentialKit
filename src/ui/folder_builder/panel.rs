@@ -4,7 +4,7 @@
 
 use std::{collections::HashSet, sync::Arc};
 
-use eframe::egui::{
+use egui::{
     self, Align, Align2, Button, Color32, FontId, Layout, Pos2, Rect, Response, Role, ScrollArea,
     Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };

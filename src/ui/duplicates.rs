@@ -2,7 +2,7 @@
 
 use std::{cmp::Reverse, collections::HashSet};
 
-use eframe::egui::{Align, Context, Label, Layout, RichText, ScrollArea, Sense, Ui, vec2};
+use egui::{Align, Context, Label, Layout, RichText, ScrollArea, Sense, Ui, vec2};
 
 use super::{
     Action, PageContext,
@@ -338,7 +338,7 @@ fn sample_row(
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             let mut on = ticked.contains(&sample.id);
             let origin = &sample.info.origin;
-            ui.style_mut().wrap_mode = Some(eframe::egui::TextWrapMode::Truncate);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             if checkbox(ui, &mut on, &sample.info.name).on_hover_text(origin).changed() {
                 if on {
                     ticked.insert(sample.id);

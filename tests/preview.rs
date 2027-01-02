@@ -3,7 +3,7 @@
 
 use std::{fs, path::Path};
 
-use eframe::egui::{Event, Key, Modifiers, PointerButton, Role, Vec2, vec2};
+use egui::{Event, Key, Modifiers, PointerButton, Role, Vec2, vec2};
 use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Serialize, de::DeserializeOwned};
 
-use eframe::egui::{Frame, Key, Margin, RichText, ScrollArea, TextEdit, Ui};
+use egui::{Frame, Key, Margin, RichText, ScrollArea, TextEdit, Ui};
 
 use super::{
     Action, PageContext, folder_builder, folder_templates, glass, kit_templates, nfo_editor,

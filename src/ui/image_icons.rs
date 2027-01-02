@@ -1,7 +1,7 @@
 //! Small icons for working with images, drawn as vectors, and the button that
 //! holds one.
 
-use eframe::egui::{
+use egui::{
     Color32, CursorIcon, Painter, Pos2, Rect, Response, Role, Sense, Shape, Stroke, StrokeKind, Ui,
     WidgetInfo, pos2, vec2,
 };

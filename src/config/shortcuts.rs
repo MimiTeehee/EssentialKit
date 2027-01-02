@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
-use eframe::egui::{Key, Modifiers};
+use egui::{Key, Modifiers};
 use serde::{Deserialize, Serialize};
 
 use crate::core::module::Module;

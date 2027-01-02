@@ -1,6 +1,6 @@
 //! Saved NFO settings, on the Templates page.
 
-use eframe::egui::{RichText, ScrollArea, Ui};
+use egui::{RichText, ScrollArea, Ui};
 
 use super::{
     Action, PageContext, glass, nfo_editor,

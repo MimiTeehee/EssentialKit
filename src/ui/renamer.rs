@@ -7,7 +7,7 @@ use std::{
     sync::mpsc::{Receiver, TryRecvError, channel},
 };
 
-use eframe::egui::{
+use egui::{
     self, Align, Button, Color32, CursorIcon, Frame, Key, Label, Layout, Margin, Panel, Popup,
     PopupCloseBehavior, RichText, Role, ScrollArea, Sense, Spinner, Stroke, StrokeKind, TextEdit,
     Ui, WidgetInfo, pos2, vec2,
@@ -837,7 +837,7 @@ fn table(
                     }
                     if playing {
                         let sq =
-                            eframe::egui::Rect::from_center_size(btn_r.center(), vec2(8.0, 8.0));
+                            egui::Rect::from_center_size(btn_r.center(), vec2(8.0, 8.0));
                         theme::paint_squircle_filled(ui.painter(), sq, 2.0, palette.live);
                     } else {
                         theme::draw_sf(

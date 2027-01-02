@@ -10,7 +10,7 @@
 //!   modal dialogs (`overlay_shape`), and floating zoom/transport capsules (`paint_pill`)
 //!   refracting live framebuffer pixels (`GlassBackdrop::Framebuffer`). Never calls `mark`.
 
-use eframe::egui::{
+use egui::{
     CentralPanel, Color32, CornerRadius, Frame, Id, InnerResponse, Margin, Painter, Panel, Pos2,
     Rect, Shape, Stroke, StrokeKind, Ui, pos2, vec2,
 };
@@ -58,7 +58,7 @@ pub fn mark(ui: &Ui, rect: Rect) {
 }
 
 /// The sheets that were drawn last.
-pub fn sheets(ctx: &eframe::egui::Context) -> Vec<Rect> {
+pub fn sheets(ctx: &egui::Context) -> Vec<Rect> {
     ctx.data(|data| data.get_temp::<Marks>(Id::unique("sheets"))).unwrap_or_default().1
 }
 
@@ -287,7 +287,7 @@ pub fn row(
     painter: &Painter,
     palette: Palette,
     rect: Rect,
-    response: &eframe::egui::Response,
+    response: &egui::Response,
     selected: bool,
 ) {
     if selected {

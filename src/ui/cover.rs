@@ -1,7 +1,7 @@
 //! The cover of the kit in the sidebar, and the window to choose it in. The
 //! cover is the image of the kit itself, which FL Studio shows with it.
 
-use eframe::egui::{
+use egui::{
     Align, Align2, CursorIcon, FontId, Frame, Label, Layout, Margin, Popup, Response, RichText,
     Role, ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo, vec2,
 };
@@ -20,7 +20,7 @@ use crate::{
     database::models::Image,
 };
 
-const TILE: eframe::egui::Vec2 = vec2(128.0, 104.0);
+const TILE: egui::Vec2 = vec2(128.0, 104.0);
 
 /// What [`sidebar`] needs, with a picture that is large enough to judge.
 pub const SIDEBAR_HEIGHT: f32 = 240.0;
@@ -304,7 +304,7 @@ fn tile(
     palette: Palette,
     name: &str,
     selected: bool,
-    paint: impl FnOnce(&mut Ui, eframe::egui::Rect),
+    paint: impl FnOnce(&mut Ui, egui::Rect),
 ) -> bool {
     let (rect, response) = ui.allocate_exact_size(TILE, Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, name));

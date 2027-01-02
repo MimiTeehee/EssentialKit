@@ -319,7 +319,7 @@ fn broadcast_font_change() {
     }
 }
 
-use eframe::egui::{Context, FontData, FontDefinitions, FontFamily, FontTweak};
+use egui::{Context, FontData, FontDefinitions, FontFamily, FontTweak};
 
 use super::{icon_font, theme::strong_family};
 

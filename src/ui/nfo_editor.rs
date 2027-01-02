@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{
+use egui::{
     Align2, Button, CentralPanel, CollapsingHeader, Color32, DragValue, FontId, Frame, Image,
     Margin, Panel, Rect, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, TextEdit,
     TextureHandle, Ui, Vec2, WidgetInfo, pos2, vec2,

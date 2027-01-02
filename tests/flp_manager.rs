@@ -8,10 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::{
-    App as _,
-    egui::{DroppedFile, Event, Key, Modifiers, PointerButton, Role, vec2},
-};
+use egui::{DroppedFile, Event, Key, Modifiers, PointerButton, Role, vec2};
+use essentialkit::ui::d3d11_backend::D3d11App as _;
 use egui_kittest::{Harness, kittest::Queryable};
 use essentialkit::{
     app::RumbleApp,
@@ -219,7 +217,7 @@ fn projects_of_any_daw_are_tracked_and_kept() {
     fill(&mut harness, Role::MultilineTextInput, "Notes", "Ask Mia for vocals");
 
     // Closed right after typing.
-    harness.state_mut().on_exit(None);
+    harness.state_mut().on_exit();
     drop(harness);
 
     let mut harness = launch(&data, [1280.0, 800.0]);
@@ -361,7 +359,7 @@ fn folders_come_from_the_scanner_and_broken_notes_are_reported() {
     harness.run_steps(3);
     harness.get_by_label_contains("Your project notes were not saved");
     fs::remove_dir(&file).unwrap();
-    harness.state_mut().on_exit(None);
+    harness.state_mut().on_exit();
     drop(harness);
     let harness = launch(&data, [1280.0, 800.0]);
     assert_eq!(project(&harness, "Opener").phase, Phase::Mixing);

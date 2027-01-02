@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{
+use egui::{
     Context, Label, Panel, ProgressBar, RichText, ScrollArea, Spinner, TextStyle, Ui,
 };
 
@@ -238,7 +238,7 @@ impl What {
         }
     }
 
-    fn color(self, palette: Palette) -> eframe::egui::Color32 {
+    fn color(self, palette: Palette) -> egui::Color32 {
         match self {
             Self::Add => palette.live,
             Self::Move => palette.accent,
@@ -321,7 +321,7 @@ fn list(ui: &mut Ui, palette: Palette, changes: &[Change]) {
             for change in &changes[rows] {
                 ui.horizontal(|ui| {
                     let what = RichText::new(change.what.name()).color(change.what.color(palette));
-                    let size = eframe::egui::vec2(66.0, height);
+                    let size = egui::vec2(66.0, height);
                     ui.allocate_ui_with_layout(size, *ui.layout(), |ui| {
                         ui.set_min_width(size.x);
                         ui.label(what);

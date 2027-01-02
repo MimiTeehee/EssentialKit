@@ -124,6 +124,7 @@ pub struct Library {
     store: Store,
     categories: Vec<Category>,
     samples: Vec<Sample>,
+    sample_index: HashMap<i64, usize>,
     missing: HashSet<i64>,
     renames: Vec<RenameBatch>,
     naming: Option<Naming>,
@@ -206,10 +207,14 @@ impl Library {
         });
         let edited = kit_edit::stored(store.setting(kit_edit::KEY)?);
         let last_sample = edited.as_ref().map_or(0, EditedKit::last_sample);
+        let samples = store.samples()?;
+        let sample_index: HashMap<i64, usize> =
+            samples.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
         let mut library = Self {
             name: project_name(&folder),
             categories: store.categories()?,
-            samples: store.samples()?,
+            samples,
+            sample_index,
             missing: HashSet::new(),
             renames: store.renames()?,
             naming,
@@ -279,7 +284,15 @@ impl Library {
     }
 
     pub fn sample(&self, id: i64) -> Option<&Sample> {
-        self.samples.iter().find(|sample| sample.id == id)
+        self.sample_index.get(&id).and_then(|&idx| self.samples.get(idx))
+    }
+
+    fn rebuild_sample_index(&mut self) {
+        self.sample_index.clear();
+        self.sample_index.reserve(self.samples.len());
+        for (idx, sample) in self.samples.iter().enumerate() {
+            self.sample_index.insert(sample.id, idx);
+        }
     }
 
     pub fn path_of(&self, sample: &Sample) -> PathBuf {
@@ -324,6 +337,10 @@ impl Library {
         let stored = self.store.insert_samples(samples, self.last_sample)?;
         let count = stored.len();
         self.last_sample = stored.last().map_or(self.last_sample, |sample| sample.id);
+        let base = self.samples.len();
+        for (offset, sample) in stored.iter().enumerate() {
+            self.sample_index.insert(sample.id, base + offset);
+        }
         self.samples.extend(stored);
         self.revision += 1;
         Ok(count)
@@ -410,6 +427,7 @@ impl Library {
     pub fn remove_samples(&mut self, ids: &HashSet<i64>) -> Result<()> {
         self.store.remove_samples(&ids.iter().copied().collect::<Vec<_>>())?;
         self.samples.retain(|sample| !ids.contains(&sample.id));
+        self.rebuild_sample_index();
         self.missing.retain(|id| !ids.contains(id));
         self.forget_trims(ids, None)?;
         self.tidy_structure();

@@ -4,7 +4,7 @@
 //! Nothing here knows how a color is written in the file. That is up to
 //! [`Nfo::set_color`].
 
-use eframe::egui::{
+use egui::{
     Align2, Button, Color32, CornerRadius, FontId, Margin, Mesh, Rect, RichText, Role, Sense,
     Shape, Stroke, StrokeKind, TextEdit, Ui, WidgetInfo, pos2, vec2,
 };

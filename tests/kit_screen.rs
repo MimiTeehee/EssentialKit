@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeMap, fs, path::Path, time::Duration};
 
-use eframe::egui::{Modifiers, Rect, Role};
+use egui::{Modifiers, Rect, Role};
 use egui_kittest::{Harness, kittest::Queryable};
 use essentialkit::{
     app::RumbleApp,
@@ -102,19 +102,19 @@ fn files(folder: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 /// The one row of the tree, not of the preview.
-fn folder(app: &App, name: &str) -> eframe::egui::Pos2 {
+fn folder(app: &App, name: &str) -> egui::Pos2 {
     let rows = app.get_all_by_label_contains(name);
     rows.map(|row| row.rect().center()).min_by(|a, b| a.x.total_cmp(&b.x)).unwrap()
 }
 
-fn click_at(app: &mut App, at: eframe::egui::Pos2, modifiers: Modifiers) {
+fn click_at(app: &mut App, at: egui::Pos2, modifiers: Modifiers) {
     app.hover_at(at);
     app.run_steps(1);
     for pressed in [true, false] {
         app.event_modifiers(
-            eframe::egui::Event::PointerButton {
+            egui::Event::PointerButton {
                 pos: at,
-                button: eframe::egui::PointerButton::Primary,
+                button: egui::PointerButton::Primary,
                 pressed,
                 modifiers,
             },
@@ -279,7 +279,7 @@ fn clicking_a_sample_in_kit_studio_auditions_it() {
     assert_eq!(app.state().audio().player.sample(), Some(sample_id));
 
     // Shift+Space stops audition playback.
-    app.key_press_modifiers(Modifiers::SHIFT, eframe::egui::Key::Space);
+    app.key_press_modifiers(Modifiers::SHIFT, egui::Key::Space);
     app.run_steps(4);
     assert_eq!(
         app.state().audio().player.status(),

@@ -1,6 +1,6 @@
 //! Module icons powered by Apple SF Symbols (`sf_svg`) to match OpenSound & OpenExplorer.
 
-use eframe::egui::{Color32, Painter, Rect, pos2};
+use egui::{Color32, Painter, Rect, pos2};
 
 use super::sf_svg::{SfSymbol, paint_sf};
 use crate::core::module::Module;

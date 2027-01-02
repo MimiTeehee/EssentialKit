@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{
+use egui::{
     DroppedFile, Event, Key, Modifiers, PointerButton, Pos2, Rect, Role, Vec2, vec2,
 };
 use egui_kittest::{

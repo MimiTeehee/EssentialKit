@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use eframe::egui::{
+use egui::{
     Align, Context, CursorIcon, FontId, Frame, Id, Key, Label, Layout, Margin, Panel, Pos2, Rect,
     Response, RichText, Role, ScrollArea, Sense, TextEdit, Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
@@ -163,6 +163,10 @@ impl State {
 
     pub fn projects(&self) -> &[Project] {
         self.projects.all()
+    }
+
+    pub fn projects_revision(&self) -> u64 {
+        self.projects.revision()
     }
 
     pub fn view(&self) -> View {
@@ -569,8 +573,7 @@ impl State {
     }
 
     fn place(&self, path: &Path) -> Option<usize> {
-        let wanted = key(path);
-        self.projects().iter().position(|project| key(&project.path) == wanted)
+        self.projects.index_of(path)
     }
 
     fn selected(&self) -> Option<(usize, Project)> {
@@ -690,6 +693,7 @@ impl State {
 
     fn stop_inline_playback(&mut self, audio: &mut player::Audio) {
         self.inline_load_job = None;
+        self.inline_loaded = None;
         self.inline_seek_secs = None;
         self.inline_error = None;
         self.playing_project = None;
@@ -793,9 +797,15 @@ fn start_inline_play(
     start_secs: f64,
     autoplay: bool,
 ) {
-    let Some(project) = state.projects().get(index).cloned() else { return };
+    let Some(mut project) = state.projects().get(index).cloned() else { return };
     if !is_there(state, cx, index, &project.path) {
         return;
+    }
+    project.refresh_audio_cache();
+    let prev_linked = state.projects().get(index).is_some_and(|p| p.linked_audio_exists);
+    let prev_any = state.projects().get(index).is_some_and(|p| p.audio_export_exists);
+    if project.linked_audio_exists != prev_linked || project.audio_export_exists != prev_any {
+        state.change(index, |p| p.refresh_audio_cache());
     }
     let audio_path = project.audio_export().map(Path::to_path_buf);
     let can_audio = audio_path.is_some();
