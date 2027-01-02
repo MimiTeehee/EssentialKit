@@ -177,10 +177,8 @@ struct RunningBackup {
 impl RumbleApp {
     pub fn new(ctx: &Context, paths: AppPaths, loaded: LoadedSettings, output: Output) -> Self {
         let font_places = fonts::places(&paths.fonts_dir);
-        let font = fonts::install(ctx, &font_places);
-        let onboarding_open = matches!(output, Output::System)
-            && !loaded.settings.onboarding_completed
-            && !fonts::is_sf_pro_installed(&font_places);
+        let font = fonts::install(ctx, &font_places, &loaded.settings.ui_font);
+        let onboarding_open = false;
         // The scale lives in settings; egui's own zoom keys would bypass it.
         ctx.options_mut(|options| options.zoom_with_keyboard = false);
 
@@ -851,6 +849,13 @@ impl RumbleApp {
             }
             Action::CancelUpdateDownload => self.updater.cancel(),
             Action::DownloadSfProFonts => self.sf_fonts.start(ctx),
+            Action::ReloadFonts => {
+                self.font = fonts::install(
+                    ctx,
+                    &fonts::places(&self.paths.fonts_dir),
+                    &self.settings.ui_font,
+                );
+            }
             Action::OpenOnboarding => self.onboarding_open = true,
             Action::OpenExternalUrl(url) => crate::utils::updater::open_url(&url),
         }
@@ -2406,7 +2411,11 @@ impl RumbleApp {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
         if self.sf_fonts.take_needs_reload() {
-            self.font = fonts::install(&ctx, &fonts::places(&self.paths.fonts_dir));
+            self.font = fonts::install(
+                &ctx,
+                &fonts::places(&self.paths.fonts_dir),
+                &self.settings.ui_font,
+            );
             self.report("Installed Apple SF Pro fonts.");
         }
         if self.applied_shortcuts.as_ref() != Some(&self.settings.shortcuts) {

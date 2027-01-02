@@ -169,6 +169,40 @@ fn appearance_and_startup(ui: &mut Ui, cx: &mut PageContext<'_>) {
                 .response
                 .labelled_by(scale_label.id);
             ui.end_row();
+
+            let font_label = ui.label("UI Font");
+            let font_places = crate::ui::fonts::places(&cx.paths.fonts_dir);
+            let cur_font = if cx.settings.ui_font.trim().is_empty() {
+                "Auto (System)".to_owned()
+            } else {
+                cx.settings.ui_font.clone()
+            };
+            ui.horizontal(|ui| {
+                ComboBox::from_id_salt("settings_ui_font_combo")
+                    .width(220.0)
+                    .selected_text(cur_font)
+                    .show_ui(ui, |ui| {
+                        let is_auto = cx.settings.ui_font.trim().is_empty();
+                        if ui.selectable_label(is_auto, "Auto (System)").clicked() && !is_auto {
+                            cx.settings.ui_font.clear();
+                            cx.actions.push(Action::ReloadFonts);
+                        }
+                        for fname in crate::ui::fonts::list_installed_system_fonts(&font_places) {
+                            let is_sel = cx.settings.ui_font.eq_ignore_ascii_case(&fname);
+                            if ui.selectable_label(is_sel, &fname).clicked() && !is_sel {
+                                cx.settings.ui_font = fname;
+                                cx.actions.push(Action::ReloadFonts);
+                            }
+                        }
+                    })
+                    .response
+                    .labelled_by(font_label.id);
+                if !cx.settings.ui_font.trim().is_empty() && ui.button("Reset").clicked() {
+                    cx.settings.ui_font.clear();
+                    cx.actions.push(Action::ReloadFonts);
+                }
+            });
+            ui.end_row();
         });
         ui.add_space(4.0);
         theme::draw_pill_toggle(

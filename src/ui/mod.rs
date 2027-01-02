@@ -191,6 +191,8 @@ pub enum Action {
     CancelUpdateDownload,
     /// Download and install Apple SF Pro fonts from GitHub.
     DownloadSfProFonts,
+    /// Reload UI fonts immediately after the user picks a different font.
+    ReloadFonts,
     /// Re-open the first-run onboarding modal.
     OpenOnboarding,
     /// Open an external `https://` URL in the default browser.

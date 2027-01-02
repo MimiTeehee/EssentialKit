@@ -328,18 +328,7 @@ const TEXT: [&str; 7] = ["regular", "book", "", "light", "extralight", "bold", "
 /// Weights for headings and selected items, the best first.
 const STRONG: [&str; 6] = ["bold", "extrabold", "heavy", "black", "regular", ""];
 
-/// Windows fallback fonts for CJK, aesthetic Unicode punctuation, and symbols
-/// (matching OpenSound & OpenExplorer; Hiragino Sans GB leads for Japanese).
-const FALLBACKS: [&str; 6] = [
-    "hiragino-sans-gb.otf",
-    "YuGothM.ttc",
-    "meiryo.ttc",
-    "msyh.ttc",
-    "malgun.ttf",
-    "seguisym.ttf",
-];
-
-/// The names of the Nexa files in use, for the settings.
+/// The names of the Nexa/SF/custom files in use, for the settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Found {
     pub text: Option<String>,
@@ -352,7 +341,7 @@ impl Found {
     }
 }
 
-/// Where Nexa can be: in RUMBLE's own folder, next to the program, or installed
+/// Where fonts can be: in EssentialKit's own folder, next to the program, or installed
 /// in Windows for this user or for everyone.
 pub fn places(own: &Path) -> Vec<PathBuf> {
     let mut places = vec![own.to_path_buf()];
@@ -366,27 +355,230 @@ pub fn places(own: &Path) -> Vec<PathBuf> {
     places
 }
 
-pub fn install(ctx: &Context, places: &[PathBuf]) -> Found {
+#[inline]
+fn is_valid_font_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 12
+        && matches!(&bytes[..4], [0x00, 0x01, 0x00, 0x00] | b"OTTO" | b"true" | b"ttcf")
+}
+
+/// Zero-copy read-only memory-mapped font loader (`MapViewOfFile` -> `&'static [u8]`).
+/// Validates magic header and `skrifa::FontRef` before caching; unmaps immediately on error
+/// so invalid temp files can be removed cleanly.
+pub fn mmap_font_file(path: &Path) -> Option<&'static [u8]> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+
+    static CACHE: OnceLock<Mutex<HashMap<String, &'static [u8]>>> = OnceLock::new();
+    let key = path.to_string_lossy().to_ascii_lowercase();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&slice) = guard.get(&key)
+    {
+        return Some(slice);
+    }
+
+    #[cfg(windows)]
+    let slice = {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+        const OPEN_EXISTING: u32 = 3;
+        const PAGE_READONLY: u32 = 0x02;
+        const FILE_MAP_READ: u32 = 0x04;
+        const MAX_FONT_BYTES: i64 = 64 * 1024 * 1024;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileW(
+                lp_file_name: *const u16,
+                dw_desired_access: u32,
+                dw_share_mode: u32,
+                lp_security_attributes: *const c_void,
+                dw_creation_disposition: u32,
+                dw_flags_and_attributes: u32,
+                h_template_file: isize,
+            ) -> isize;
+            fn GetFileSizeEx(h_file: isize, lp_file_size: *mut i64) -> i32;
+            fn CreateFileMappingW(
+                h_file: isize,
+                lp_attributes: *const c_void,
+                fl_protect: u32,
+                dw_max_size_high: u32,
+                dw_max_size_low: u32,
+                lp_name: *const u16,
+            ) -> isize;
+            fn MapViewOfFile(
+                h_file_mapping_object: isize,
+                dw_desired_access: u32,
+                dw_file_offset_high: u32,
+                dw_file_offset_low: u32,
+                dw_number_of_bytes_to_map: usize,
+            ) -> *mut c_void;
+            fn UnmapViewOfFile(lp_base_address: *const c_void) -> i32;
+            fn CloseHandle(h_object: isize) -> i32;
+        }
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe {
+            let hfile = CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                0,
+            );
+            if hfile == -1 || hfile == 0 {
+                return None;
+            }
+            let mut size: i64 = 0;
+            if GetFileSizeEx(hfile, &mut size) == 0 || !(12..=MAX_FONT_BYTES).contains(&size) {
+                CloseHandle(hfile);
+                return None;
+            }
+            let hmap = CreateFileMappingW(
+                hfile,
+                std::ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            CloseHandle(hfile);
+            if hmap == 0 {
+                return None;
+            }
+            let ptr = MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0);
+            CloseHandle(hmap);
+            if ptr.is_null() {
+                return None;
+            }
+            let raw = std::slice::from_raw_parts(ptr as *const u8, size as usize);
+            if !is_valid_font_magic(raw) || skrifa::FontRef::from_index(raw, 0).is_err() {
+                tracing::warn!(file = %path.display(), "not a valid font");
+                UnmapViewOfFile(ptr);
+                return None;
+            }
+            raw
+        }
+    };
+
+    #[cfg(not(windows))]
+    let slice = {
+        let bytes = std::fs::read(path).ok()?;
+        if !is_valid_font_magic(&bytes) || skrifa::FontRef::from_index(&bytes, 0).is_err() {
+            tracing::warn!(file = %path.display(), "not a valid font");
+            return None;
+        }
+        let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+        leaked
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, slice);
+    }
+    Some(slice)
+}
+
+/// Enumerates installed `.ttf`, `.otf`, and `.ttc` filenames across `places`, deduplicated
+/// and sorted case-insensitively.
+pub fn list_installed_system_fonts(places: &[PathBuf]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for dir in places {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let lower = name.to_ascii_lowercase();
+            if !(lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc")) {
+                continue;
+            }
+            if seen.insert(lower) {
+                out.push(name);
+            }
+        }
+    }
+    out.sort_by_key(|a| a.to_ascii_lowercase());
+    out
+}
+
+fn find_preferred_font(preferred: &str, places: &[PathBuf]) -> Option<(String, &'static [u8])> {
+    let target_lower = preferred.trim().to_ascii_lowercase();
+    if target_lower.is_empty() {
+        return None;
+    }
+    // Pass 1: exact case-insensitive filename match
+    for place in places {
+        let Ok(rd) = std::fs::read_dir(place) else { continue };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.to_ascii_lowercase() == target_lower
+                && let Some(slice) = mmap_font_file(&entry.path())
+            {
+                return Some((name, slice));
+            }
+        }
+    }
+    // Pass 2: stem match
+    let stem = Path::new(&target_lower)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or(target_lower);
+    for place in places {
+        let Ok(rd) = std::fs::read_dir(place) else { continue };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with(&stem)
+                && (lower.ends_with(".ttf") || lower.ends_with(".otf"))
+                && (lower.contains("regular") || !lower.contains("italic"))
+                && let Some(slice) = mmap_font_file(&entry.path())
+            {
+                return Some((name, slice));
+            }
+        }
+    }
+    None
+}
+
+pub fn install(ctx: &Context, places: &[PathBuf], preferred: &str) -> Found {
     let mut fonts = FontDefinitions::default();
     let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     fonts.families.insert(strong_family(), fallback);
 
-    let mut add = |family: FontFamily, name: &str, bytes: Vec<u8>, tweak: FontTweak| {
-        let data = FontData::from_owned(bytes).tweak(tweak);
-        fonts.font_data.insert(name.to_owned(), Arc::new(data));
-        fonts.families.entry(family).or_default().insert(0, name.to_owned());
+    // Deduplicate font_data by lowercased filename key so Proportional/Strong/Monospace share
+    // the exact same mapped slice without inserting duplicate entries into epaint.
+    let mut add = |family: FontFamily, key_name: &str, slice: &'static [u8], tweak: FontTweak| {
+        let key = key_name.to_ascii_lowercase();
+        if !fonts.font_data.contains_key(&key) {
+            let data = FontData::from_static(slice).tweak(tweak);
+            fonts.font_data.insert(key.clone(), Arc::new(data));
+        }
+        let list = fonts.families.entry(family).or_default();
+        list.retain(|k| k != &key);
+        list.insert(0, key);
     };
+
     if let Some(folder) = std::env::var_os("WINDIR").map(|dir| PathBuf::from(dir).join("Fonts")) {
         for (file, family) in [
             ("segoeui.ttf", FontFamily::Proportional),
             ("seguisb.ttf", strong_family()),
             ("consola.ttf", FontFamily::Monospace),
         ] {
-            match read(&folder.join(file)) {
-                Some(bytes) => add(family, file, bytes, FontTweak::default()),
+            match mmap_font_file(&folder.join(file)) {
+                Some(slice) => add(family, file, slice, FontTweak::default()),
                 None if family == FontFamily::Monospace => {
-                    if let Some(bytes) = read(&folder.join("segoeui.ttf")) {
-                        add(family, "segoeui-mono.ttf", bytes, FontTweak::default());
+                    if let Some(slice) = mmap_font_file(&folder.join("segoeui.ttf")) {
+                        add(family, "segoeui.ttf", slice, FontTweak::default());
                     }
                 }
                 None => tracing::info!(file, "using the built-in font instead"),
@@ -395,88 +587,107 @@ pub fn install(ctx: &Context, places: &[PathBuf]) -> Found {
     }
 
     let mut found = Found::default();
-    // Prefer Apple SF Pro everywhere (matching OpenSound & OpenExplorer), including Monospace
-    // so numbers, timers, and paths never fall back to egui's bundled Hack font.
-    let sf_regular = [
-        "SF-Pro-Text-Regular.otf",
-        "SF-Pro.ttf",
-        "SF-PRO.TTF",
-        "SF-Pro-Display-Regular.otf",
-        "SF-Pro-Rounded-Regular.otf",
-    ];
-    let sf_strong = [
-        "SF-Pro-Text-Semibold.otf",
-        "SF-Pro-Display-Semibold.otf",
-        "SF-Pro-Text-Bold.otf",
-        "SF-Pro-Display-Bold.otf",
-        "SF-Pro.ttf",
-        "SF-PRO.TTF",
-    ];
-    let sf_mono = [
-        "SF-Mono-Regular.otf",
-        "SFMono-Regular.otf",
-        "SF-Pro-Text-Regular.otf",
-        "SF-Pro.ttf",
-        "SF-PRO.TTF",
-        "SF-Pro-Display-Regular.otf",
-    ];
-    let mut mono_found = None;
-    for (family, candidates, slot) in [
-        (FontFamily::Proportional, &sf_regular[..], &mut found.text),
-        (strong_family(), &sf_strong[..], &mut found.strong),
-        (FontFamily::Monospace, &sf_mono[..], &mut mono_found),
-    ] {
-        'sf: for cand in candidates {
-            for place in places {
-                let p = place.join(cand);
-                if let Some(bytes) = read(&p) {
-                    add(
-                        family.clone(),
-                        &format!("{cand} as {family}"),
-                        bytes,
-                        FontTweak::default(),
-                    );
-                    *slot = Some((*cand).to_owned());
-                    break 'sf;
+
+    // User-selected font takes priority across all families when set.
+    if let Some((name, slice)) = find_preferred_font(preferred, places) {
+        add(FontFamily::Proportional, &name, slice, FontTweak::default());
+        add(strong_family(), &name, slice, FontTweak::default());
+        add(FontFamily::Monospace, &name, slice, FontTweak::default());
+        found.text = Some(name.clone());
+        found.strong = Some(name);
+    } else {
+        // Auto mode: prefer Apple SF Pro if already installed, then Nexa, else Segoe UI.
+        let sf_regular = [
+            "SF-Pro-Text-Regular.otf",
+            "SF-Pro.ttf",
+            "SF-PRO.TTF",
+            "SF-Pro-Display-Regular.otf",
+            "SF-Pro-Rounded-Regular.otf",
+        ];
+        let sf_strong = [
+            "SF-Pro-Text-Semibold.otf",
+            "SF-Pro-Display-Semibold.otf",
+            "SF-Pro-Text-Bold.otf",
+            "SF-Pro-Display-Bold.otf",
+            "SF-Pro.ttf",
+            "SF-PRO.TTF",
+        ];
+        let sf_mono = [
+            "SF-Mono-Regular.otf",
+            "SFMono-Regular.otf",
+            "SF-Pro-Text-Regular.otf",
+            "SF-Pro.ttf",
+            "SF-PRO.TTF",
+            "SF-Pro-Display-Regular.otf",
+        ];
+        let mut mono_found = None;
+        for (family, candidates, slot) in [
+            (FontFamily::Proportional, &sf_regular[..], &mut found.text),
+            (strong_family(), &sf_strong[..], &mut found.strong),
+            (FontFamily::Monospace, &sf_mono[..], &mut mono_found),
+        ] {
+            'sf: for cand in candidates {
+                for place in places {
+                    let p = place.join(cand);
+                    if let Some(slice) = mmap_font_file(&p) {
+                        add(family.clone(), cand, slice, FontTweak::default());
+                        *slot = Some((*cand).to_owned());
+                        break 'sf;
+                    }
                 }
+            }
+        }
+
+        if found.text.is_none() {
+            let files = nexa_files(places);
+            for (family, weights, name) in [
+                (FontFamily::Proportional, &TEXT[..], &mut found.text),
+                (strong_family(), &STRONG[..], &mut found.strong),
+            ] {
+                let mut wanted = weights.iter().flat_map(|weight| {
+                    files.iter().filter(move |(is, _)| is == weight).map(|(_, file)| file)
+                });
+                *name = wanted.find_map(|file| {
+                    let slice = mmap_font_file(file)?;
+                    let fname = file.file_name()?.to_string_lossy().into_owned();
+                    let tweak = FontTweak { y_offset_factor: 0.09, ..FontTweak::default() };
+                    add(family.clone(), &fname, slice, tweak);
+                    Some(fname)
+                });
             }
         }
     }
 
-    if found.text.is_none() {
-        let files = nexa_files(places);
-        for (family, weights, name) in [
-            (FontFamily::Proportional, &TEXT[..], &mut found.text),
-            (strong_family(), &STRONG[..], &mut found.strong),
-        ] {
-            let mut wanted = weights.iter().flat_map(|weight| {
-                files.iter().filter(move |(is, _)| is == weight).map(|(_, file)| file)
-            });
-            *name = wanted.find_map(|file| {
-                let bytes = read(file)?;
-                let name = file.file_name()?.to_string_lossy().into_owned();
-                let tweak = FontTweak { y_offset_factor: 0.09, ..FontTweak::default() };
-                add(family.clone(), &format!("{name} as {family}"), bytes, tweak);
-                Some(name)
-            });
-        }
-    }
     if found.is_nexa() {
         tracing::info!(?found, "using custom system font");
     }
-    // Last: CJK, aesthetic Unicode punctuation, and symbols (e.g. Japanese kit names,
-    // full-width stars, and egui's color-copy icon) across proportional, strong, and monospace.
-    for file in FALLBACKS {
-        for place in places {
-            if let Some(bytes) = read(&place.join(file)) {
-                fonts.font_data.insert(file.to_owned(), Arc::new(FontData::from_owned(bytes)));
-                for family in [FontFamily::Proportional, strong_family(), FontFamily::Monospace] {
-                    fonts.families.entry(family).or_default().push(file.to_owned());
-                }
-                break;
+
+    // Lean fallback chain: single Japanese/CJK font (Hiragino Sans GB if installed, else
+    // Yu Gothic Medium) + Segoe UI Symbol.
+    let mut push_fallback = |file: &str, slice: &'static [u8]| {
+        let key = file.to_ascii_lowercase();
+        fonts
+            .font_data
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(FontData::from_static(slice)));
+        for family in [FontFamily::Proportional, strong_family(), FontFamily::Monospace] {
+            let list = fonts.families.entry(family).or_default();
+            if !list.iter().any(|k| k == &key) {
+                list.push(key.clone());
             }
         }
+    };
+
+    if let Some(slice) = places.iter().find_map(|p| mmap_font_file(&p.join("hiragino-sans-gb.otf")))
+    {
+        push_fallback("hiragino-sans-gb.otf", slice);
+    } else if let Some(slice) = places.iter().find_map(|p| mmap_font_file(&p.join("YuGothM.ttc"))) {
+        push_fallback("YuGothM.ttc", slice);
     }
+    if let Some(slice) = places.iter().find_map(|p| mmap_font_file(&p.join("seguisym.ttf"))) {
+        push_fallback("seguisym.ttf", slice);
+    }
+
     icon_font::add(ctx, &mut fonts, places);
     ctx.set_fonts(fonts);
     found
@@ -510,19 +721,6 @@ fn weight(file: &str) -> Option<String> {
     TEXT.iter().chain(&STRONG).any(|known| *known == weight).then(|| weight.to_owned())
 }
 
-/// Reads a font, but only if it is whole: egui stops the program for one that
-/// isn't.
-fn read(file: &Path) -> Option<Vec<u8>> {
-    let bytes = std::fs::read(file).ok()?;
-    match skrifa::FontRef::from_index(&bytes, 0) {
-        Ok(_) => Some(bytes),
-        Err(error) => {
-            tracing::warn!(file = %file.display(), %error, "not a font");
-            None
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,8 +746,28 @@ mod tests {
     fn a_broken_font_is_left_out() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("Nexa-Heavy.ttf"), "not a font").unwrap();
-        let found = install(&Context::default(), &[dir.path().to_path_buf()]);
+        let found = install(&Context::default(), &[dir.path().to_path_buf()], "");
         assert_eq!(found, Found::default());
+    }
+
+    #[test]
+    fn mmap_font_rejects_invalid_and_unmaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.ttf");
+        std::fs::write(&bad, b"not a font file payload").unwrap();
+        assert!(mmap_font_file(&bad).is_none());
+        // Must succeed immediately (proves the view was unmapped on rejection).
+        std::fs::remove_file(&bad).unwrap();
+    }
+
+    #[test]
+    fn list_installed_system_fonts_dedups_and_sorts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("zeta.ttf"), b"x").unwrap();
+        std::fs::write(dir.path().join("Alpha.otf"), b"x").unwrap();
+        std::fs::write(dir.path().join("ignore.txt"), b"x").unwrap();
+        let list = list_installed_system_fonts(&[dir.path().to_path_buf(), dir.path().to_path_buf()]);
+        assert_eq!(list, vec!["Alpha.otf".to_owned(), "zeta.ttf".to_owned()]);
     }
 
     #[test]

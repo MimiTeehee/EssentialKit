@@ -1434,7 +1434,7 @@ mod tests {
         let mut harness = Harness::builder().with_size([width, 720.0]).build_ui_state(
             move |ui, host| {
                 if !std::mem::replace(&mut ready, true) {
-                    fonts::install(ui.ctx(), &[]);
+                    fonts::install(ui.ctx(), &[], "");
                     ui.ctx().request_discard("fonts installed");
                     return;
                 }

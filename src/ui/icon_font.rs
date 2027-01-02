@@ -43,12 +43,17 @@ fn symbols() -> FontFamily {
 /// Adds the fonts for icons. `places` are searched before FL Studio's folder.
 pub fn add(ctx: &Context, fonts: &mut FontDefinitions, places: &[PathBuf]) {
     let mut ordinary = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let windows = std::env::var_os("WINDIR").map(|dir| PathBuf::from(dir).join("Fonts"));
-    if let Some(bytes) = windows.and_then(|dir| read(&dir.join(SYMBOL_FONT)))
-        && icon_catalog::read_font(&bytes).is_some()
-    {
-        fonts.font_data.insert(SYMBOL_FONT.to_owned(), Arc::new(FontData::from_owned(bytes)));
-        ordinary.insert(0, SYMBOL_FONT.to_owned());
+    let sym_key = SYMBOL_FONT.to_ascii_lowercase();
+    if !fonts.font_data.contains_key(&sym_key) {
+        let windows = std::env::var_os("WINDIR").map(|dir| PathBuf::from(dir).join("Fonts"));
+        if let Some(bytes) = windows.and_then(|dir| mmap_small(&dir.join(SYMBOL_FONT)))
+            && icon_catalog::read_font(bytes).is_some()
+        {
+            fonts.font_data.insert(sym_key.clone(), Arc::new(FontData::from_static(bytes)));
+            ordinary.insert(0, sym_key);
+        }
+    } else if !ordinary.iter().any(|k| k == &sym_key) {
+        ordinary.insert(0, sym_key);
     }
     fonts.families.insert(symbols(), ordinary.clone());
 
@@ -57,8 +62,8 @@ pub fn add(ctx: &Context, fonts: &mut FontDefinitions, places: &[PathBuf]) {
         .filter_map(|name| std::env::var_os(name).map(PathBuf::from))
         .collect();
     let font = candidates(places, &programs).into_iter().find_map(|file| {
-        let bytes = read(&file)?;
-        let glyphs = icon_catalog::read_font(&bytes).filter(|glyphs| !glyphs.is_empty());
+        let bytes = mmap_small(&file)?;
+        let glyphs = icon_catalog::read_font(bytes).filter(|glyphs| !glyphs.is_empty());
         if glyphs.is_none() {
             tracing::warn!(file = %file.display(), "not an icon font");
         }
@@ -66,7 +71,7 @@ pub fn add(ctx: &Context, fonts: &mut FontDefinitions, places: &[PathBuf]) {
     });
     let glyphs = font.map(|(file, bytes, glyphs)| {
         tracing::info!(file = %file.display(), icons = glyphs.len(), "using FL Studio's icons");
-        fonts.font_data.insert(FILE.to_owned(), Arc::new(FontData::from_owned(bytes)));
+        fonts.font_data.insert(FILE.to_owned(), Arc::new(FontData::from_static(bytes)));
         ordinary.insert(0, FILE.to_owned());
         Arc::new(glyphs)
     });
@@ -77,12 +82,12 @@ pub fn add(ctx: &Context, fonts: &mut FontDefinitions, places: &[PathBuf]) {
     });
 }
 
-fn read(file: &Path) -> Option<Vec<u8>> {
+fn mmap_small(file: &Path) -> Option<&'static [u8]> {
     let info = std::fs::metadata(file).ok()?;
     if !info.is_file() || info.len() > MAX_BYTES {
         return None;
     }
-    std::fs::read(file).ok()
+    super::fonts::mmap_font_file(file)
 }
 
 /// Where the font can be, the newest FL Studio first.

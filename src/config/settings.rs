@@ -206,6 +206,9 @@ pub struct Settings {
     pub onboarding_completed: bool,
     /// Interface scale in percent, on top of the Windows display scale.
     pub scale_percent: u16,
+    /// Optional user-selected UI font filename (empty = Auto: SF Pro / Nexa / Segoe UI).
+    #[serde(default)]
+    pub ui_font: String,
     pub reopen_last_page: bool,
     #[serde(serialize_with = "page_for_all_versions")]
     pub last_page: Module,
@@ -260,6 +263,7 @@ impl Default for Settings {
             sync_openexplorer_theme: true,
             onboarding_completed: false,
             scale_percent: 100,
+            ui_font: String::new(),
             reopen_last_page: true,
             last_page: Module::Dashboard,
             sidebar_collapsed: false,
